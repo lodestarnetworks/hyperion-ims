@@ -269,7 +269,10 @@ func (l *Layer) Receive(h RequestHandler, m *sip.Message) {
 	if st.invite {
 		// Even a reliable hop needs to distinguish a slow downstream
 		// request from an unresponsive proxy (RFC 3261 §17.2.1).
+		// The timer callback reads and clears trying under the transaction lock.
+		st.mu.Lock()
 		st.trying = after(200*time.Millisecond, st.autoTrying)
+		st.mu.Unlock()
 	}
 	gopool.Default.Go(func() { defer st.work.release(); h.HandleRequest(st) })
 }
