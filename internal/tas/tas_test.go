@@ -19,14 +19,17 @@ import (
 func TestKeys(t *testing.T) {
 	n := Numbering{CountryCode: "44", NationalPrefix: "0", InternationalPrefix: "00"}
 	for in, want := range map[string]string{
-		"tel:+447700900102":                                        "447700900102",
-		"sip:+447700900102@ims.example.org;user=phone":             "447700900102",
-		"<sip:+447700900102@ims.example.org>;tag=x":                "447700900102",
-		"07700900102":                                              "447700900102",
-		"00447700900102":                                           "447700900102",
-		"+447700900102":                                            "447700900102",
-		"sip:001010000000001@ims.example.org":                      "sip:001010000000001@ims.example.org",
-		"sip:Alice@Example.ORG":                                    "sip:alice@example.org",
+		"tel:+447700900102":                            "447700900102",
+		"sip:+447700900102@ims.example.org;user=phone": "447700900102",
+		"<sip:+447700900102@ims.example.org>;tag=x":    "447700900102",
+
+		"07700900102":    "447700900102",
+		"00447700900102": "447700900102",
+		"+447700900102":  "447700900102",
+
+		"sip:001010000000001@ims.example.org": "sip:001010000000001@ims.example.org",
+		"sip:Alice@Example.ORG":               "sip:alice@example.org",
+
 		"tel:1571;phone-context=ims.mnc001.mcc001.3gppnetwork.org": "tel:1571",
 	} {
 		if got := n.Key(in); got != want {
