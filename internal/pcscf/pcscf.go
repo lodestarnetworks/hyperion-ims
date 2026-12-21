@@ -1,0 +1,1678 @@
+// Package pcscf is the Proxy-CSCF (TS 24.229 §5.2): the UE's first hop.
+// It runs IMS security agreement with IPsec (TS 33.203), adds Path and
+// enforces the Service-Route, asserts identities, requests QoS for the
+// signalling bearer and each call over Rx, handles emergency calls, and
+// delivers terminating requests to the address and protected port the UE
+// registered from (NAT safe).
+package pcscf
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"net/netip"
+	"os"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
+	d "lodestarnetworks.co.uk/hyperion-ims/internal/diameter"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/ipsec"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/n5"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/reginfo"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/rx"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/statefile"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
+)
+
+// UE is one registered UE contact as the P-CSCF knows it.
+type UE struct {
+	Contact      string         `json:"contact"`
+	ContactKey   string         `json:"-"`
+	Src          netip.AddrPort `json:"source"`
+	Proto        string         `json:"proto"`
+	IMPI         string         `json:"impi"`
+	IMPUs        []string       `json:"impus"`
+	ServiceRoute []string       `json:"service_route"`
+	Expires      time.Time      `json:"expires"`
+	Registered   time.Time      `json:"registered"`
+	// Refreshed is when the UE last registered (the first time or again).
+	Refreshed  time.Time `json:"refreshed"`
+	UserAgent  string    `json:"user_agent"`
+	SA         *ipsec.SA `json:"ipsec,omitempty"`
+	RxSession  string    `json:"rx_session,omitempty"`
+	Subscribed bool      `json:"reg_subscription"`
+	conn       *transport.Conn
+	rxPending  bool // guarded by the registration table lock; never persisted
+	// NextSA has completed AKA. Downlink keeps using SA until the UE
+	// takes the new association into use (TS 24.229 section 5.2.2.2).
+	NextSA *ipsec.SA `json:"next_ipsec,omitempty"`
+	// RetiringSA still carries transactions started before the handover.
+	RetiringSA *ipsec.SA `json:"retiring_ipsec,omitempty"`
+	RetireAt   time.Time `json:"retire_at,omitzero"`
+	// AssociationUntil is the SIP-level lifetime shared by the old and
+	// newly authenticated associations until the latter is taken into use.
+	AssociationUntil time.Time `json:"association_until,omitzero"`
+}
+
+// Default returns the identity asserted for this UE.
+func (u *UE) Default() string {
+	for _, i := range u.IMPUs {
+		if strings.HasPrefix(i, "sip:") {
+			return i
+		}
+	}
+	if len(u.IMPUs) > 0 {
+		return u.IMPUs[0]
+	}
+	return ""
+}
+
+// lastRegistered is when the UE last registered, the first time or again.
+func (u *UE) lastRegistered() time.Time {
+	if u.Refreshed.After(u.Registered) {
+		return u.Refreshed
+	}
+	return u.Registered
+}
+
+// publicAORs resolves phone markers before AOR drops the parameters.
+// Older registrations may contain both a number and its bare SIP alias.
+func publicAORs(identities []string) []string {
+	canonical := sip.PlusIdentities(identities)
+	ids := canonical[:0]
+	for _, uri := range canonical {
+		if key := sip.IdentityKey(uri); !slices.Contains(ids, key) {
+			ids = append(ids, key)
+		}
+	}
+	return ids
+}
+
+// assertedIdentity selects an owned identity, using the registered
+// spelling of the number even when the phone omits the leading +.
+func (u *UE) assertedIdentity(preferred string) string {
+	if preferred == "" {
+		return u.Default()
+	}
+	a, err := sip.ParseAddr(preferred)
+	if err != nil {
+		return u.Default()
+	}
+	if key := sip.IdentityKey(a.URI.String()); slices.Contains(u.IMPUs, key) {
+		return key
+	}
+	// A bare SIP username can mean a number only if the UE owns both
+	// the matching tel: and the canonical SIP identity at this domain.
+	if a.URI.IsSIP() && !a.URI.HasParam("user") && !a.URI.HasParam("phone-context") {
+		n := sip.UKNumber(a.URI.User)
+		if n != a.URI.User && slices.Contains(u.IMPUs, "tel:"+n) {
+			a.URI.User = n
+			if id := a.URI.AOR(); slices.Contains(u.IMPUs, id) {
+				return id
+			}
+		}
+	}
+	return u.Default()
+}
+
+// registrationChallenge binds temporary security associations to the AKA
+// exchange until an authenticated REGISTER succeeds or the nonce expires.
+type registrationChallenge struct {
+	*ipsec.SA
+	impi     string
+	client   []string
+	server   string
+	previous *ipsec.SA
+	expires  time.Time
+}
+
+// table indexes registered UEs.
+type table struct {
+	mu        sync.RWMutex
+	byIP      map[netip.Addr][]*UE
+	byContact map[string]*UE
+	pending   map[netip.Addr]*registrationChallenge // one in-progress AKA negotiation per UE address
+}
+
+func newTable() *table {
+	return &table{byIP: map[netip.Addr][]*UE{}, byContact: map[string]*UE{}, pending: map[netip.Addr]*registrationChallenge{}}
+}
+
+// contactKey normalises a contact URI to user@ip:port.
+func contactKey(uri string) string {
+	u, err := sip.ParseURI(sip.StripAngle(uri))
+	if err != nil {
+		return strings.ToLower(uri)
+	}
+	return strings.ToLower(u.User + "@" + sip.HostPort(u.HostAddr(), u.PortOrDefault()))
+}
+
+// PCSCF is the proxy CSCF.
+type PCSCF struct {
+	// Serialize periodic and shutdown snapshots through the final rename.
+	snapshotMu sync.Mutex
+	*core.Env
+	Node *proxy.Node
+	Dia  *d.Node
+	// Rx is the policy client: Diameter Rx, or N5 when pcscf.rx.interface
+	// is n5 (then N5 is set too).
+	Rx    rx.Policy
+	N5    *n5.Client
+	rxc   *rx.Client
+	IPsec *ipsec.Manager
+	ues   *table
+	rxMap sync.Map // Rx session id -> registration owner (*UE), call key or "test:"+contact
+	// supersedeGrace is how long a subscriber's earlier registration
+	// outlives a new one, so that what is under way on it finishes: 128 s
+	// when unset, the 64*T1 a P-CSCF keeps old security associations for
+	// after new ones are in use (TS 24.229 §5.2.2, T1 of 2 s towards
+	// handsets).
+	supersedeGrace atomic.Int64
+	// bearerTests are the bearer checks in progress: "test:"+contact -> a
+	// channel told when the network ends the session.
+	bearerTests sync.Map
+
+	protMu sync.RWMutex
+	protS  map[string][]*transport.Listener // proto -> protected server port listeners (one per UE-facing address)
+	protC  map[string][]*transport.Listener // proto -> protected client port listeners
+	stop   chan struct{}
+}
+
+// New creates the P-CSCF.
+func New(env *core.Env, dia *d.Node, sec *ipsec.Manager) *PCSCF {
+	c := env.Cfg()
+	p := &PCSCF{Env: env, Dia: dia, IPsec: sec, ues: newTable(), protS: map[string][]*transport.Listener{},
+		protC: map[string][]*transport.Listener{}, stop: make(chan struct{})}
+	p.rxc = &rx.Client{Node: dia, DestRealm: c.PCSCF.Rx.PCRFRealm, DestHost: c.PCSCF.Rx.PCRFHost}
+	p.Rx = p.rxc
+	if strings.EqualFold(c.PCSCF.Rx.Interface, "n5") {
+		p.N5 = n5.New(n5Config(c), env.Log)
+		p.N5.OnAbort, p.N5.OnReAuth = p.onAbort, p.onReAuth
+		p.Rx = p.N5
+	}
+	p.ServeDiameter(dia)
+	return p
+}
+
+func n5Config(c *config.Config) n5.Config {
+	pcf, bsf, notify, app, dnn := c.PCSCF.Rx.N5Config()
+	return n5.Config{PCF: pcf, BSF: bsf, NotifyURI: notify, AFAppID: app, DNN: dnn}
+}
+
+// SetDiameter moves the P-CSCF to a rebuilt Diameter node.
+func (p *PCSCF) SetDiameter(n *d.Node) {
+	p.Dia, p.rxc.Node = n, n
+}
+
+// ServeDiameter installs the Rx handlers (ASR, RAR) on a node.
+func (p *PCSCF) ServeDiameter(n *d.Node) {
+	rx.Serve(n, rx.Handlers{OnAbort: p.onAbort, OnReAuth: p.onReAuth})
+}
+
+// Name implements proxy.Function.
+func (p *PCSCF) Name() string { return "pcscf" }
+
+// NodeConfig derives proxy settings.
+func NodeConfig(c *config.Config) proxy.NodeConfig {
+	return proxy.NodeConfig{NoResponse: c.Timers.NoResponse.Duration, Ringing: c.Timers.Ringing.Duration, Aliases: c.PCSCF.Aliases, Send100: true}
+}
+
+// Reconfigure applies new settings.
+func (p *PCSCF) Reconfigure(c *config.Config) {
+	p.rxc.DestRealm, p.rxc.DestHost = c.PCSCF.Rx.PCRFRealm, c.PCSCF.Rx.PCRFHost
+	if p.N5 != nil {
+		p.N5.Configure(n5Config(c))
+	}
+	if n := p.dropSuperseded(c); n > 0 {
+		p.Log.Info("P-CSCF registrations replaced by later ones removed (an address given to another handset, or a handset that registered anew)", "ues", n)
+	}
+}
+
+// SetProtected installs the IPsec protected listeners (by protocol; one
+// per UE-facing address).
+func (p *PCSCF) SetProtected(server, client map[string][]*transport.Listener) {
+	p.protMu.Lock()
+	p.protS, p.protC = server, client
+	p.protMu.Unlock()
+}
+
+// matchesAssociation checks both addresses and the corresponding negotiated ports.
+func matchesAssociation(sa *ipsec.SA, local, peer netip.AddrPort) bool {
+	if sa == nil || sa.PCSCF.Unmap() != local.Addr().Unmap() || sa.UE.Unmap() != peer.Addr().Unmap() {
+		return false
+	}
+	return int(local.Port()) == sa.PortPS && int(peer.Port()) == sa.PortUC ||
+		int(local.Port()) == sa.PortPC && int(peer.Port()) == sa.PortUS
+}
+
+// ObserveProtected receives messages on the Gm IPsec sockets, including
+// responses and end-to-end ACKs that do not enter OnRequest.
+func (p *PCSCF) ObserveProtected(m *sip.Message) {
+	if m.Recv == nil {
+		return
+	}
+	p.ues.mu.Lock()
+	defer p.ues.mu.Unlock()
+	for _, u := range p.ues.byIP[m.Recv.Src.Addr().Unmap()] {
+		if matchesAssociation(u.NextSA, m.Recv.Local, m.Recv.Src) {
+			u.takeNewAssociation(time.Now(), p.associationGrace())
+		}
+	}
+}
+
+// SetSupersedeGrace overrides the grace interval for subsequent replacements.
+func (p *PCSCF) SetSupersedeGrace(d time.Duration) {
+	p.supersedeGrace.Store(int64(d))
+}
+
+func (p *PCSCF) associationGrace() time.Duration {
+	if grace := time.Duration(p.supersedeGrace.Load()); grace > 0 {
+		return grace
+	}
+	return 128 * time.Second
+}
+
+// takeNewAssociation switches new downlink transactions and preserves the
+// previous SA only to its earlier lifetime or 64*T1, whichever is shorter.
+func (u *UE) takeNewAssociation(now time.Time, grace time.Duration) {
+	u.RetiringSA, u.SA, u.NextSA = u.SA, u.NextSA, nil
+	u.RetireAt = now.Add(grace)
+	if u.AssociationUntil.Before(u.RetireAt) {
+		u.RetireAt = u.AssociationUntil
+	}
+}
+
+// advanceAssociations drives the time-based alternative and retirement even
+// when the UE sends no further SIP traffic, including across service restarts.
+func (u *UE) advanceAssociations(now time.Time, grace time.Duration) *ipsec.SA {
+	if u.NextSA != nil && !now.Add(grace).Before(u.AssociationUntil) {
+		u.takeNewAssociation(now, grace)
+	}
+	if u.RetiringSA != nil && !now.Before(u.RetireAt) {
+		expired := u.RetiringSA
+		u.RetiringSA = nil
+		u.RetireAt = time.Time{}
+		return expired
+	}
+	return nil
+}
+
+// MatchesSecurityAssociation checks the address and both ports of a protected
+// flow, including the transition from a challenged registration to its new SA.
+func (p *PCSCF) MatchesSecurityAssociation(local, peer netip.AddrPort) bool {
+	matches := func(sa *ipsec.SA) bool { return matchesAssociation(sa, local, peer) }
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	if ch := p.ues.pending[peer.Addr().Unmap()]; ch != nil && matches(ch.SA) {
+		return true
+	}
+	for _, u := range p.ues.byIP[peer.Addr().Unmap()] {
+		if matches(u.SA) || matches(u.NextSA) || matches(u.RetiringSA) {
+			return true
+		}
+	}
+	return false
+}
+
+// protListener is the protected server or client listener for a protocol
+// on our UE-facing address local (any address when local is not valid).
+func (p *PCSCF) protListener(server bool, proto string, local netip.Addr, ports ...int) *transport.Listener {
+	p.protMu.RLock()
+	defer p.protMu.RUnlock()
+	ls := p.protC[proto]
+	if server {
+		ls = p.protS[proto]
+	}
+	for _, l := range ls {
+		if len(ports) > 0 && int(l.Cfg.Addr.Port()) != ports[0] {
+			continue
+		}
+		if !local.IsValid() || l.Cfg.Addr.Addr().Unmap() == local.Unmap() {
+			return l
+		}
+	}
+	return nil
+}
+
+func (p *PCSCF) isProtected(l *transport.Listener) bool {
+	p.protMu.RLock()
+	defer p.protMu.RUnlock()
+	for _, m := range []map[string][]*transport.Listener{p.protS, p.protC} {
+		for _, ls := range m {
+			for _, x := range ls {
+				if x == l {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Start restores the UE table saved at the last stop and runs housekeeping.
+func (p *PCSCF) Start(path string) {
+	if p.N5 != nil {
+		if addr := p.Cfg().PCSCF.Rx.NotifyListen; addr != "" {
+			if bound, err := p.N5.Listen(addr); err != nil {
+				p.Log.Error("N5 notification listener", "address", addr, "err", err)
+			} else {
+				p.Log.Info("N5 notifications", "listen", bound.String())
+			}
+		}
+	}
+	if n, err := p.LoadFile(path); err != nil {
+		p.Log.Warn("P-CSCF snapshot not loaded", "err", err)
+	} else if n > 0 {
+		p.Log.Info("P-CSCF registrations restored", "ues", n)
+	}
+	if n := p.dropSuperseded(p.Cfg()); n > 0 {
+		p.Log.Info("P-CSCF registrations replaced by later ones removed (an address given to another handset, or a handset that registered anew)", "ues", n)
+	}
+	if n := p.sweepAssociations(); n > 0 {
+		p.Log.Info("security associations and policies no registration holds removed from the kernel", "removed", n)
+	}
+	go p.housekeeping(path)
+}
+
+// sweepAssociations removes from the kernel what earlier runs left of
+// this P-CSCF's security associations and no restored registration holds
+// (ipsec.Manager.Sweep).
+func (p *PCSCF) sweepAssociations() int {
+	cfg := p.Cfg()
+	if !cfg.PCSCF.IPsec.Enabled || p.IPsec == nil {
+		return 0
+	}
+	var local []netip.Addr
+	var ranges [][2]uint32
+	for _, side := range cfg.PCSCF.IPsec.Sides() {
+		if a, err := netip.ParseAddr(side.Address); err == nil && !a.IsUnspecified() {
+			local = append(local, a.Unmap())
+			ranges = append(ranges, [2]uint32{side.SPIMin, side.SPIMax})
+		}
+	}
+	var held []*ipsec.SA
+	p.ues.mu.RLock()
+	for _, list := range p.ues.byIP {
+		for _, u := range list {
+			for _, sa := range []*ipsec.SA{u.SA, u.NextSA, u.RetiringSA} {
+				if sa != nil {
+					held = append(held, sa)
+				}
+			}
+		}
+	}
+	p.ues.mu.RUnlock()
+	return p.IPsec.Sweep(local, ranges, held)
+}
+
+// dropSuperseded removes, with pcscf.own_addresses, what a subscriber
+// registered from an address another subscriber registered from later,
+// and what a subscriber registered before its latest registration:
+// entries from before the setting was on (restored at start, or there
+// when it is turned on). Registrations made since are handled as they
+// arrive (evictOthers, supersede).
+func (p *PCSCF) dropSuperseded(cfg *config.Config) int {
+	if !cfg.PCSCF.OwnAddresses || cfg.PCSCF.NAT {
+		return 0
+	}
+	var gone []*UE
+	p.ues.mu.Lock()
+	for ip, list := range p.ues.byIP {
+		var latest *UE
+		for _, u := range list {
+			if u.IMPI != "" && (latest == nil || u.lastRegistered().After(latest.lastRegistered())) {
+				latest = u
+			}
+		}
+		if latest == nil {
+			continue
+		}
+		keep := make([]*UE, 0, len(list))
+		for _, u := range list {
+			if u.IMPI != "" && u.IMPI != latest.IMPI {
+				gone = append(gone, u)
+				delete(p.ues.byContact, u.ContactKey)
+				continue
+			}
+			keep = append(keep, u)
+		}
+		p.ues.byIP[ip] = keep
+	}
+	// Each subscriber's latest registration, and how many it has.
+	type latest struct {
+		ue *UE
+		n  int
+	}
+	newest := map[string]*latest{}
+	for _, list := range p.ues.byIP {
+		for _, u := range list {
+			if u.IMPI == "" {
+				continue
+			}
+			l := newest[u.IMPI]
+			if l == nil {
+				l = &latest{}
+				newest[u.IMPI] = l
+			}
+			l.n++
+			if l.ue == nil || u.lastRegistered().After(l.ue.lastRegistered()) {
+				l.ue = u
+			}
+		}
+	}
+	type earlier struct {
+		impi, key string
+		since     time.Time
+	}
+	var again []earlier
+	for impi, l := range newest {
+		if l.n > 1 {
+			again = append(again, earlier{impi, l.ue.ContactKey, l.ue.lastRegistered()})
+		}
+	}
+	p.ues.mu.Unlock()
+	for _, u := range gone {
+		p.release(u, "address given to another handset")
+	}
+	n := len(gone)
+	for _, e := range again {
+		n += p.dropEarlier(e.impi, e.key, e.since)
+	}
+	return n
+}
+
+// Stop saves the UE table. Kernel security associations are kept so a
+// restart does not break protected signalling.
+func (p *PCSCF) Stop(path string) {
+	close(p.stop)
+	if p.N5 != nil {
+		p.N5.Close()
+	}
+	if err := p.SaveFile(path); err != nil {
+		p.Log.Warn("P-CSCF snapshot failed", "err", err)
+	}
+}
+
+// SaveFile writes the UE table atomically (security keys stay in the kernel).
+func (p *PCSCF) SaveFile(path string) error {
+	p.snapshotMu.Lock()
+	defer p.snapshotMu.Unlock()
+	p.ues.mu.RLock()
+	var list []UE
+	for _, l := range p.ues.byIP {
+		for _, u := range l {
+			cp := *u
+			list = append(list, cp)
+		}
+	}
+	p.ues.mu.RUnlock()
+	b, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return statefile.Replace(path, b)
+}
+
+// LoadFile restores UEs whose registration has not expired and whose
+// security associations still exist in the kernel.
+func (p *PCSCF) LoadFile(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var list []UE
+	if err := json.Unmarshal(b, &list); err != nil {
+		return 0, err
+	}
+	now := time.Now()
+	n := 0
+	p.ues.mu.Lock()
+	defer p.ues.mu.Unlock()
+	for i := range list {
+		u := list[i]
+		if !u.Expires.After(now) {
+			continue
+		}
+		if u.NextSA != nil && !p.IPsec.Exists(u.NextSA) {
+			u.NextSA = nil
+		}
+		if u.RetiringSA != nil && !p.IPsec.Exists(u.RetiringSA) {
+			u.RetiringSA = nil
+		}
+		if u.SA != nil && !p.IPsec.Exists(u.SA) {
+			if u.NextSA == nil {
+				continue
+			} // a host reboot loses the kernel keys
+			u.SA, u.NextSA = u.NextSA, nil
+		}
+		u.advanceAssociations(now, p.associationGrace())
+		for _, sa := range []*ipsec.SA{u.SA, u.NextSA, u.RetiringSA} {
+			if sa != nil {
+				p.IPsec.Reserve(sa.SPIPC, sa.SPIPS)
+			}
+		}
+		u.ContactKey = contactKey(u.Contact)
+		u.IMPUs = publicAORs(u.IMPUs)
+		cp := u
+		p.ues.byContact[cp.ContactKey] = &cp
+		p.ues.byIP[cp.Src.Addr()] = append(p.ues.byIP[cp.Src.Addr()], &cp)
+		if cp.RxSession != "" {
+			p.rxMap.Store(cp.RxSession, &cp)
+		}
+		n++
+	}
+	return n, nil
+}
+
+func (p *PCSCF) housekeeping(path string) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	lastSave := time.Now()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case now := <-t.C:
+			if every := p.Cfg().Data.SnapshotEvery.Duration; every > 0 && now.Sub(lastSave) >= every {
+				lastSave = now
+				if err := p.SaveFile(path); err != nil {
+					p.Log.Warn("P-CSCF snapshot failed", "err", err)
+				}
+			}
+			var stale []*registrationChallenge
+			var retired []*ipsec.SA
+			var gone []*UE
+			p.ues.mu.Lock()
+			for _, ch := range p.ues.pending {
+				if !now.Before(ch.expires) {
+					stale = append(stale, ch)
+				}
+			}
+			for ip, list := range p.ues.byIP {
+				keep := list[:0]
+				for _, u := range list {
+					if now.After(u.Expires.Add(30 * time.Second)) {
+						gone = append(gone, u)
+						delete(p.ues.byContact, u.ContactKey)
+						continue
+					}
+					if sa := u.advanceAssociations(now, p.associationGrace()); sa != nil {
+						retired = append(retired, sa)
+					}
+					keep = append(keep, u)
+				}
+				if len(keep) == 0 {
+					delete(p.ues.byIP, ip)
+				} else {
+					p.ues.byIP[ip] = keep
+				}
+			}
+			p.ues.mu.Unlock()
+			for _, sa := range retired {
+				p.IPsec.RemoveExcept(sa, p.associationsAt(sa.UE, nil)...)
+			}
+			for _, ch := range stale {
+				p.dropChallenge(ch.UE, ch)
+			}
+			for _, u := range gone {
+				p.release(u, "expired")
+			}
+		}
+	}
+}
+
+// release frees what a UE registration holds (the registration has left
+// the table already). Its security associations go from the kernel but
+// for what an association of another registration at the same handset
+// address also uses: the handset's own new registration, or the next
+// handset's on that address, which may have come with the same SPIs and
+// ports.
+func (p *PCSCF) release(u *UE, why string) {
+	for _, sa := range []*ipsec.SA{u.SA, u.NextSA, u.RetiringSA} {
+		if sa != nil {
+			p.IPsec.RemoveExcept(sa, p.associationsAt(sa.UE, u)...)
+		}
+	}
+	p.ues.mu.Lock()
+	sid := u.RxSession
+	u.RxSession = ""
+	terminate := sid != "" && p.rxMap.CompareAndDelete(sid, u)
+	p.ues.mu.Unlock()
+	if terminate {
+		go p.terminateSignalling(sid)
+	}
+	p.Emit("reg.release", "pcscf", u.Default(), "UE registration released ("+why+")", map[string]any{"contact": u.Contact})
+}
+
+func (p *PCSCF) terminateSignalling(sid string) {
+	ctx, cancel := p.Ctx(context.Background())
+	defer cancel()
+	_ = p.Rx.STR(ctx, sid, 1)
+}
+
+// associationsAt are the security associations in use or being set up
+// with a handset address, other than those of one registration.
+func (p *PCSCF) associationsAt(ue netip.Addr, but *UE) []*ipsec.SA {
+	var out []*ipsec.SA
+	add := func(sa *ipsec.SA) {
+		if sa != nil && sa.UE.Unmap() == ue.Unmap() {
+			out = append(out, sa)
+		}
+	}
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	for _, list := range p.ues.byIP {
+		for _, u := range list {
+			if u == but {
+				continue
+			}
+			add(u.SA)
+			add(u.NextSA)
+			add(u.RetiringSA)
+		}
+	}
+	for _, ch := range p.ues.pending {
+		add(ch.SA)
+	}
+	return out
+}
+
+// UEs lists registrations for the console.
+func (p *PCSCF) UEs(filter string) []UE {
+	filter = strings.ToLower(filter)
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	var out []UE
+	for _, list := range p.ues.byIP {
+		for _, u := range list {
+			if filter != "" && !strings.Contains(strings.ToLower(u.Contact+" "+strings.Join(u.IMPUs, " ")+" "+u.IMPI), filter) {
+				continue
+			}
+			cp := *u
+			if u.SA != nil {
+				sa := *u.SA
+				cp.SA = &sa
+			}
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Registered.After(out[j].Registered) })
+	return out
+}
+
+// Count returns registered UEs and IPsec protected UEs.
+func (p *PCSCF) Count() (ues, protected int) {
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	for _, list := range p.ues.byIP {
+		for _, u := range list {
+			ues++
+			if u.SA != nil {
+				protected++
+			}
+		}
+	}
+	return
+}
+
+// Identities counts the public identities registered through this
+// P-CSCF, each once however many registrations carry it.
+func (p *PCSCF) Identities() int {
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	seen := map[string]struct{}{}
+	for _, list := range p.ues.byIP {
+		for _, u := range list {
+			for _, i := range u.IMPUs {
+				seen[i] = struct{}{}
+			}
+		}
+	}
+	return len(seen)
+}
+
+// ueFrom finds the registration a request came from.
+func (p *PCSCF) ueFrom(m *sip.Message) *UE {
+	if m.Recv == nil {
+		return nil
+	}
+	src := m.Recv.Src
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	list := p.ues.byIP[src.Addr()]
+	for _, u := range list {
+		if u.SA != nil && (int(src.Port()) == u.SA.PortUC || int(src.Port()) == u.SA.PortUS) {
+			return copyUE(u)
+		}
+	}
+	for _, u := range list {
+		if u.Src == src {
+			return copyUE(u)
+		}
+	}
+	if len(list) == 1 && m.Recv.Proto != "UDP" {
+		return copyUE(list[0])
+	}
+	if len(list) > 0 && p.Cfg().PCSCF.NAT == false {
+		return copyUE(list[0])
+	}
+	return nil
+}
+
+// ueByContact finds the registration for a terminating Request-URI.
+func (p *PCSCF) ueByContact(uri string) *UE {
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	return copyUE(p.ues.byDialogContact(uri, true))
+}
+
+// byDialogContact is called with the table locked. An IMS phone may use a
+// telephone identity instead of its opaque REGISTER user in a dialog Contact.
+func (t *table) byDialogContact(uri string, allowAddressOnly bool) *UE {
+	if u := t.byContact[contactKey(uri)]; u != nil {
+		return u
+	}
+	address, err := sip.ParseURI(sip.StripAngle(uri))
+	if err != nil {
+		return nil
+	}
+	ip, ok := address.IP()
+	if !ok {
+		return nil
+	}
+	candidates := t.byIP[ip.Unmap()]
+	if allowAddressOnly && len(candidates) == 1 {
+		return candidates[0]
+	}
+	var match *UE
+	for _, u := range candidates {
+		port := int(u.Src.Port())
+		if u.SA != nil {
+			port = u.SA.PortUS
+		}
+		if port == address.PortOrDefault() {
+			if match != nil {
+				return nil
+			}
+			match = u
+		}
+	}
+	return match
+}
+
+// Calls use a stable snapshot while a new REGISTER may update the table.
+// The association object and registration identity slices are replaced on refresh.
+func copyUE(u *UE) *UE {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	return &cp
+}
+
+// coreListener is where the P-CSCF talks to the I/S-CSCFs.
+func (p *PCSCF) coreListener(proto string, dst netip.Addr) *transport.Listener {
+	name := p.Cfg().PCSCF.CoreListener
+	for _, l := range p.Node.Listeners() {
+		if name != "" && l.Cfg.Name == name {
+			return l
+		}
+	}
+	for _, l := range p.Node.Listeners() {
+		if !p.isProtected(l) && (proto == "" || l.Cfg.Proto == proto) {
+			return l
+		}
+	}
+	return p.Node.DefaultListener()
+}
+
+// pathURI is the Path we insert: the S-CSCF sends terminating requests here.
+func (p *PCSCF) pathURI() string {
+	l := p.coreListener("", netip.Addr{})
+	if l == nil {
+		return ""
+	}
+	return l.URI("term", true)
+}
+
+// OnRequest implements proxy.Function.
+func (p *PCSCF) OnRequest(r *proxy.Request) {
+	p.M.Requests.With("pcscf", r.In.Method).Inc()
+	m := r.In
+	switch {
+	case m.Method == sip.MethodRegister:
+		p.register(r)
+	case m.Method == sip.MethodNotify && p.forUs(r):
+		p.ownNotify(r)
+	case m.Method == sip.MethodOptions && p.forUs(r):
+		r.Reply(200, "OK", []sip.Header{{Name: sip.HdrAllow, Value: "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PRACK, UPDATE, MESSAGE, INFO, REFER"}})
+	case r.IsInDialog():
+		p.inDialog(r)
+	case p.isTerminating(r):
+		p.terminating(r)
+	default:
+		p.originating(r)
+	}
+}
+
+func (p *PCSCF) forUs(r *proxy.Request) bool {
+	if r.Out.Has(sip.HdrRoute) {
+		return false
+	}
+	u, err := sip.ParseURI(r.Out.RequestURI)
+	return err == nil && p.Node.IsLocal(&u)
+}
+
+// isTerminating: the request came back through our Path (user "term").
+func (p *PCSCF) isTerminating(r *proxy.Request) bool {
+	for _, a := range r.PoppedRoutes {
+		if a.URI.User == "term" || a.URI.HasParam("term") {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- REGISTER
+
+func (p *PCSCF) register(r *proxy.Request) {
+	cfg := p.Cfg()
+	m := r.In
+	out := r.Out
+	if !p.allowed(m) {
+		p.M.Registrations.With("pcscf", "not_allowed").Inc()
+		r.Reply(403, "Forbidden (not allowed on this IMS)", nil)
+		return
+	}
+	protected := m.Recv != nil && p.isProtected(sockOf(m))
+	var offer ipsec.Mechanism
+	secAgree := false
+	var current *ipsec.SA
+	var challenge *registrationChallenge
+	secureSide := config.IPsecAddress{}
+	if m.Recv != nil {
+		_, secureSide = p.ipsecSide(m.Recv.Src.Addr(), m.Recv.Local.Addr())
+	}
+	strict := protected && secureSide.PortCAlt != 0
+	if strict {
+		var ok bool
+		current, challenge, ok = p.registrationSecurity(m)
+		if !ok {
+			r.Reply(403, "Forbidden (registration security agreement)", nil)
+			return
+		}
+	}
+	if (!protected || strict && current != nil) && cfg.PCSCF.IPsec.Enabled {
+		if offers := ipsec.ParseMechanisms(m.GetAll(sip.HdrSecurityClient)); len(offers) > 0 {
+			offer, secAgree = ipsec.Choose(ipsec.SortedOffers(offers), cfg.PCSCF.IPsec.Integrity, cfg.PCSCF.IPsec.Encryption)
+			if !secAgree && m.HasOption(sip.HdrRequire, "sec-agree") {
+				r.Reply(494, "Security Agreement Required", []sip.Header{{Name: sip.HdrSecurityServer,
+					Value: "ipsec-3gpp;alg=" + cfg.PCSCF.IPsec.Integrity[0] + ";ealg=" + cfg.PCSCF.IPsec.Encryption[0]}})
+				return
+			}
+		}
+	}
+	if strict && current != nil && !secAgree {
+		r.Reply(494, "Security Agreement Required", nil)
+		return
+	}
+	for _, h := range cfg.PCSCF.Headers.StripFromUE {
+		out.Del(sip.CanonicalName(h))
+	}
+	dropSecAgree(out)
+	if !out.HasOption(sip.HdrSupported, "path") {
+		out.Add(sip.HdrSupported, "path")
+	}
+	// TS 24.229 §5.2.2.1: the P-CSCF requires the registrar to keep its
+	// Path (RFC 3327), and names the network the handset is in for the
+	// home network (the I-CSCF passes it to the HSS in the UAR). A UE has
+	// no say in either: what it put in P-Visited-Network-ID is replaced.
+	if !out.HasOption(sip.HdrRequire, "path") {
+		out.Add(sip.HdrRequire, "path")
+	}
+	out.Del(sip.HdrPVisitedNetworkID)
+	if v := sip.VisitedNetworkValue(cfg.PCSCF.VisitedNetworkID); v != "" {
+		out.Set(sip.HdrPVisitedNetworkID, v)
+	}
+	if path := p.pathURI(); path != "" {
+		out.Prepend(sip.HdrPath, "<"+path+">")
+	}
+	ip := "no"
+	switch {
+	case protected:
+		ip = "yes"
+	case !cfg.PCSCF.IPsec.Enabled && m.Recv != nil && m.Recv.Secure:
+		ip = "tls-yes"
+	}
+	if v := out.Get(sip.HdrAuthorization); v != "" {
+		if a, err := sip.ParseAuth(v); err == nil {
+			a.Set("integrity-protected", ip, true)
+			out.Set(sip.HdrAuthorization, a.String())
+		}
+	}
+	out.Set(sip.HdrPChargingVector, p.chargingVector(m))
+	ueAddr, arrived := netip.Addr{}, netip.Addr{}
+	if m.Recv != nil {
+		ueAddr = m.Recv.Src.Addr()
+		arrived = m.Recv.Local.Addr()
+		if l := sockOf(m); l != nil && !l.Cfg.Addr.Addr().IsUnspecified() {
+			arrived = l.Cfg.Addr.Addr()
+		}
+	}
+	next := cfg.PCSCF.ICSCF
+	if next == "" {
+		next = "sip:" + cfg.IMS.Domain
+	}
+	core := p.coreListener("", netip.Addr{})
+	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
+		switch {
+		case resp.StatusCode == 401:
+			if !p.on401(r, resp, ueAddr, arrived, offer, secAgree, current) {
+				r.Reply(503, "Service Unavailable (could not establish security association)", nil)
+				return false
+			}
+		case resp.StatusCode/100 == 2:
+			p.on200(r, resp, protected, challenge, strict)
+		case resp.StatusCode >= 300:
+			if challenge != nil {
+				p.dropChallenge(ueAddr, challenge)
+			}
+		}
+		return true
+	}
+	if !r.ForwardOrFail(proxy.Target{NextHop: next, Listener: core}) {
+		return
+	}
+}
+
+func sockOf(m *sip.Message) *transport.Listener {
+	l, _ := m.Recv.Socket.(*transport.Listener)
+	return l
+}
+
+// dropSecAgree removes the security agreement a UE puts in every request
+// it sends over its security associations (RFC 3329): the sec-agree option
+// tag in Require and Proxy-Require, and the Security-Client and
+// Security-Verify headers. It concerns only the UE and this P-CSCF, which
+// removes it before forwarding (TS 24.229 §5.2.6.3.2 and §5.2.7.2); a next
+// hop that saw it would answer 420 (Bad Extension).
+func dropSecAgree(m *sip.Message) {
+	m.Del(sip.HdrSecurityClient)
+	m.Del(sip.HdrSecurityVerify)
+	sip.DropOption(m, sip.HdrRequire, "sec-agree")
+	sip.DropOption(m, sip.HdrProxyRequire, "sec-agree")
+}
+
+// chargingVector builds P-Charging-Vector (TS 24.229 §7.2A.5).
+func (p *PCSCF) chargingVector(m *sip.Message) string {
+	icid := sip.NewTag() + sip.NewTag()
+	at := ""
+	if l := p.coreListener("", netip.Addr{}); l != nil {
+		at = l.Host()
+	}
+	return "icid-value=" + icid + ";icid-generated-at=" + at + ";orig-ioi=" + p.Cfg().IMS.Domain
+}
+
+// on401 takes CK/IK out of the challenge and sets up the security
+// associations offered in Security-Server.
+func (p *PCSCF) on401(r *proxy.Request, resp *sip.Message, ue, arrived netip.Addr, offer ipsec.Mechanism, secAgree bool, current *ipsec.SA) bool {
+	v := resp.Get(sip.HdrWWWAuthenticate)
+	ch, err := sip.ParseAuth(v)
+	if err != nil {
+		return false
+	}
+	ck, _ := hex.DecodeString(ch.Get("ck"))
+	ik, _ := hex.DecodeString(ch.Get("ik"))
+	ch.Del("ck")
+	ch.Del("ik")
+	resp.Set(sip.HdrWWWAuthenticate, ch.String())
+	if !secAgree {
+		return true
+	}
+	if len(ik) != 16 || !ue.IsValid() {
+		return false
+	}
+	local, side := p.ipsecSide(ue, arrived)
+	if !local.IsValid() {
+		p.Log.Warn("no IPsec address for the handset's address family", "ue", ue.String())
+		return false
+	}
+	portC := side.PortC
+	if current != nil {
+		// Only disjoint selectors may coexist. An authenticated retry over
+		// the existing flow receives its 401 on that original flow.
+		if side.PortCAlt == 0 || offer.PortS != current.PortUS || offer.PortC == current.PortUC ||
+			offer.SPIC == offer.SPIS || offer.SPIC == current.SPIUC || offer.SPIC == current.SPIUS ||
+			offer.SPIS == current.SPIUC || offer.SPIS == current.SPIUS {
+			return false
+		}
+		if current.PortPC == portC {
+			portC = side.PortCAlt
+		}
+	}
+	// Serialize selector planning and installation with registration updates.
+	// A third challenge during overlap must never replace a live kernel policy.
+	p.ues.mu.Lock()
+	defer p.ues.mu.Unlock()
+	if side.PortCAlt != 0 {
+		for _, u := range p.ues.byIP[ue] {
+			for _, held := range []*ipsec.SA{u.SA, u.NextSA, u.RetiringSA} {
+				if held == nil || held.PCSCF != local {
+					continue
+				}
+				if held.PortUS == offer.PortS && held.PortPC == portC && current == nil {
+					if portC == side.PortC {
+						portC = side.PortCAlt
+					}
+				}
+			}
+		}
+		for _, u := range p.ues.byIP[ue] {
+			for _, held := range []*ipsec.SA{u.SA, u.NextSA, u.RetiringSA} {
+				if held == nil || held.PCSCF != local {
+					continue
+				}
+				if (held.PortPC == portC && held.PortUS == offer.PortS) || held.PortUC == offer.PortC ||
+					held.SPIUC == offer.SPIC || held.SPIUC == offer.SPIS || held.SPIUS == offer.SPIC || held.SPIUS == offer.SPIS {
+					return false
+				}
+			}
+		}
+	}
+	spc, sps, err := p.IPsec.AllocSPIsIn(side.SPIMin, side.SPIMax)
+	if err != nil {
+		p.Log.Warn("no IPsec SPIs", "err", err)
+		return false
+	}
+	sa := &ipsec.SA{UE: ue, PCSCF: local, PortUC: offer.PortC, PortUS: offer.PortS, SPIUC: offer.SPIC, SPIUS: offer.SPIS,
+		PortPC: portC, PortPS: side.PortS, SPIPC: spc, SPIPS: sps, Alg: offer.Alg, EAlg: offer.EAlg, IK: ik, CK: ck}
+	if err := p.IPsec.Install(sa); err != nil {
+		p.Log.Warn("IPsec SA setup failed", "ue", ue.String(), "err", err)
+		p.IPsec.ReleaseSPIs(spc, sps)
+		return false
+	}
+	if side.PortCAlt != 0 && !sa.Kernel {
+		p.IPsec.ReleaseSPIs(spc, sps)
+		return false
+	}
+	srv := ipsec.Mechanism{Q: "0.1", Alg: sa.Alg, EAlg: sa.EAlg, SPIC: sa.SPIPC, SPIS: sa.SPIPS, PortC: sa.PortPC, PortS: sa.PortPS}
+	cred, _ := sip.ParseAuth(r.In.Get(sip.HdrAuthorization))
+	challenge := &registrationChallenge{SA: sa, impi: cred.Get("username"), client: r.In.GetAll(sip.HdrSecurityClient), server: srv.String(), previous: current, expires: time.Now().Add(p.Cfg().SCSCF.Auth.NonceTTL.Duration)}
+	if old := p.ues.pending[ue]; old != nil {
+		// A handset that sends its REGISTER again offers the same SPIs
+		// and ports: what the new association took over stays.
+		p.IPsec.RemoveExcept(old.SA, sa)
+	}
+	p.ues.pending[ue] = challenge
+	resp.Add(sip.HdrSecurityServer, challenge.server)
+	return true
+}
+
+// ipsecSide is our address on the UE side and the IPsec endpoint serving
+// it: with several (an IPv4 and an IPv6 P-CSCF), the one the REGISTER
+// arrived on (arrived, when known), else the first of the handset's
+// address family.
+func (p *PCSCF) ipsecSide(ue netip.Addr, arrived netip.Addr) (netip.Addr, config.IPsecAddress) {
+	ipc := p.Cfg().PCSCF.IPsec
+	sides := ipc.Sides()
+	if len(ipc.Addresses) > 0 {
+		ue, arrived = ue.Unmap(), arrived.Unmap()
+		pick := -1
+		for i, sd := range sides {
+			a, err := netip.ParseAddr(sd.Address)
+			if err != nil {
+				continue
+			}
+			a = a.Unmap()
+			if arrived.IsValid() && a == arrived {
+				pick = i
+				break
+			}
+			if pick < 0 && a.Is4() == ue.Is4() {
+				pick = i
+			}
+		}
+		if pick < 0 {
+			return netip.Addr{}, config.IPsecAddress{}
+		}
+		a, _ := netip.ParseAddr(sides[pick].Address)
+		return a.Unmap(), sides[pick]
+	}
+	side := sides[0]
+	if a, err := netip.ParseAddr(side.Address); err == nil {
+		return a, side
+	}
+	if l := p.protListener(true, "UDP", netip.Addr{}); l != nil {
+		return l.Cfg.Addr.Addr().Unmap(), side
+	}
+	for _, l := range p.Node.Listeners() {
+		if a := l.Cfg.Addr.Addr().Unmap(); a.Is4() == ue.Is4() && !a.IsUnspecified() {
+			return a, side
+		}
+	}
+	return netip.Addr{}, side
+}
+
+// registrationSecurity binds a protected REGISTER to the private identity and
+// to the exact negotiated local server and peer client socket tuples. During
+// a challenge both echoed security agreements refer to that transaction.
+func (p *PCSCF) registrationSecurity(m *sip.Message) (*ipsec.SA, *registrationChallenge, bool) {
+	cred, err := sip.ParseAuth(m.Get(sip.HdrAuthorization))
+	if err != nil || cred.Get("username") == "" {
+		return nil, nil, false
+	}
+	local, peer := m.Recv.Local, m.Recv.Src
+	matches := func(sa *ipsec.SA) bool {
+		return sa != nil && local.Addr().Unmap() == sa.PCSCF.Unmap() && local.Port() == uint16(sa.PortPS) &&
+			peer.Addr().Unmap() == sa.UE.Unmap() && peer.Port() == uint16(sa.PortUC)
+	}
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	if ch := p.ues.pending[peer.Addr().Unmap()]; ch != nil && matches(ch.SA) {
+		valid := time.Now().Before(ch.expires) && ch.impi == cred.Get("username") && cred.Get("response") != "" &&
+			sameSecurityValues(ch.client, m.GetAll(sip.HdrSecurityClient)) && sameSecurityValues([]string{ch.server}, m.GetAll(sip.HdrSecurityVerify))
+		return nil, ch, valid
+	}
+	for _, u := range p.ues.byIP[peer.Addr().Unmap()] {
+		if matches(u.SA) && u.IMPI == cred.Get("username") {
+			return u.SA, nil, true
+		}
+	}
+	return nil, nil, false
+}
+
+// sameSecurityValues retains the mechanism preference order, while treating
+// extension parameters as a set. Unknown parameters are preserved.
+func sameSecurityValues(a, b []string) bool {
+	form := func(values []string) []string {
+		var offers []string
+		for _, v := range values {
+			offers = sip.SplitList(v, offers)
+		}
+		for i, offer := range offers {
+			parts := sip.SplitParameters(offer)
+			for j, p := range parts {
+				name, value, hasValue := strings.Cut(p, "=")
+				parts[j] = strings.ToLower(strings.TrimSpace(name))
+				if hasValue {
+					parts[j] += "=" + strings.TrimSpace(value)
+				}
+			}
+			sort.Strings(parts[1:])
+			offers[i] = strings.Join(parts, ";")
+		}
+		return offers
+	}
+	return len(a) > 0 && slices.Equal(form(a), form(b))
+}
+
+func (p *PCSCF) dropChallenge(ue netip.Addr, ch *registrationChallenge) {
+	p.ues.mu.Lock()
+	current := p.ues.pending[ue]
+	if current == ch {
+		delete(p.ues.pending, ue)
+	}
+	p.ues.mu.Unlock()
+	if current == ch {
+		p.IPsec.RemoveExcept(ch.SA, p.associationsAt(ue, nil)...)
+	}
+}
+
+// grantProtection describes the received request, independent of the
+// device name, claimed security and a possibly older cached association.
+func grantProtection(m *sip.Message, protected, hasSA bool) string {
+	switch {
+	case protected && hasSA:
+		return "ipsec"
+	case protected:
+		return "protected_port_without_sa"
+	case m.Recv != nil && m.Recv.Secure:
+		return "tls"
+	case m.Has(sip.HdrSecurityClient):
+		return "unprotected_with_offer"
+	default:
+		return "unprotected_no_offer"
+	}
+}
+
+// on200 records the registration (or removes it on deregistration).
+func (p *PCSCF) on200(r *proxy.Request, resp *sip.Message, protected bool, challenge *registrationChallenge, strict bool) {
+	m := r.In
+	if m.Recv == nil {
+		return
+	}
+	src := m.Recv.Src
+	identities := resp.Values(sip.HdrPAssociatedURI)
+	for i, v := range identities {
+		if a, err := sip.ParseAddr(v); err == nil && !a.Wildcard {
+			identities[i] = a.URI.String()
+		}
+	}
+	if to, err := resp.ToAddr(); err == nil && len(identities) == 0 {
+		identities = []string{to.URI.String()}
+	}
+	impus := publicAORs(identities)
+	serviceRoute := resp.Values(sip.HdrServiceRoute)
+	// The UE's own bindings from our REGISTER, with the expiry granted.
+	granted := map[string]int{}
+	for _, c := range resp.Values(sip.HdrContact) {
+		if a, err := sip.ParseAddr(c); err == nil {
+			e := -1
+			if v, ok := a.Param("expires"); ok {
+				e, _ = strconv.Atoi(v)
+			}
+			granted[contactKey(a.URI.String())] = e
+		}
+	}
+	impi := ""
+	if a, err := sip.ParseAuth(m.Get(sip.HdrAuthorization)); err == nil {
+		impi = a.Get("username")
+	}
+	conn, _ := m.Recv.Conn.(*transport.Conn)
+	for _, c := range m.Values(sip.HdrContact) {
+		a, err := sip.ParseAddr(c)
+		if err != nil || a.Wildcard {
+			if a.Wildcard {
+				p.removeUEs(src.Addr(), "")
+			}
+			continue
+		}
+		key := contactKey(a.URI.String())
+		exp, ok := granted[key]
+		if !ok || exp == 0 {
+			p.removeUEs(src.Addr(), key)
+			continue
+		}
+		if exp < 0 {
+			exp = resp.Expires()
+		}
+		if exp < 0 {
+			exp = 3600
+		}
+		p.ues.mu.Lock()
+		u := p.ues.byContact[key]
+		first := u == nil
+		if first {
+			u = &UE{Contact: a.URI.String(), ContactKey: key, Registered: time.Now()}
+			p.ues.byContact[key] = u
+			p.ues.byIP[src.Addr()] = append(p.ues.byIP[src.Addr()], u)
+		}
+		u.IMPUs, u.ServiceRoute, u.IMPI = impus, serviceRoute, impi
+		u.Refreshed = time.Now()
+		if oldLife := u.Expires.Add(30 * time.Second); oldLife.After(u.AssociationUntil) {
+			u.AssociationUntil = oldLife
+		}
+		u.Expires = u.Refreshed.Add(time.Duration(exp) * time.Second)
+		if life := u.Expires.Add(30 * time.Second); life.After(u.AssociationUntil) {
+			u.AssociationUntil = life
+		}
+		u.UserAgent = m.Get(sip.HdrUserAgent)
+		u.Proto = m.Recv.Proto
+		if !protected || !u.Src.IsValid() {
+			u.Src, u.conn = src, conn
+		}
+		if protected {
+			if pending := p.ues.pending[src.Addr()]; pending != nil && (!strict || challenge == pending) {
+				if strict && pending.previous != nil && pending.previous == u.SA {
+					u.NextSA = pending.SA
+				} else {
+					// Initial authentication takes the new association into use
+					// immediately. Preserve an existing flow through its grace.
+					if u.SA != nil && u.SA != pending.SA {
+						u.RetiringSA = u.SA
+						u.RetireAt = time.Now().Add(p.associationGrace())
+					}
+					u.SA = pending.SA
+				}
+				delete(p.ues.pending, src.Addr())
+			}
+		}
+		cfg := p.Cfg().PCSCF
+		// An authenticated protected refresh can restore a missing signalling
+		// subscription while keeping the SIP contact and its security context.
+		wantRx := cfg.Rx.Enabled && cfg.Rx.SignallingAAR && (first || protected && !cfg.Rx.DeregOnBearerLoss) && u.RxSession == "" && !u.rxPending
+		if wantRx {
+			u.rxPending = true
+		}
+		wantReg := first && cfg.Subscribe && len(serviceRoute) > 0
+		var info *UE
+		if first || wantRx {
+			info = copyUE(u)
+		}
+		hasSA := u.SA != nil || u.NextSA != nil
+		p.ues.mu.Unlock()
+		p.M.AccessSecurity.With(grantProtection(m, protected, hasSA)).Inc()
+		p.evictOthers(src.Addr(), u)
+		if first {
+			p.supersede(u)
+			p.M.Registrations.With("pcscf", "registered").Inc()
+			p.Emit("reg.register", "pcscf", info.Default(), "UE registered through this P-CSCF", map[string]any{"contact": info.Contact,
+				"source": src.String(), "ipsec": info.SA != nil})
+		}
+		if wantRx || wantReg {
+			go p.afterRegistration(u, info, wantRx, wantReg)
+		}
+	}
+}
+
+// supersede removes, two minutes after a subscriber registers with a new
+// contact (pcscf.own_addresses), what the same subscriber registered
+// before. A handset that attaches again starts over, from a new address
+// or with new ports and security associations, and never removes its
+// earlier registration: left in place it keeps its associations and SPIs
+// until it expires, a week later for most handsets, and enough of them
+// use up the SPI range.
+func (p *PCSCF) supersede(keep *UE) {
+	if cfg := p.Cfg(); !cfg.PCSCF.OwnAddresses || cfg.PCSCF.NAT {
+		return
+	}
+	p.ues.mu.RLock()
+	impi, key, since := keep.IMPI, keep.ContactKey, keep.lastRegistered()
+	p.ues.mu.RUnlock()
+	if impi == "" {
+		return
+	}
+	grace := p.associationGrace()
+	time.AfterFunc(grace, func() {
+		select {
+		case <-p.stop:
+			return
+		default:
+		}
+		p.dropEarlier(impi, key, since)
+	})
+}
+
+// dropEarlier removes a subscriber's registrations made before the one
+// with the given contact, if that one is still there.
+func (p *PCSCF) dropEarlier(impi, key string, since time.Time) int {
+	var gone []*UE
+	p.ues.mu.Lock()
+	cur := p.ues.byContact[key]
+	if cur == nil || cur.IMPI != impi {
+		p.ues.mu.Unlock()
+		return 0
+	}
+	for ip, list := range p.ues.byIP {
+		kept := make([]*UE, 0, len(list))
+		for _, u := range list {
+			if u != cur && u.IMPI == impi && !u.lastRegistered().After(since) {
+				gone = append(gone, u)
+				delete(p.ues.byContact, u.ContactKey)
+				continue
+			}
+			kept = append(kept, u)
+		}
+		switch {
+		case len(kept) == 0:
+			delete(p.ues.byIP, ip)
+		case len(kept) != len(list):
+			p.ues.byIP[ip] = kept
+		}
+	}
+	p.ues.mu.Unlock()
+	for _, u := range gone {
+		p.release(u, "the handset registered anew")
+	}
+	return len(gone)
+}
+
+// evictOthers drops what other subscribers registered from an address
+// once a subscriber registers from it (pcscf.own_addresses): the gateway
+// has given the address to this handset, and the earlier one is gone
+// without deregistering. Left in place, their entries and security
+// associations would be taken for this handset's.
+func (p *PCSCF) evictOthers(ip netip.Addr, keep *UE) {
+	if cfg := p.Cfg(); !cfg.PCSCF.OwnAddresses || cfg.PCSCF.NAT || keep.IMPI == "" {
+		return
+	}
+	var gone []*UE
+	p.ues.mu.Lock()
+	list := p.ues.byIP[ip]
+	kept := make([]*UE, 0, len(list))
+	for _, u := range list {
+		if u != keep && u.IMPI != "" && u.IMPI != keep.IMPI {
+			gone = append(gone, u)
+			delete(p.ues.byContact, u.ContactKey)
+			continue
+		}
+		kept = append(kept, u)
+	}
+	if len(gone) > 0 {
+		p.ues.byIP[ip] = kept
+	}
+	p.ues.mu.Unlock()
+	for _, u := range gone {
+		p.release(u, "address given to another handset")
+	}
+}
+
+func (p *PCSCF) removeUEs(ip netip.Addr, key string) {
+	p.ues.mu.Lock()
+	gone := p.detachUEsLocked(ip, key)
+	p.ues.mu.Unlock()
+	p.releaseAfterGrace(gone)
+}
+
+// detachUEsLocked removes the selected contacts while the caller holds the write lock.
+func (p *PCSCF) detachUEsLocked(ip netip.Addr, key string) []*UE {
+	var gone []*UE
+	list := p.ues.byIP[ip]
+	keep := list[:0]
+	for _, u := range list {
+		if key == "" || u.ContactKey == key {
+			gone = append(gone, u)
+			delete(p.ues.byContact, u.ContactKey)
+			continue
+		}
+		keep = append(keep, u)
+	}
+	if len(keep) == 0 {
+		delete(p.ues.byIP, ip)
+	} else {
+		p.ues.byIP[ip] = keep
+	}
+	return gone
+}
+
+func (p *PCSCF) releaseAfterGrace(gone []*UE) {
+	for _, u := range gone {
+		p.M.Registrations.With("pcscf", "deregistered").Inc()
+		// Keep the SAs a moment so the 200 OK still reaches the UE protected.
+		uu := u
+		time.AfterFunc(5*time.Second, func() { p.release(uu, "deregistered") })
+	}
+}
+
+// afterRegistration runs the signalling Rx session and the P-CSCF's own
+// reg event subscription.
+func (p *PCSCF) afterRegistration(owner, info *UE, wantRx, wantReg bool) {
+	if wantRx {
+		ctx, cancel := p.Ctx(context.Background())
+		start := time.Now()
+		sid, res, err := p.Rx.AAR(ctx, &rx.AAR{UE: info.Src.Addr(), Subscriber: info.Default(), Signalling: true,
+			Actions: []uint32{rx.ActionLossOfBearer, rx.ActionReleaseOfBearer}})
+		cancel()
+		p.ues.mu.Lock()
+		owner.rxPending = false
+		accepted := err == nil && res.Success()
+		attach := accepted && p.ues.byContact[owner.ContactKey] == owner && owner.RxSession == ""
+		if attach {
+			owner.RxSession = sid
+			p.rxMap.Store(sid, owner)
+		}
+		p.ues.mu.Unlock()
+		if accepted && !attach {
+			// The original contact was withdrawn while the PCRF was answering.
+			go p.terminateSignalling(sid)
+		}
+		switch {
+		case err != nil:
+			p.DiameterDone("Rx", "AAR", start, "error")
+			p.M.Rx.With("AAR-reg", "error").Inc()
+		case res.Success():
+			p.DiameterDone("Rx", "AAR", start, res.String())
+			p.M.Rx.With("AAR-reg", "ok").Inc()
+		default:
+			p.DiameterDone("Rx", "AAR", start, res.String())
+			p.M.Rx.With("AAR-reg", "rejected").Inc()
+		}
+	}
+	if wantReg {
+		p.subscribeReg(owner, info)
+	}
+}
+
+// subscribeReg subscribes to the UE's registration state at its S-CSCF
+// (TS 24.229 §5.2.3).
+func (p *PCSCF) subscribeReg(owner, u *UE) {
+	impu := u.Default()
+	core := p.coreListener("", netip.Addr{})
+	if impu == "" || core == nil {
+		return
+	}
+	sr, err := sip.ParseAddr(u.ServiceRoute[0])
+	if err != nil {
+		return
+	}
+	scscf := sr.URI
+	scscf.User = ""
+	scscf.Params = sip.DelParam(scscf.Params, "orig")
+	from := "<" + core.URI("", false) + ">;tag=" + sip.NewTag()
+	req := proxy.NewRequest(sip.MethodSubscribe, impu, from, "<"+impu+">", sip.NewCallID(core.Host()), 1)
+	req.Headers = append(req.Headers,
+		sip.Header{Name: sip.HdrEvent, Value: "reg"},
+		sip.Header{Name: sip.HdrExpires, Value: strconv.Itoa(int(time.Until(u.Expires).Seconds()) + 30)},
+		sip.Header{Name: sip.HdrContact, Value: "<" + core.URI("", false) + ">"},
+		sip.Header{Name: sip.HdrPAssertedIdentity, Value: "<" + core.URI("", false) + ">"},
+		sip.Header{Name: sip.HdrAccept, Value: reginfo.ContentType})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := p.Node.SendRequest(ctx, req, scscf.String(), 10*time.Second)
+	if err == nil && res.StatusCode/100 == 2 {
+		p.ues.mu.Lock()
+		if p.ues.byContact[owner.ContactKey] == owner {
+			owner.Subscribed = true
+		}
+		p.ues.mu.Unlock()
+	}
+}
+
+// ownNotify handles reg event NOTIFYs for our own subscriptions: a
+// terminated registration removes the UE here too.
+func (p *PCSCF) ownNotify(r *proxy.Request) {
+	r.Reply(200, "OK", nil)
+	doc, err := reginfo.Parse(r.In.Body)
+	if err != nil {
+		return
+	}
+	for _, reg := range doc.Registrations {
+		for _, c := range reg.Contacts {
+			if c.State != "terminated" {
+				continue
+			}
+			key := contactKey(c.URI)
+			p.ues.mu.RLock()
+			u := p.ues.byContact[key]
+			p.ues.mu.RUnlock()
+			if u != nil {
+				p.removeUEs(u.Src.Addr(), key)
+				p.Emit("reg.terminated", "pcscf", reg.AOR, "S-CSCF reported the registration ended ("+c.Event+")", nil)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------- Rx callbacks
+
+func (p *PCSCF) onAbort(sid string, cause uint32) {
+	v, ok := p.rxMap.Load(sid)
+	if !ok {
+		return
+	}
+	if owner, registration := v.(*UE); registration {
+		var gone []*UE
+		p.ues.mu.Lock()
+		if owner.RxSession != sid || !p.rxMap.CompareAndDelete(sid, owner) {
+			p.ues.mu.Unlock()
+			return
+		}
+		owner.RxSession = ""
+		current := p.ues.byContact[owner.ContactKey] == owner
+		identity := owner.Default()
+		if current && p.Cfg().PCSCF.Rx.DeregOnBearerLoss {
+			gone = p.detachUEsLocked(owner.Src.Addr(), owner.ContactKey)
+		}
+		p.ues.mu.Unlock()
+		p.releaseAfterGrace(gone)
+		if current {
+			p.Emit("rx.abort", "pcscf", identity, "PCRF ended the signalling session (IMS bearer released)", nil)
+		}
+		return
+	}
+	if !p.rxMap.CompareAndDelete(sid, v) {
+		return
+	}
+	key := v.(string)
+	if strings.HasPrefix(key, "test:") {
+		if ch, ok := p.bearerTests.Load(key); ok {
+			select {
+			case ch.(chan uint32) <- cause:
+			default:
+			}
+		}
+		return
+	}
+	p.Emit("rx.abort", "pcscf", key, "PCRF released the media bearer", map[string]any{"cause": cause})
+	if p.Cfg().PCSCF.Rx.ReleaseOnAbort {
+		go p.releaseCall(key, "Media bearer released by the PCRF")
+	}
+}
+
+func (p *PCSCF) onReAuth(sid string, actions []uint32) {
+	for _, a := range actions {
+		if a == rx.ActionLossOfBearer || a == rx.ActionReleaseOfBearer {
+			p.onAbort(sid, 0)
+			return
+		}
+	}
+}
+
+// allowed applies ims.allowed_subscribers to a REGISTER: the private
+// identity the UE gives in Authorization, and its public identity.
+func (p *PCSCF) allowed(m *sip.Message) bool {
+	cfg := p.Cfg()
+	if len(cfg.IMS.AllowedSubscribers) == 0 {
+		return true
+	}
+	var ids []string
+	if v := m.Get(sip.HdrAuthorization); v != "" {
+		if a, err := sip.ParseAuth(v); err == nil {
+			ids = append(ids, a.Get("username"))
+		}
+	}
+	if to, err := m.ToAddr(); err == nil {
+		ids = append(ids, to.URI.AOR())
+	}
+	if cfg.SubscriberAllowed(ids...) {
+		return true
+	}
+	who := ""
+	if len(ids) > 0 {
+		who = ids[len(ids)-1]
+	}
+	p.Emit("reg.refused", "pcscf", who, "Registration refused: not in the allowed subscribers", nil)
+	return false
+}

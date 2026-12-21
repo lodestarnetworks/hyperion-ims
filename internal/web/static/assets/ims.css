@@ -1,0 +1,77 @@
+/* Hyperion IMS additions to the shared Lodestar console styles. */
+.fn-card { display: grid; gap: 10px; }
+.fn-card .fn-head { display: flex; align-items: center; gap: 10px; }
+.fn-card .fn-head h3 { margin: 0; }
+.fn-badge { width: 42px; height: 42px; border-radius: 10px; display: grid; place-items: center; font-weight: 700; color: #fff; letter-spacing: .02em;
+  background: linear-gradient(#3bb4d4, #08779e); box-shadow: inset 0 1px #fff6; flex: none; }
+.fn-badge.off { background: linear-gradient(#c9d9de, #9fb6bd); }
+.fn-stats { display: flex; gap: 18px; flex-wrap: wrap; }
+.fn-stats div { min-width: 90px; }
+.fn-stats b { display: block; font-size: 24px; font-weight: 300; color: #14586c; letter-spacing: -.03em; }
+.fn-stats span { font-size: 12px; color: var(--muted); }
+.mono-list { font-family: var(--mono); font-size: 12.5px; color: #2c5d6b; }
+.mono-list div { overflow-wrap: anywhere; }
+
+pre.code, .code { font-family: var(--mono); font-size: 12.5px; background: #f7fcfd; border: 1px solid #d5e9ee; border-radius: 8px; padding: 10px 12px; margin: 0;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow: auto; color: #1d3f48; }
+.diff .add { color: #2f6b1b; background: #eaf7d6; display: block; }
+.diff .del { color: #9c1f33; background: #fde8eb; display: block; }
+.diff .ctx { color: #6b8a93; display: block; }
+textarea.yaml { min-height: 60vh; font-size: 12.5px; line-height: 1.45; tab-size: 2; }
+
+/* Ladder diagram for SIP traces */
+.ladder { overflow-x: auto; border: 1px solid #bddae3; border-radius: 10px; background: #fff; box-shadow: 0 5px 16px #286f8510; }
+.ladder svg { display: block; }
+.ladder text { font-family: var(--font); font-size: 12px; fill: #1b4b5b; }
+.ladder .node-label { font-weight: 600; font-size: 12.5px; }
+.ladder .lifeline { stroke: #b8d4dc; stroke-dasharray: 4 4; }
+.ladder .arrow { stroke: #168eb3; stroke-width: 1.6; fill: none; }
+.ladder .arrow.resp { stroke: #6aab3a; }
+.ladder .arrow.err { stroke: #b4233a; }
+.ladder .msg { cursor: pointer; }
+.ladder .msg:hover text { fill: #08789d; text-decoration: underline; }
+.ladder .time { fill: #7a98a2; font-size: 11px; }
+
+.trace-list td { font-size: 13px; }
+.trace-list .summary { font-family: var(--mono); font-size: 12.5px; }
+.dir-pill { display: inline-block; min-width: 34px; text-align: center; border-radius: 4px; font-size: 11.5px; font-weight: 600; padding: 1px 6px; }
+.dir-pill.in { background: #e1f4bc; color: #365a25; }
+.dir-pill.out { background: #ddf3f8; color: #195f74; }
+
+.rule-row { display: grid; grid-template-columns: 54px 1fr auto; gap: 14px; align-items: center; padding: 12px 14px; border-bottom: 1px solid #e3f0f3; }
+.rule-row:last-child { border-bottom: 0; }
+.rule-prio { font-size: 22px; font-weight: 300; color: #14586c; text-align: center; }
+.rule-desc { font-size: 13.5px; color: #2b5865; }
+.rule-desc b { color: #1b5468; font-weight: 600; }
+.rules { border: 1px solid #bddae3; border-radius: 10px; background: #fff; box-shadow: 0 5px 16px #286f8510; }
+.rules .empty { padding: 28px; }
+
+.toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; }
+.toggle input { appearance: none; width: 38px; height: 22px; border-radius: 999px; background: #c9dfe5; position: relative; transition: background .15s; border: 1px solid #a9c9d2; margin: 0; cursor: pointer; }
+.toggle input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0003; transition: left .15s; }
+.toggle input:checked { background: linear-gradient(#3bb4d4, #168eb3); border-color: #247f9c; }
+.toggle input:checked::after { left: 18px; }
+
+.explain { font-size: 13px; color: var(--muted); margin: 2px 0 0; }
+.callout { border-left: 4px solid var(--gold); background: #fffbea; padding: 10px 14px; border-radius: 6px; font-size: 13.5px; color: #5d4614; }
+.callout.info { border-left-color: #168eb3; background: #eef9fc; color: #195f74; }
+.callout.ok { border-left-color: #6aab3a; background: #f1fae4; color: #365a25; }
+.sticky-save { position: sticky; bottom: 0; z-index: 5; background: linear-gradient(#f3fcfdcc, #f3fcfd); padding: 12px 0; border-top: 1px solid var(--line); margin-top: 18px; }
+.sticky-save .shell { display: flex; gap: 10px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.dirty-note { color: var(--warn); font-size: 13.5px; margin-right: auto; }
+.list-editor { display: grid; gap: 8px; }
+.list-editor .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.kv-grid .card { padding: 14px 16px; }
+.tester-out { margin-top: 12px; }
+.small { font-size: 12.5px; }
+.nowrap-cell { white-space: nowrap; }
+@media (max-width: 720px) { .rule-row { grid-template-columns: 40px 1fr; } .rule-row .btn-row { grid-column: 1 / -1; } }
+
+/* Getting started checklist on the overview */
+.getting-started h3 { margin: 0 0 4px; }
+.checklist { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 10px; }
+.checklist li { display: grid; grid-template-columns: 64px 1fr; gap: 12px; align-items: start; padding: 10px 0; border-top: 1px solid var(--line); }
+.checklist li:first-child { border-top: 0; }
+.checklist li .pill { justify-self: start; }
+.checklist li.check-ok { opacity: .72; }

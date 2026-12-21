@@ -1,0 +1,319 @@
+package txn
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/timerwheel"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
+)
+
+const (
+	stProceeding = iota
+	stCompleted
+	stConfirmed
+	stAccepted
+	stTerminated
+)
+
+// ServerTx is a server transaction (RFC 3261 §17.2).
+type ServerTx struct {
+	slot, work *bucket
+	l          *Layer
+	key        string
+	Req        *sip.Message
+	invite     bool
+	created    time.Time
+
+	mu        sync.Mutex
+	target    transport.Target
+	sock      *transport.Listener
+	state     int
+	last      []byte
+	lastCode  int
+	toTag     string
+	trying    *timerwheel.Timer
+	timerG    *timerwheel.Timer
+	timerH    *timerwheel.Timer
+	timerEnd  *timerwheel.Timer
+	gInterval time.Duration
+	onCancel  func(cancel *sip.Message)
+	cancelMsg *sip.Message
+	quiet     atomic.Bool
+}
+
+// Quiet makes the transaction answer once and say no more than it must:
+// its final response is not sent again on a timer (it still is when the
+// request itself arrives again, one for one), and carries no Server
+// header. It is for answers to requests from addresses that have not
+// proved who they are: a challenge to an address that may be forged must
+// not become ten, and a scanner need not be told what it has found. Once
+// the sender has proved itself, Quiet(false) gives it the full service.
+func (st *ServerTx) Quiet(on bool) { st.quiet.Store(on) }
+
+func (l *Layer) newServerTx(key string, m *sip.Message) *ServerTx {
+	t, sock := ResponseTarget(m)
+	return &ServerTx{l: l, key: key, Req: m, invite: m.Method == sip.MethodInvite, created: time.Now(), target: t, sock: sock,
+		toTag: sip.NewTag()}
+}
+
+// Listener returns the listener the request arrived on.
+func (st *ServerTx) Listener() *transport.Listener { return st.sock }
+
+// ToTag returns the tag this transaction uses in locally generated responses.
+func (st *ServerTx) ToTag() string { return st.toTag }
+
+// SetResponseTarget overrides where responses are sent (IPsec protected
+// ports, for example).
+func (st *ServerTx) SetResponseTarget(t transport.Target, sock *transport.Listener) {
+	st.mu.Lock()
+	st.target = t
+	if sock != nil {
+		st.sock = sock
+	}
+	st.mu.Unlock()
+}
+
+// ResponseTarget returns where responses go.
+func (st *ServerTx) ResponseTarget() (transport.Target, *transport.Listener) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.target, st.sock
+}
+
+// OnCancel registers the CANCEL callback. If a CANCEL already arrived the
+// callback runs immediately.
+func (st *ServerTx) OnCancel(f func(cancel *sip.Message)) {
+	st.mu.Lock()
+	st.onCancel = f
+	c := st.cancelMsg
+	st.mu.Unlock()
+	if c != nil && f != nil {
+		go f(c)
+	}
+}
+
+// Cancelled reports whether a CANCEL was received.
+func (st *ServerTx) Cancelled() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.cancelMsg != nil
+}
+
+// FinalSent reports whether a final response has been sent.
+func (st *ServerTx) FinalSent() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.lastCode >= 200
+}
+
+func (st *ServerTx) cancelled2(m *sip.Message) func(*sip.Message) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cancelMsg != nil || st.lastCode >= 200 {
+		return nil
+	}
+	st.cancelMsg = m
+	return st.onCancel
+}
+
+func (st *ServerTx) cancelled(m *sip.Message) {
+	if f := st.cancelled2(m); f != nil {
+		go f(m)
+	}
+}
+
+func (st *ServerTx) autoTrying() {
+	st.mu.Lock()
+	need := st.lastCode == 0 && st.state == stProceeding
+	req := st.Req
+	st.mu.Unlock()
+	if need && req != nil {
+		_ = st.Respond(sip.NewResponse(req, 100, "Trying", ""))
+	}
+}
+
+// Respond sends a response and advances the state machine. Responses after a
+// final response are ignored, except further 2xx to INVITE (forking proxies
+// forward every 2xx, RFC 6026 §7.1).
+func (st *ServerTx) Respond(resp *sip.Message) error {
+	if s := st.l.ServerHeader.Load(); s != nil && resp.Get(sip.HdrServer) == "" && *s != "" && !st.quiet.Load() {
+		resp.Headers = append(resp.Headers, sip.Header{Name: sip.HdrServer, Value: *s})
+	}
+	code := resp.StatusCode
+	st.mu.Lock()
+	if st.state == stTerminated || st.state == stConfirmed || (st.lastCode >= 200 && !(st.invite && code/100 == 2 && st.state == stAccepted)) {
+		st.mu.Unlock()
+		return nil
+	}
+	if st.trying != nil && code >= 100 {
+		st.trying.Stop()
+		st.trying = nil
+	}
+	target, sock := st.target, st.sock
+	reliable := target.IsReliable()
+	var b []byte
+	var pooled *[]byte
+	if reliable || code < 200 {
+		// Not kept for retransmission: serialise into a pooled buffer.
+		pooled = respBufs.Get().(*[]byte)
+		b = resp.AppendTo((*pooled)[:0])
+	} else {
+		b = resp.Bytes()
+	}
+	if code >= 100 && st.lastCode < 200 {
+		st.lastCode = code
+		if !reliable && pooled == nil {
+			st.last = b // kept only where retransmissions can happen
+		} else if !reliable {
+			st.last = append([]byte(nil), b...) // provisional: kept until the final replaces it
+		}
+	}
+	tm := st.l.Timers()
+	switch {
+	case code < 200:
+	case code < 300:
+		// Only the response bytes are needed now: later 2xx to an INVITE
+		// arrive whole, a CANCEL is too late, and a retransmitted request
+		// is absorbed.
+		st.Req, st.onCancel, st.cancelMsg = nil, nil, nil
+		if st.invite {
+			if st.state != stAccepted {
+				st.state = stAccepted
+				st.endIn(tm.wait()) // Timer L starts with the first 2xx on every transport.
+			}
+		} else {
+			st.state = stCompleted
+			st.endIn(timerJ(tm, reliable))
+		}
+	default:
+		st.state = stCompleted
+		st.Req, st.onCancel, st.cancelMsg = nil, nil, nil
+		if st.invite {
+			if !reliable && !st.quiet.Load() {
+				st.gInterval = tm.T1
+				st.timerG = after(st.gInterval, st.fireG)
+			}
+			st.timerH = after(64*tm.T1, st.fireH)
+			if reliable {
+				st.timerH.Stop()
+				st.endIn(tm.wait())
+			}
+		} else {
+			st.endIn(timerJ(tm, reliable))
+		}
+	}
+	st.mu.Unlock()
+	if sock == nil {
+		return transport.ErrNoListener
+	}
+	err := st.l.TM.SendBytes(sock, b, target)
+	if pooled != nil {
+		*pooled = b
+		if cap(b) <= 64<<10 {
+			respBufs.Put(pooled)
+		}
+	}
+	return err
+}
+
+var respBufs = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
+
+func timerJ(tm Timers, reliable bool) time.Duration {
+	if reliable {
+		return 0
+	}
+	return tm.wait()
+}
+
+// endIn schedules removal (caller holds mu).
+func (st *ServerTx) endIn(d time.Duration) {
+	if st.timerEnd != nil {
+		st.timerEnd.Stop()
+	}
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	st.timerEnd = after(d, st.terminate)
+}
+
+func (st *ServerTx) terminate() {
+	st.mu.Lock()
+	st.state = stTerminated
+	for _, t := range []*timerwheel.Timer{st.timerG, st.timerH, st.timerEnd, st.trying} {
+		if t != nil {
+			t.Stop()
+		}
+	}
+	st.mu.Unlock()
+	if st.l.srv.del(st.key, st) {
+		st.slot.release()
+	}
+}
+
+func (st *ServerTx) fireG() {
+	st.mu.Lock()
+	if st.state != stCompleted {
+		st.mu.Unlock()
+		return
+	}
+	b, target, sock := st.last, st.target, st.sock
+	tm := st.l.Timers()
+	st.gInterval *= 2
+	if st.gInterval > tm.T2 {
+		st.gInterval = tm.T2
+	}
+	st.timerG = after(st.gInterval, st.fireG)
+	st.mu.Unlock()
+	if sock != nil {
+		_ = st.l.TM.SendBytes(sock, b, target)
+	}
+}
+
+func (st *ServerTx) fireH() {
+	st.l.Stats.Timeouts.Add(1)
+	st.terminate()
+}
+
+// retransmission re-sends the last response for a retransmitted request.
+func (st *ServerTx) retransmission() {
+	st.mu.Lock()
+	b, target, sock, state := st.last, st.target, st.sock, st.state
+	st.mu.Unlock()
+	if b == nil || sock == nil || state == stAccepted || state == stConfirmed || state == stTerminated {
+		return
+	}
+	_ = st.l.TM.SendBytes(sock, b, target)
+}
+
+// ackAbsorbs handles an ACK matching this transaction: it consumes ACKs for
+// non-2xx final responses and reports false for 2xx ACKs (end-to-end).
+func (st *ServerTx) ackAbsorbs(ack *sip.Message) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.invite || st.lastCode < 300 {
+		return false
+	}
+	if st.state == stCompleted {
+		st.state = stConfirmed
+		if st.timerG != nil {
+			st.timerG.Stop()
+		}
+		if st.timerH != nil {
+			st.timerH.Stop()
+		}
+		tm := st.l.Timers()
+		d := tm.T4
+		if st.target.IsReliable() {
+			d = 0
+		}
+		st.endIn(d) // Timer I
+	}
+	return true
+}
+
+// Terminate removes the transaction immediately (used when a request is
+// relayed statelessly).
+func (st *ServerTx) Terminate() { st.terminate() }

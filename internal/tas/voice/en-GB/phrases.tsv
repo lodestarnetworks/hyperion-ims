@@ -1,0 +1,194 @@
+# Built-in en-GB prompts. Fields are filename, normalised words, original
+# text and optional speaking rate. A tilde marks the shorter in-run form
+# used for all but the last digit in a group. @file indicates a prepared clip.
+this_service_is_not_available.wav	this service is not available	This service is not available.
+sorry_this_service_is_not_available_good_0b4f18.wav	sorry this service is not available goodbye	Sorry, this service is not available. Goodbye.
+this_service_is_not_available_please_try_83c29d.wav	this service is not available please try again later	This service is not available. Please try again later.
+please_enter_your_pin_then_press_hash.wav	please enter your pin then press hash	Please enter your PIN, then press hash.
+that_pin_is_not_correct_goodbye.wav	that pin is not correct goodbye	That PIN is not correct. Goodbye.
+to_replay_this_message_press_one_to_dele_6b4539.wav	to replay this message press one to delete it press seven to save it press nine for the next message press hash	To replay this message, press 1. To delete it, press 7. To save it, press 9. For the next message, press hash.
+message_deleted.wav	message deleted	Message deleted.
+message_saved.wav	message saved	Message saved.
+there_are_no_more_messages_to_hear_your_14d51c.wav	there are no more messages to hear your messages again press one to change your greeting press zero otherwise hang up	There are no more messages. To hear your messages again, press 1. To change your greeting, press 0. Otherwise, hang up.
+goodbye.wav	goodbye	Goodbye.
+after_the_tone_say_your_greeting_then_pr_79b773.wav	after the tone say your greeting then press hash	After the tone, say your greeting, then press hash.
+nothing_was_recorded.wav	nothing was recorded	Nothing was recorded.
+your_greeting_is.wav	your greeting is	Your greeting is:
+to_keep_it_press_one_to_record_it_again_24b38d.wav	to keep it press one to record it again press two to use the standard greeting press three	To keep it, press 1. To record it again, press 2. To use the standard greeting, press 3.
+your_greeting_is_saved.wav	your greeting is saved	Your greeting is saved.
+the_standard_greeting_will_be_used.wav	the standard greeting will be used	The standard greeting will be used.
+no_message_was_recorded_goodbye.wav	no message was recorded goodbye	No message was recorded. Goodbye.
+sorry_the_message_could_not_be_saved_goo_8333c1.wav	sorry the message could not be saved goodbye	Sorry, the message could not be saved. Goodbye.
+your_message_has_been_saved_goodbye.wav	your message has been saved goodbye	Your message has been saved. Goodbye.
+there_is_no_record_of_your_last_caller.wav	there is no record of your last caller	There is no record of your last caller.
+the_caller_withheld_their_number.wav	the caller withheld their number	The caller withheld their number.
+to_call_this_number_press_three.wav	to call this number press three	To call this number, press 3.
+the_call_could_not_be_connected.wav	the call could not be connected	The call could not be connected.
+echo_test_speak_and_you_will_hear_yourse_69c314.wav	echo test speak and you will hear yourself	Echo test. Speak, and you will hear yourself.
+key_test_press_any_key_and_it_will_be_re_0a83eb.wav	key test press any key and it will be read back	Key test. Press any key, and it will be read back.
+faxes_cannot_be_received_at_the_moment.wav	faxes cannot be received at the moment	Faxes cannot be received at the moment.
+the_line_is_busy_again_you_will_be_calle_1adde0.wav	the line is busy again you will be called back when it is free	The line is busy again. You will be called back when it is free.
+connecting_you_now.wav	connecting you now	Connecting you now.
+otherwise_please_hang_up.wav	otherwise please hang up	Otherwise, please hang up.
+otherwise_leave_your_message_after_the_t_071b26.wav	otherwise leave your message after the tone	Otherwise, leave your message after the tone.
+you_will_be_called_back_after_the_person_9ff20e.wav	you will be called back after the person you called next uses their phone goodbye	You will be called back after the person you called next uses their phone. Goodbye.
+you_will_be_called_back_when_the_line_is_ecc7be.wav	you will be called back when the line is free goodbye	You will be called back when the line is free. Goodbye.
+call_back_when_free_is_not_available.wav	call back when free is not available	Call back when free is not available.
+there_is_no_call_to_complete.wav	there is no call to complete	There is no call to complete.
+you_already_have_as_many_call_back_reque_c0261d.wav	you already have as many call back requests as allowed to cancel them dial star hash three seven hash	You already have as many call back requests as allowed. To cancel them, dial star hash three seven hash.
+too_many_callers_are_already_waiting_for_adf2f3.wav	too many callers are already waiting for this number please try again later	Too many callers are already waiting for this number. Please try again later.
+there_is_no_recent_busy_or_unanswered_ca_8afba4.wav	there is no recent busy or unanswered call to complete	There is no recent busy or unanswered call to complete.
+you_have_no_call_back_requests.wav	you have no call back requests	You have no call back requests.
+your_call_back_requests_are_cancelled.wav	your call back requests are cancelled	Your call back requests are cancelled.
+this_code_is_not_recognised.wav	this code is not recognised	This code is not recognised.
+that_number_is_not_valid.wav	that number is not valid	That number is not valid.
+your_number_is_withheld.wav	your number is withheld	Your number is withheld.
+your_number_is_shown.wav	your number is shown	Your number is shown.
+your_number_is_now_withheld.wav	your number is now withheld	Your number is now withheld.
+your_number_is_now_shown.wav	your number is now shown	Your number is now shown.
+the_barring_password_is_not_correct.wav	the barring password is not correct	The barring password is not correct.
+please_leave_a_message_then_hang_up.wav	please leave a message after the tone then hang up	Please leave a message after the tone, then hang up.
+sorry_number_not_recognised.wav	sorry the number you have dialled has not been recognised	Sorry, the number you have dialled has not been recognised.
+the_person_you_are_calling.wav	the person you are calling	The person you are calling,
+is_not_available.wav	is not available	is not available.
+is_busy.wav	is busy	is busy.
+you_have.wav	you have	You have
+no_new_messages.wav	no new messages	no new messages
+new_message.wav	new message	new message
+new_messages.wav	new messages	new messages
+and.wav	and	and
+saved_message.wav	saved message	saved message
+saved_messages.wav	saved messages	saved messages
+message.wav	message	Message
+received.wav	received	received
+today_at.wav	today at	today at
+yesterday_at.wav	yesterday at	yesterday at
+on.wav	on	on
+at.wav	at	at
+from.wav	from	from
+from_a_withheld_number.wav	from a withheld number	from a withheld number.
+the.wav	the	the
+of.wav	of	of
+telephone_number.wav	telephone number	Telephone number
+called.wav	called	called
+you_were_called.wav	you were called	You were called
+at_the_third_stroke_the_time_will_be.wav	at the third stroke the time will be	At the third stroke, the time will be
+precisely.wav	precisely	precisely.
+seconds.wav	seconds	seconds.
+the_number_you_called_is_busy.wav	the number you called is busy	The number you called is busy.
+the_number_you_called_is_not_answering.wav	the number you called is not answering	The number you called is not answering.
+to_be_called_back_when_it_is_free_press.wav	to be called back when it is free press	To be called back when it is free, press
+to_be_called_back_after_they_next_use_th_8dd9b5.wav	to be called back after they next use their phone press	To be called back after they next use their phone, press
+to_be_called_back_when_this_line_is_free_4cba43.wav	to be called back when this line is free press	To be called back when this line is free, press
+now.wav	now	now.
+this_is_your_call_back_to.wav	this is your call back to	This is your call back to
+voicemail.wav	voicemail	voicemail
+you_have_one_call_back_request_for.wav	you have one call back request for	You have one call back request, for
+call_back_requests_for.wav	call back requests for	call back requests, for
+call_forwarding.wav	call forwarding	Call forwarding
+always.wav	always	always
+when_busy.wav	when busy	when busy
+when_not_answered.wav	when not answered	when not answered
+when_unreachable.wav	when unreachable	when unreachable
+all_forwarding.wav	all forwarding	all forwarding
+conditional_forwarding.wav	conditional forwarding	conditional forwarding
+is_on_to.wav	is on to	is on, to
+is_on.wav	is on	is on.
+is_off.wav	is off	is off.
+call_waiting.wav	call waiting	Call waiting
+showing_callers_numbers.wav	showing callers numbers	Showing callers' numbers
+outgoing_calls.wav	outgoing calls	Outgoing calls
+international_calls.wav	international calls	International calls
+international_calls_outside_the_home_cou_ec1b3b.wav	international calls outside the home country	International calls outside the home country
+incoming_calls.wav	incoming calls	Incoming calls
+are_barred.wav	are barred	are barred.
+are_not_barred.wav	are not barred	are not barred.
+are_now_barred.wav	are now barred	are now barred.
+are_no_longer_barred.wav	are no longer barred	are no longer barred.
+the_setting_could_not_be_changed.wav	the setting could not be changed	The setting could not be changed.
+star.wav	star	star	1.1
+hash.wav	hash	hash	1.1
+oh.wav	oh	oh	1.1
+a_m.wav	a m	A M
+p_m.wav	p m	P M
+zero.wav	zero	zero	1.1
+one.wav	one	one	1.1
+two.wav	two	two	1.1
+three.wav	three	three	1.1
+four.wav	four	four	1.1
+five.wav	five	five	1.1
+six.wav	six	six	1.1
+seven.wav	seven	seven	1.1
+eight.wav	eight	eight	1.1
+nine.wav	nine	nine	1.1
+ten.wav	ten	ten
+eleven.wav	eleven	eleven
+twelve.wav	twelve	twelve
+thirteen.wav	thirteen	thirteen
+fourteen.wav	fourteen	fourteen
+fifteen.wav	fifteen	fifteen
+sixteen.wav	sixteen	sixteen
+seventeen.wav	seventeen	seventeen
+eighteen.wav	eighteen	eighteen
+nineteen.wav	nineteen	nineteen
+twenty.wav	twenty	twenty
+thirty.wav	thirty	thirty
+forty.wav	forty	forty
+fifty.wav	fifty	fifty
+sixty.wav	sixty	sixty
+seventy.wav	seventy	seventy
+eighty.wav	eighty	eighty
+ninety.wav	ninety	ninety
+first.wav	first	first
+second.wav	second	second
+third.wav	third	third
+fourth.wav	fourth	fourth
+fifth.wav	fifth	fifth
+sixth.wav	sixth	sixth
+seventh.wav	seventh	seventh
+eighth.wav	eighth	eighth
+ninth.wav	ninth	ninth
+tenth.wav	tenth	tenth
+eleventh.wav	eleventh	eleventh
+twelfth.wav	twelfth	twelfth
+thirteenth.wav	thirteenth	thirteenth
+fourteenth.wav	fourteenth	fourteenth
+fifteenth.wav	fifteenth	fifteenth
+sixteenth.wav	sixteenth	sixteenth
+seventeenth.wav	seventeenth	seventeenth
+eighteenth.wav	eighteenth	eighteenth
+nineteenth.wav	nineteenth	nineteenth
+twentieth.wav	twentieth	twentieth
+thirtieth.wav	thirtieth	thirtieth
+monday.wav	monday	Monday
+tuesday.wav	tuesday	Tuesday
+wednesday.wav	wednesday	Wednesday
+thursday.wav	thursday	Thursday
+friday.wav	friday	Friday
+saturday.wav	saturday	Saturday
+sunday.wav	sunday	Sunday
+january.wav	january	January
+february.wav	february	February
+march.wav	march	March
+april.wav	april	April
+may.wav	may	May
+june.wav	june	June
+july.wav	july	July
+august.wav	august	August
+september.wav	september	September
+october.wav	october	October
+november.wav	november	November
+december.wav	december	December
+zero_run.wav	~zero	@zero.wav
+one_run.wav	~one	@one.wav
+two_run.wav	~two	@two.wav
+three_run.wav	~three	@three.wav
+four_run.wav	~four	@four.wav
+five_run.wav	~five	@five.wav
+six_run.wav	~six	@six.wav
+seven_run.wav	~seven	@seven.wav
+eight_run.wav	~eight	@eight.wav
+nine_run.wav	~nine	@nine.wav
+oh_run.wav	~oh	@oh.wav
+star_run.wav	~star	@star.wav
+hash_run.wav	~hash	@hash.wav

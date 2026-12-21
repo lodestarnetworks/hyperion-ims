@@ -1,0 +1,199 @@
+// Synthetic LTE exercise for the public Hyperion MME simulator.
+// Build with the supplied overlay, then run inside the isolated EPC namespace.
+package main
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"lodestarnetworks.co.uk/mme/internal/ident"
+	"lodestarnetworks.co.uk/mme/internal/nas"
+	"lodestarnetworks.co.uk/mme/internal/s1ap"
+)
+
+func env(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func TestMixedEPC(t *testing.T) {
+	if os.Getenv("MIXED_EPC_LAB") != "1" {
+		t.Skip("isolated EPC lab required")
+	}
+	enbAddr := net.ParseIP("10.77.0.3")
+	enb, err := dialENB(net.ParseIP("10.77.0.2"), 36412, "lab", 1, ident.MustPLMN(env("IMS_MCC", "001"), env("IMS_MNC", "01")), 1, enbAddr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enb.close()
+	apn := env("IMS_APN", "ims")
+	var users []*ueSim
+	args := []string{os.Getenv("MIXED_EPC_ECHO")}
+	for _, imsi := range []string{env("IMS_IMSI", "001010000000001"), os.Getenv("IMS_SECOND_IMSI")} {
+		if imsi == "" {
+			continue
+		}
+		ue := newUE(imsi, key(testK), key(testOPc))
+		ue.initialPCO = os.Getenv("IMS_INITIAL_PCO") == "1"
+		if err := ue.attach(enb, apn); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := ue.detach(); err != nil {
+				t.Error(err)
+			} else {
+				t.Logf("%s detached and S1 context released", imsi)
+			}
+		}()
+		erabs, err := s1ap.DecERABList(ue.lastICS.Get(s1ap.IDERABToBeSetupListCtxtSUReq), s1ap.KindSetupCtxtReq)
+		if err != nil || len(erabs) != 1 || ue.ip.To4() == nil {
+			t.Fatalf("default bearer: EBI %d, IP %s, E-RABs %d, error %v", ue.pdnEBI, ue.ip, len(erabs), err)
+		}
+		act, err := nas.Decode(ue.lastAccept.Get(nas.FESMContainer), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pcscf string
+		if pco, _ := nas.ParsePCO(act.Get(nas.FPCO)); pco != nil {
+			for _, opt := range pco.Items {
+				if opt.ID == nas.PCOPCSCFv4 && len(opt.Data) == 4 {
+					pcscf = net.IP(opt.Data).String()
+				}
+			}
+		}
+		e := erabs[0]
+		if e.QoS == nil {
+			t.Fatal("missing E-RAB QoS")
+		}
+		fullAPN := fmt.Sprintf("%s.mnc%03s.mcc%s.gprs", apn, env("IMS_MNC", "01"), env("IMS_MCC", "001"))
+		if got := nas.DecodeAPN(act.Get(nas.FAPN)); got != apn && got != fullAPN {
+			t.Fatalf("expected APN %q, received %q", apn, got)
+		}
+		if os.Getenv("REQUIRE_QCI5") == "1" && e.QoS.QCI != 5 {
+			t.Fatalf("expected IMS QCI 5, got %d", e.QoS.QCI)
+		}
+		t.Logf("%s attached via %s, UE IPv4 %s, EBI %d, QCI %d, SGW-U %s, P-CSCF in PCO %q", imsi, nas.DecodeAPN(act.Get(nas.FAPN)), ue.ip, ue.pdnEBI, e.QoS.QCI, net.IP(e.Addr), pcscf)
+		if pcscf != env("IMS_PCSCF", "198.18.0.1") && os.Getenv("REQUIRE_PCO") == "1" {
+			t.Fatal("unexpected P-CSCF in PCO")
+		}
+		users = append(users, ue)
+		args = append(args, enbAddr.String(), net.IP(e.Addr).String(), strconv.FormatUint(uint64(e.TEID), 10), strconv.FormatUint(uint64(enb.teid.Load()), 10), ue.ip.String())
+	}
+	time.Sleep(150 * time.Millisecond)
+	cmd := exec.Command("python3", args...)
+	var wg sync.WaitGroup
+	dir := ""
+	if os.Getenv("IMS_VOICE_BEARER") == "1" {
+		if len(users) != 2 || os.Getenv("IMS_RTP") != "1" {
+			t.Fatal("voice bearer check requires two UEs and RTP")
+		}
+		dir = t.TempDir()
+		for _, u := range users {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := checkVoiceBearer(t, u, dir); err != nil {
+					t.Errorf("%s: %v", u.imsi, err)
+				}
+			}()
+		}
+	}
+	cmd.Env = append(os.Environ(), "VOICE_TUNNELS="+dir)
+	out, err := cmd.CombinedOutput()
+	wg.Wait()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkVoiceBearer publishes the negotiated tunnel IDs to the isolated UE
+// bridge. It requires a QCI 1 bearer linked to this UE's IMS PDN and checks
+// that the same bearer is released after the call.
+func checkVoiceBearer(t *testing.T, u *ueSim, dir string) error {
+	p, err := u.expect(isMsg(s1ap.ProcERABSetup, s1ap.Initiating), "dedicated E-RAB setup")
+	if err != nil {
+		return err
+	}
+	list, err := s1ap.DecERABList(p.Get(s1ap.IDERABToBeSetupListBearerSUReq), s1ap.KindSetupBearerReq)
+	if err != nil || len(list) != 1 {
+		return fmt.Errorf("expected a single voice E-RAB, got %d (%v)", len(list), err)
+	}
+	e := list[0]
+	if e.QoS == nil || e.QoS.QCI != 1 || e.TEID == 0 || net.IP(e.Addr).To4() == nil {
+		return fmt.Errorf("expected QCI 1 and an IPv4 S1-U tunnel")
+	}
+	act, err := u.openDL(e.NAS)
+	if err != nil || act.Type != nas.ActDedicatedBearerReq {
+		return fmt.Errorf("expected dedicated bearer activation (%v)", err)
+	}
+	linked, _ := act.U8(nas.FLinkedEBI)
+	qos := nas.DecodeEPSQoS(act.Get(nas.FEPSQoS))
+	if linked != u.pdnEBI || act.EBI != e.ID || act.EBI == linked || qos.QCI != 1 {
+		return fmt.Errorf("unexpected dedicated bearer EBI %d linked to %d, QCI %d", act.EBI, linked, qos.QCI)
+	}
+	dl := u.enb.teid.Add(1)
+	ack := s1ap.ERAB{ID: e.ID, Addr: ident.IPBytes(u.enb.ip), TEID: dl}
+	if err := u.enb.send(s1ap.ERABSetupResponse(u.mmeID, u.enbID, []s1ap.ERAB{ack}, nil), 1); err != nil {
+		return err
+	}
+	if err := u.sendUL(nas.NewESM(nas.ActDedicatedBearerAcc, act.EBI, act.PTI), nas.SHTIntegrityCiphered); err != nil {
+		return err
+	}
+	name := filepath.Join(dir, u.ip.String())
+	data := fmt.Sprintf("%s %d %d", net.IP(e.Addr), e.TEID, dl)
+	if err := os.WriteFile(name+".tmp", []byte(data), 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(name+".tmp", name); err != nil {
+		return err
+	}
+	t.Logf("%s dedicated EBI %d linked to %d, QCI 1, SGW-U / uplink / downlink %s", u.imsi, act.EBI, linked, data)
+	// Some MMEs send NAS Deactivate on its own before requesting
+	// the corresponding E-RAB release over S1.
+	if os.Getenv("IMS_NAS_FIRST") == "1" {
+		deact, err := u.expectNAS(nas.DeactBearerReq)
+		if err != nil {
+			return err
+		}
+		if deact.EBI != act.EBI {
+			return fmt.Errorf("deactivation for EBI %d, expected %d", deact.EBI, act.EBI)
+		}
+		if err := u.sendUL(nas.NewESM(nas.DeactBearerAcc, deact.EBI, deact.PTI), nas.SHTIntegrityCiphered); err != nil {
+			return err
+		}
+		cmd, err := u.expect(isMsg(s1ap.ProcERABRelease, s1ap.Initiating), "E-RAB release after deactivation")
+		if err != nil {
+			return err
+		}
+		items, err := s1ap.DecERABList(cmd.Get(s1ap.IDERABToBeReleasedList), s1ap.KindWithCause)
+		if err != nil || len(items) != 1 || items[0].ID != act.EBI {
+			return fmt.Errorf("expected release of EBI %d (%v)", act.EBI, err)
+		}
+		if err := u.enb.send(s1ap.ERABReleaseResponse(u.mmeID, u.enbID, []uint8{act.EBI}), 1); err != nil {
+			return err
+		}
+		t.Logf("%s released dedicated EBI %d", u.imsi, act.EBI)
+		return nil
+	}
+	released, err := u.acceptBearerRelease()
+	if err != nil {
+		return err
+	}
+	if released != act.EBI {
+		return fmt.Errorf("released EBI %d, expected %d", released, act.EBI)
+	}
+	t.Logf("%s released dedicated EBI %d", u.imsi, released)
+	return nil
+}

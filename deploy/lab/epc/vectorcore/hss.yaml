@@ -1,0 +1,30 @@
+hss:
+  OriginHost: hss.epc.mnc001.mcc001.3gppnetwork.org
+  OriginRealm: epc.mnc001.mcc001.3gppnetwork.org
+  BindAddress: 127.0.0.1
+  BindPort: 3868
+  EnableSCTP: false
+  DWRInterval: 30
+  MCC: "001"
+  MNC: "01"
+  scscf_pool:
+    - 'sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060'
+database:
+  db_type: sqlite
+  database: hss.db
+  pool_size: 12
+  pool_idle: 4
+  pool_recycle: 300
+api:
+  enabled: true
+  bind_address: 127.0.0.1
+  bind_port: 8080
+  auth_enabled: false
+logging:
+  level: info
+eir:
+  tac_db_enabled: false
+geored:
+  enabled: false
+gsup:
+  enabled: false

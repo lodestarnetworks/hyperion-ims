@@ -1,0 +1,11 @@
+accounts:
+  aliases:
+    - voice.example.test:5060
+    - voice.example.test:5061
+    - voice.example.test:15661
+  domain: voice.example.test
+scscf:
+  registration:
+    default_expires: 3600
+    max_expires: 3600
+    min_expires: 60

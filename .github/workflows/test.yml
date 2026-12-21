@@ -1,0 +1,21 @@
+name: IMS checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: go mod verify
+      - run: test -z "$(gofmt -l cmd internal)"
+      - run: make build vet
+      - run: make race
+      - run: node --test internal/web/numbers.test.js

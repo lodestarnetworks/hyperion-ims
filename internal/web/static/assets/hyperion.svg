@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 120" role="img" aria-label="Hyperion">
+  <ellipse cx="60" cy="60" rx="57" ry="19" transform="rotate(-22 60 60)" fill="none" stroke="#c8e987" stroke-width="5"/>
+  <path fill="#fff" d="M60 4 L64.59 48.91 L86.87 33.13 L71.09 55.41 L116 60 L71.09 64.59 L86.87 86.87 L64.59 71.09 L60 116 L55.41 71.09 L33.13 86.87 L48.91 64.59 L4 60 L48.91 55.41 L33.13 33.13 L55.41 48.91 Z"/>
+  <circle cx="60" cy="60" r="6.5" fill="#0b6a85"/>
+  <text x="138" y="81" fill="#fff" font-family="'Segoe UI', Tahoma, Arial, sans-serif" font-size="58" font-weight="700" letter-spacing="4">HYPERION</text>
+</svg>
