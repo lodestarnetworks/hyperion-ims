@@ -135,6 +135,20 @@ type UserData struct {
 
 var errUD = errors.New("sms: malformed user data")
 
+// header reads the user data header alone (none without TP-UDHI), without
+// decoding the rest of the user data: what its elements ask of a handset
+// does not depend on the text. It fails when the header runs past the user
+// data, or an element past the header.
+func header(ud []byte, udhi bool) (UDH, error) {
+	if !udhi {
+		return nil, nil
+	}
+	if len(ud) < 1 || len(ud) < 1+int(ud[0]) {
+		return nil, errUDH
+	}
+	return parseUDH(ud[1 : 1+int(ud[0])])
+}
+
 // decodeUD reads TP-User-Data of udl (septets for GSM 7-bit, octets
 // otherwise) from ud.
 func decodeUD(ud []byte, udl int, udhi bool, alphabet int) (UserData, error) {
@@ -402,6 +416,10 @@ func (s *Submit) UserData() (UserData, error) {
 	return decodeUD(s.UD, s.UDL, s.UDHI, ParseDCS(s.DCS).Alphabet)
 }
 
+// Header reads the message's user data header alone (none without
+// TP-UDHI).
+func (s *Submit) Header() (UDH, error) { return header(s.UD, s.UDHI) }
+
 // Validity is the validity period the sender asked for (0: none, or a
 // format the service centre does not read).
 func (s *Submit) Validity(now time.Time) time.Duration {
@@ -514,6 +532,10 @@ func (d *Deliver) UserData() (UserData, error) {
 	return decodeUD(d.UD, d.UDL, d.UDHI, ParseDCS(d.DCS).Alphabet)
 }
 
+// Header reads the message's user data header alone (none without
+// TP-UDHI).
+func (d *Deliver) Header() (UDH, error) { return header(d.UD, d.UDHI) }
+
 // ---------------------------------------------------------------- reports
 
 // Status values of a status report (TS 23.040 §9.2.3.15).
@@ -592,8 +614,14 @@ func ParseDeliverReport(b []byte, failed bool) DeliverReport {
 	return r
 }
 
-// Failure causes a handset may report (TS 23.040 §9.2.3.22).
+// Failure causes a handset may report, or a service centre gives for a
+// message it refuses (TS 23.040 §9.2.3.22).
 const (
-	FCSMemoryExceeded = 0xD3
-	FCSUnspecified    = 0xFF
+	FCSType0NotSupported = 0x81
+	FCSUnspecifiedPID    = 0x8F
+	FCSDCSNotSupported   = 0x90
+	FCSTPDUNotSupported  = 0xB0
+	FCSBusy              = 0xC0
+	FCSMemoryExceeded    = 0xD3
+	FCSUnspecified       = 0xFF
 )

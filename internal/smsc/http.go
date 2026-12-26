@@ -343,6 +343,10 @@ func (s *SMSC) apiSend(w http.ResponseWriter, r *http.Request, k *compiled) {
 	case errors.Is(err, sms.ErrTooLong):
 		jsonReply(w, 400, map[string]string{"error": "text is longer than " + strconv.Itoa(k.cfg.Queue.MaxParts) + " parts"})
 		return
+	case errors.Is(err, errCongested):
+		s.count("api", "congested")
+		jsonReply(w, 503, map[string]string{"error": "the message queue is full; try again later"})
+		return
 	case err != nil:
 		s.Log.Error("SMS API: a message could not be queued", "err", err)
 		jsonReply(w, 503, map[string]string{"error": "could not queue the message"})
@@ -366,7 +370,7 @@ func (s *SMSC) Notice(from, to, text string) error {
 	case text == "" || !utf8.ValidString(text):
 		return errors.New("sms: no text")
 	}
-	if _, _, err := s.q.fromAPI(s.conf.Load(), from, to, text, ""); err != nil {
+	if err := s.q.fromNetwork(s.conf.Load(), from, to, text); err != nil {
 		return err
 	}
 	s.count("api", "queued")

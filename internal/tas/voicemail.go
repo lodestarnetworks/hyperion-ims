@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -39,7 +40,7 @@ type Mailboxes struct {
 
 func (mb *Mailboxes) local(kind, key, id string) {
 	if f := mb.OnLocal; f != nil {
-		go f(kind, key, id)
+		safe.Go(nil, "tas voicemail replication", func() { f(kind, key, id) })
 	}
 }
 
@@ -92,7 +93,7 @@ func (mb *Mailboxes) saveLocked(key string, msgs []Message) error {
 
 func (mb *Mailboxes) changed(key string) {
 	if f := mb.OnChange; f != nil {
-		go f(key)
+		safe.Go(nil, "tas voicemail change", func() { f(key) })
 	}
 }
 

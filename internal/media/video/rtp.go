@@ -9,7 +9,17 @@ const MTU = 1200
 
 var startCode = []byte{0, 0, 0, 1}
 
+// maxFrame is the most a frame being assembled may hold, the NAL unit
+// being reassembled from fragments included: far more than a frame at the
+// bit rates video calls use, while a party that never ends a frame (no
+// marker bit, one timestamp) could otherwise grow it until the process
+// runs out of memory. A frame that grows past it is dropped, as one with
+// a packet lost.
+const maxFrame = 2 << 20
+
 // nals splits an Annex B byte stream into NAL units (without start codes).
+// Every unit it returns has at least one byte: adjacent start codes, or
+// ones separated only by zero bytes, delimit nothing.
 func nals(b []byte) [][]byte {
 	var out [][]byte
 	i := 0
@@ -21,7 +31,9 @@ func nals(b []byte) [][]byte {
 				for end > start && b[end-1] == 0 {
 					end--
 				}
-				out = append(out, b[start:end])
+				if end > start {
+					out = append(out, b[start:end])
+				}
 			}
 			i += 3
 			start = i
@@ -59,18 +71,18 @@ func (d *h264Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []
 	if lost {
 		d.broken = true
 	}
-	if len(p) > 0 {
+	if len(p) > 0 && !d.broken { // a broken frame is dropped whole
 		switch t := p[0] & 0x1F; {
 		case t >= 1 && t <= 23:
-			d.au = append(append(d.au, startCode...), p...)
+			d.add(p)
 		case t == 24: // STAP-A
-			for q := p[1:]; len(q) >= 2; {
+			for q := p[1:]; len(q) >= 2 && !d.broken; {
 				n := int(q[0])<<8 | int(q[1])
 				if n == 0 || 2+n > len(q) {
 					d.broken = true
 					break
 				}
-				d.au = append(append(d.au, startCode...), q[2:2+n]...)
+				d.add(q[2 : 2+n])
 				q = q[2+n:]
 			}
 		case t == 28: // FU-A
@@ -85,9 +97,13 @@ func (d *h264Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []
 				d.broken = true // the start was lost
 				break
 			}
+			if len(d.au)+len(d.fu)+len(p) > maxFrame {
+				d.drop()
+				break
+			}
 			d.fu = append(d.fu, p[2:]...)
 			if e {
-				d.au = append(append(d.au, startCode...), d.fu...)
+				d.add(d.fu)
 				d.fu = nil
 			}
 		default:
@@ -103,6 +119,19 @@ func (d *h264Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []
 	return frame, key, ok
 }
 
+// add appends a NAL unit to the access unit, or drops the access unit
+// when it would grow past maxFrame.
+func (d *h264Depack) add(nal []byte) {
+	if len(d.au)+len(startCode)+len(nal) > maxFrame {
+		d.drop()
+		return
+	}
+	d.au = append(append(d.au, startCode...), nal...)
+}
+
+// drop gives up the access unit being assembled.
+func (d *h264Depack) drop() { d.broken, d.au, d.fu = true, nil, nil }
+
 func (d *h264Depack) finish() ([]byte, bool, bool) {
 	defer func() { d.have = false }()
 	if d.broken || len(d.au) == 0 {
@@ -110,7 +139,7 @@ func (d *h264Depack) finish() ([]byte, bool, bool) {
 	}
 	key := false
 	for _, n := range nals(d.au) {
-		if t := n[0] & 0x1F; t == 5 || t == 7 {
+		if len(n) >= 1 && (n[0]&0x1F == 5 || n[0]&0x1F == 7) {
 			key = true
 		}
 	}
@@ -173,21 +202,21 @@ func (d *h265Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []
 		d.broken = true
 	}
 	switch {
-	case len(p) == 0:
+	case len(p) == 0 || d.broken: // a broken frame is dropped whole
 	case len(p) < 2:
 		d.broken = true
 	default:
 		switch t := p[0] >> 1 & 0x3F; {
 		case t <= 47:
-			d.au = append(append(d.au, startCode...), p...)
+			d.add(p)
 		case t == 48: // aggregation packet
-			for q := p[2:]; len(q) >= 2; {
+			for q := p[2:]; len(q) >= 2 && !d.broken; {
 				n := int(q[0])<<8 | int(q[1])
 				if n < 2 || 2+n > len(q) {
 					d.broken = true
 					break
 				}
-				d.au = append(append(d.au, startCode...), q[2:2+n]...)
+				d.add(q[2 : 2+n])
 				q = q[2+n:]
 			}
 		case t == 49: // fragmentation unit
@@ -202,9 +231,13 @@ func (d *h265Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []
 				d.broken = true // the start was lost
 				break
 			}
+			if len(d.au)+len(d.fu)+len(p) > maxFrame {
+				d.drop()
+				break
+			}
 			d.fu = append(d.fu, p[3:]...)
 			if e {
-				d.au = append(append(d.au, startCode...), d.fu...)
+				d.add(d.fu)
 				d.fu = nil
 			}
 		default:
@@ -220,6 +253,19 @@ func (d *h265Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []
 	return frame, key, ok
 }
 
+// add appends a NAL unit to the access unit, or drops the access unit
+// when it would grow past maxFrame.
+func (d *h265Depack) add(nal []byte) {
+	if len(d.au)+len(startCode)+len(nal) > maxFrame {
+		d.drop()
+		return
+	}
+	d.au = append(append(d.au, startCode...), nal...)
+}
+
+// drop gives up the access unit being assembled.
+func (d *h265Depack) drop() { d.broken, d.au, d.fu = true, nil, nil }
+
 func (d *h265Depack) finish() ([]byte, bool, bool) {
 	defer func() { d.have = false }()
 	if d.broken || len(d.au) == 0 {
@@ -227,6 +273,10 @@ func (d *h265Depack) finish() ([]byte, bool, bool) {
 	}
 	key := false
 	for _, n := range nals(d.au) {
+		// The NAL unit header is two bytes (RFC 7798 section 1.1.4).
+		if len(n) < 2 {
+			continue
+		}
 		if t := n[0] >> 1 & 0x3F; t >= 16 && t <= 23 { // IRAP pictures
 			key = true
 		}
@@ -317,17 +367,29 @@ func (d *vp8Depack) push(p []byte, marker bool, ts uint32, lost bool) (frame []b
 		d.broken = true
 		return nil, false, false
 	}
-	if start && pid == 0 {
+	switch {
+	case start && pid == 0:
 		d.frame, d.have, d.broken, d.ts = d.frame[:0], true, false, ts
-	} else if !d.have || ts != d.ts {
+	case d.have && ts != d.ts:
+		// The next frame began without its first packet: nothing is kept
+		// of either until a frame starts.
+		d.frame, d.have, d.broken = d.frame[:0], false, true
+	case !d.have:
 		d.broken = true
 	}
 	if lost {
 		d.broken = true
 	}
-	d.frame = append(d.frame, p[off:]...)
+	if d.have && !d.broken {
+		if len(d.frame)+len(p)-off > maxFrame {
+			d.frame, d.broken = nil, true
+		} else {
+			d.frame = append(d.frame, p[off:]...)
+		}
+	}
 	if marker {
-		defer func() { d.have = false }()
+		// The frame ends here, whole or not.
+		defer func() { d.have, d.frame = false, d.frame[:0] }()
 		if d.broken || !d.have || len(d.frame) < 3 {
 			return nil, false, false
 		}

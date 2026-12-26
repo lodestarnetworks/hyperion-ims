@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -76,6 +77,11 @@ type Services struct {
 func (s Services) Clone() Services {
 	s.Barring.Callers = slices.Clone(s.Barring.Callers)
 	s.Barring.Prefixes = slices.Clone(s.Barring.Prefixes)
+	if o := s.Barring.Operator; o != nil {
+		c := *o
+		c.Prefixes = slices.Clone(o.Prefixes)
+		s.Barring.Operator = &c
+	}
 	s.CUG.Groups = slices.Clone(s.CUG.Groups)
 	s.Alerting.Members = slices.Clone(s.Alerting.Members)
 	s.Identities = slices.Clone(s.Identities)
@@ -148,6 +154,46 @@ type Barring struct {
 	// Prefixes bars dialled numbers starting with any of these (E.164
 	// without +, or as dialled).
 	Prefixes []string `json:"prefixes"`
+	// Operator is barring the operator imposes (operator determined
+	// barring, TS 22.041). It applies with the subscriber's own, and only
+	// the management API changes it (a console save keeps it): Ut and
+	// service codes set the subscriber's own barring alone (TS 24.611).
+	Operator *OperatorBarring `json:"operator,omitempty"`
+}
+
+// OperatorBarring is barring imposed by the operator.
+type OperatorBarring struct {
+	AllIncoming       bool     `json:"all_incoming,omitempty"`
+	AllOutgoing       bool     `json:"all_outgoing,omitempty"`
+	International     bool     `json:"international,omitempty"`
+	InternationalHome bool     `json:"international_except_home,omitempty"`
+	Premium           bool     `json:"premium,omitempty"`
+	Prefixes          []string `json:"prefixes,omitempty"`
+	// Password is the barring password the operator issued: service codes
+	// that change the subscriber's barring need it (or, when it is not
+	// set, the voicemail PIN).
+	Password string `json:"password,omitempty"`
+}
+
+func (o *OperatorBarring) empty() bool {
+	return o == nil || !o.AllIncoming && !o.AllOutgoing && !o.International && !o.InternationalHome && !o.Premium &&
+		len(o.Prefixes) == 0 && o.Password == ""
+}
+
+// Effective is the barring that applies: the subscriber's own and the
+// operator's together.
+func (b Barring) Effective() Barring {
+	o := b.Operator
+	if o == nil {
+		return b
+	}
+	b.AllIncoming = b.AllIncoming || o.AllIncoming
+	b.AllOutgoing = b.AllOutgoing || o.AllOutgoing
+	b.International = b.International || o.International
+	b.InternationalHome = b.InternationalHome || o.InternationalHome
+	b.Premium = b.Premium || o.Premium
+	b.Prefixes = append(slices.Clone(b.Prefixes), o.Prefixes...)
+	return b
 }
 
 // FaxSettings are a subscriber's fax settings.
@@ -176,18 +222,37 @@ func Defaults(c *config.Config) Services {
 }
 
 // Validate checks settings coming from the console or the API.
-func (s *Services) Validate() error {
+func (s *Services) Validate() error { return s.validate(nil) }
+
+// validate is Validate for settings that replace prev (nil: none). A
+// forwarding target or flexible alerting member becomes the Request-URI of
+// a forwarded INVITE, so a URI one must be plain, as the parser takes one
+// from the wire (sip.PlainRequestURI): forwarding reads the URI between a
+// '<' and the next '>' wherever they stand. One that prev holds already,
+// stored before this rule or replicated from an older node, is taken as
+// it is, before it is parsed, so it does not stop the subscriber's other
+// settings from changing: older code checked alerting members by their
+// prefix alone ("sip:bob@" passed), and replicated settings are not
+// validated. Where it is used, one that is not plain is skipped
+// (TAS.plainTarget).
+func (s *Services) validate(prev *Services) error {
+	plainURI := func(v string) bool {
+		if _, err := sip.ParseURI(v); err != nil {
+			return false
+		}
+		return sip.PlainRequestURI(v)
+	}
 	switch s.OIR {
 	case "", "off", "permanent", "temporary-restricted", "temporary-allowed":
 	default:
 		return errors.New("oir must be off, permanent, temporary-restricted or temporary-allowed")
 	}
 	for _, t := range []string{s.Forwarding.Unconditional, s.Forwarding.Busy, s.Forwarding.NoAnswer, s.Forwarding.NotReachable} {
-		if t == "" || t == "voicemail" {
+		if t == "" || t == "voicemail" || prev.hasTarget(t) {
 			continue
 		}
 		if strings.HasPrefix(t, "sip:") || strings.HasPrefix(t, "tel:") {
-			if _, err := sip.ParseURI(t); err != nil {
+			if !plainURI(t) {
 				return fmt.Errorf("forwarding target %q is not a valid URI", t)
 			}
 			continue
@@ -208,6 +273,16 @@ func (s *Services) Validate() error {
 	for _, n := range append(append([]string{}, s.Barring.Callers...), s.Barring.Prefixes...) {
 		if !isDialString(n) {
 			return fmt.Errorf("%q is not a number", n)
+		}
+	}
+	if o := s.Barring.Operator; o != nil {
+		for _, n := range o.Prefixes {
+			if !isDialString(n) {
+				return fmt.Errorf("operator barring: %q is not a number", n)
+			}
+		}
+		if p := o.Password; p != "" && (len(p) < 4 || len(p) > 12 || !isDigits(p)) {
+			return errors.New("the barring password must be 4 to 12 digits")
 		}
 	}
 	switch s.MCID {
@@ -234,7 +309,13 @@ func (s *Services) Validate() error {
 		return errors.New("a flexible alerting group has at most 20 members")
 	}
 	for _, m := range s.Alerting.Members {
-		if !isDialString(m) && !strings.HasPrefix(m, "sip:") && !strings.HasPrefix(m, "tel:") {
+		switch {
+		case isDialString(m) || prev.hasTarget(m):
+		case strings.HasPrefix(m, "sip:") || strings.HasPrefix(m, "tel:"):
+			if !plainURI(m) {
+				return fmt.Errorf("flexible alerting member %q is not a valid URI", m)
+			}
+		default:
 			return errors.New("flexible alerting members are numbers or SIP addresses")
 		}
 	}
@@ -261,6 +342,24 @@ func (s *Services) Validate() error {
 		}
 	}
 	return nil
+}
+
+// hasTarget reports whether settings (nil: none) hold a value as a
+// forwarding target or a flexible alerting member, as stored or as
+// sip.PlusIdentity writes it: the console, MMI codes and Ut save
+// forwarding targets that way (TAS.normalizeForwarding), so an edit of
+// another setting rewrites a stored sip:447700900123@host;user=phone.
+func (s *Services) hasTarget(v string) bool {
+	if s == nil || v == "" {
+		return false
+	}
+	f := s.Forwarding
+	for _, held := range append([]string{f.Unconditional, f.Busy, f.NoAnswer, f.NotReachable}, s.Alerting.Members...) {
+		if v == held || held != "" && v == sip.PlusIdentity(held) {
+			return true
+		}
+	}
+	return false
 }
 
 func isDigits(s string) bool {
@@ -348,13 +447,14 @@ func (s *Store) update(key string, defaults Services, edit func(*Services) error
 	if !ok {
 		v = defaults
 	}
+	prev := v // published profiles are immutable (replaceLocked)
 	// An edit may change an element in place before validation or a
 	// failed disk write. Leave both the previous value and defaults intact.
 	v = v.Clone()
 	if err := edit(&v); err != nil {
 		return Services{}, err
 	}
-	if err := v.Validate(); err != nil {
+	if err := v.validate(&prev); err != nil {
 		return Services{}, err
 	}
 	if v.OIR == "" {
@@ -365,10 +465,12 @@ func (s *Store) update(key string, defaults Services, edit func(*Services) error
 		return Services{}, err
 	}
 	if s.OnSet != nil {
-		go s.OnSet(key, v.Clone())
+		f, cp := s.OnSet, v.Clone()
+		safe.Go(nil, "tas settings copy", func() { f(key, cp) })
 	}
 	if s.OnLocal != nil {
-		go s.OnLocal(key)
+		f := s.OnLocal
+		safe.Go(nil, "tas settings replication", func() { f(key) })
 	}
 	return v, nil
 }
@@ -417,7 +519,7 @@ func (s *Store) Delete(key string) error {
 	l := s.OnLocal
 	s.mu.Unlock()
 	if err == nil && l != nil {
-		go l(key)
+		safe.Go(nil, "tas settings replication", func() { l(key) })
 	}
 	return err
 }

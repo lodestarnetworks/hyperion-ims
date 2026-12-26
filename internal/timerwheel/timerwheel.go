@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/gopool"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 const (
@@ -171,10 +172,10 @@ func (w *Wheel) dispatch(fn func()) {
 func (w *Wheel) Stats() (uint64, uint64) { return w.missed.Load(), w.saturated.Load() }
 
 // fire runs a callback; panics are contained so one bad callback cannot
-// stop every timer.
+// stop every timer, and logged and counted (package safe) so that none
+// goes unnoticed.
 func fire(fn func()) {
-	defer func() { _ = recover() }()
-	fn()
+	safe.Run(nil, "timer callback", fn)
 }
 
 // Stop ends the wheel's goroutine.

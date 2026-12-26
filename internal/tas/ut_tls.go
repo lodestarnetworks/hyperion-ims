@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
+
+	"golang.org/x/net/netutil"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 var nafTLS12Suites = []uint16{
@@ -59,14 +62,15 @@ func (t *TAS) startUtTLS() error {
 	if err != nil {
 		return fmt.Errorf("Ut TLS listen: %w", err)
 	}
-	srv := &http.Server{Addr: ln.Addr().String(), TLSConfig: cfg, Handler: t.nafTLSHandler(u.NAFHost), ReadHeaderTimeout: 10 * time.Second}
+	srv := utServer(ln.Addr().String(), t.nafTLSHandler(u.NAFHost))
+	srv.TLSConfig = cfg
 	t.utTLSSrv = srv
-	go func() {
-		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	safe.Go(t.Log, "tas Ut TLS server", func() {
+		if err := srv.ServeTLS(netutil.LimitListener(ln, utMaxConns), "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			t.Log.Error("Ut TLS server failed", "addr", srv.Addr, "err", err)
 			t.Emit("tas.ut", "tas", srv.Addr, "Ut TLS server failed: "+err.Error(), nil)
 		}
-	}()
+	})
 	return nil
 }
 

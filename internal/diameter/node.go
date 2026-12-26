@@ -8,11 +8,14 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // AppSpec declares an application supported by the node.
@@ -36,6 +39,10 @@ type PeerConfig struct {
 	Members   []string          `yaml:"members" json:"members"`           // CNF member scope ("*" = all)
 	Labels    map[string]string `yaml:"labels" json:"labels,omitempty"`
 	TLS       *tls.Config       `yaml:"-" json:"-"`
+	// Sources are the networks the peer may connect from, besides the IP
+	// of Address (when Address is an IP literal). An inbound connection
+	// is admitted under the peer's name only from these addresses.
+	Sources []netip.Prefix `yaml:"sources" json:"sources,omitempty"`
 }
 
 // Route maps a destination realm to an ordered list of peer hosts.
@@ -53,17 +60,23 @@ type Hooks struct {
 
 // Config configures a Diameter node.
 type Config struct {
-	OriginHost        string
-	OriginRealm       string
-	HostAliases       []string
-	HostIPs           []net.IP
-	ProductName       string
-	VendorID          uint32
-	FirmwareRevision  uint32
-	WatchdogInterval  time.Duration
-	RequestTimeout    time.Duration
-	HandlerTimeout    time.Duration
-	MaxInflight       int
+	OriginHost       string
+	OriginRealm      string
+	HostAliases      []string
+	HostIPs          []net.IP
+	ProductName      string
+	VendorID         uint32
+	FirmwareRevision uint32
+	WatchdogInterval time.Duration
+	RequestTimeout   time.Duration
+	HandlerTimeout   time.Duration
+	MaxInflight      int
+	// AllowUnknownPeers admits inbound connections from hosts that are not
+	// configured peers, and configured peers that have neither an IP
+	// address nor sources from anywhere. Without it a connection is
+	// admitted only from a configured peer's own addresses, under that
+	// peer's name. A configured peer's name is never admitted from
+	// addresses that are not its own.
 	AllowUnknownPeers bool
 	Peers             []PeerConfig
 	Routes            []Route
@@ -73,6 +86,16 @@ type Config struct {
 	Logger      *slog.Logger
 	// DSCP marks every peer connection with this DiffServ code point (0 = unset).
 	DSCP int
+	// WriteTimeout bounds the writing of one message (default 10 s). A
+	// peer that accepts nothing for that long is not reading, and its
+	// connection is closed so that requests fail over.
+	WriteTimeout time.Duration
+	// MaxConnections bounds the connections the listeners keep open at
+	// once (default 256), and MaxPendingCER those of them that have not
+	// finished the capabilities exchange (default 32; at most 8 of these
+	// from one address). Connections beyond them are closed at once.
+	MaxConnections int
+	MaxPendingCER  int
 }
 
 // Node is a Diameter endpoint that serves applications and originates
@@ -98,6 +121,11 @@ type Node struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	dup     *dupCache
+
+	listenOnce sync.Once
+	refusedAt  atomic.Int64  // when a refused connection was last logged
+	suppressed atomic.Uint64 // refused connections not logged since
+	inbound    inboundLimits
 }
 
 // NewNode creates a node. Register handlers before calling Listen/Start.
@@ -117,12 +145,22 @@ func NewNode(cfg Config) *Node {
 	if cfg.MaxInflight <= 0 {
 		cfg.MaxInflight = 4096
 	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 10 * time.Second
+	}
+	if cfg.MaxConnections <= 0 {
+		cfg.MaxConnections = 256
+	}
+	if cfg.MaxPendingCER <= 0 {
+		cfg.MaxPendingCER = 32
+	}
 	if cfg.ProductName == "" {
 		cfg.ProductName = "Hyperion IMS"
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	cfg.Peers = normalisePeers(cfg.Peers)
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:      cfg,
@@ -195,14 +233,10 @@ func (n *Node) addCapabilities(m *Message, p *Peer, common map[uint32]bool) {
 	n.addIdentity(m)
 	ips := n.cfg.HostIPs
 	if len(ips) == 0 {
-		if ta, ok := p.conn.LocalAddr().(*net.TCPAddr); ok {
-			ips = []net.IP{ta.IP}
-		} else if host, _, err := net.SplitHostPort(p.conn.LocalAddr().String()); err == nil {
-			for _, h := range strings.Split(host, "/") {
-				if ip := net.ParseIP(h); ip != nil {
-					ips = append(ips, ip)
-				}
-			}
+		// The connection's own addresses, taken when it was set up: a
+		// closed SCTP association reports none (LocalAddr is nil).
+		for _, ip := range p.localIPs {
+			ips = append(ips, net.IP(ip.AsSlice()))
 		}
 	}
 	if len(ips) == 0 {
@@ -268,13 +302,143 @@ func appAllowed(list []string, id uint32) bool {
 	return false
 }
 
-func (n *Node) matchPeerConfig(host string) *PeerConfig {
-	for i := range n.cfg.Peers {
-		if hostMatches(n.cfg.Peers[i].Host, host) {
-			return &n.cfg.Peers[i]
+// normalisePeers copies the peer list with its sources in the form
+// connections report addresses in (IPv4-mapped prefixes as IPv4).
+func normalisePeers(in []PeerConfig) []PeerConfig {
+	out := append([]PeerConfig(nil), in...)
+	for i := range out {
+		var src []netip.Prefix
+		for _, p := range out[i].Sources {
+			if !p.IsValid() {
+				continue
+			}
+			if a := p.Addr(); a.Is4In6() { // ::ffff:a.b.c.d/n is a.b.c.d/(n-96)
+				p = netip.PrefixFrom(a.Unmap(), max(p.Bits()-96, 0))
+			}
+			src = append(src, p.Masked())
+		}
+		out[i].Sources = src
+	}
+	return out
+}
+
+// addrIPs returns the IP addresses of a transport address: one for TCP,
+// every address of the association for SCTP ("ip1/ip2:port").
+func addrIPs(a net.Addr) []netip.Addr {
+	switch v := a.(type) {
+	case nil:
+		return nil
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(v.IP); ok {
+			return []netip.Addr{ip.Unmap()}
+		}
+		return nil
+	}
+	s := a.String()
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		s = s[:i]
+	}
+	var out []netip.Addr
+	for _, h := range strings.Split(s, "/") {
+		if ip, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
+			out = append(out, ip.Unmap().WithZone(""))
 		}
 	}
-	return nil
+	return out
+}
+
+// own returns the IP of the peer's Address, if that is an IP literal.
+func (pc *PeerConfig) own() (netip.Addr, bool) {
+	ap, err := netip.ParseAddrPort(pc.Address)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ap.Addr().Unmap().WithZone(""), true
+}
+
+// bound reports whether the peer has addresses that a connection can be
+// checked against.
+func (pc *PeerConfig) bound() bool {
+	_, ok := pc.own()
+	return ok || len(pc.Sources) > 0
+}
+
+// admits reports whether a connection from the addresses ips may be the
+// peer: each is the IP of its Address or within one of its Sources. A
+// multi-homed SCTP peer names its own further addresses in its INIT, so
+// every address of the association must be the peer's.
+func (pc *PeerConfig) admits(ips []netip.Addr) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	own, hasOwn := pc.own()
+	for _, ip := range ips {
+		ok := hasOwn && ip == own
+		for _, s := range pc.Sources {
+			ok = ok || s.Contains(ip)
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// admit decides whether an inbound connection from the addresses ips
+// whose CER names host may open, and as which configured peer. The
+// Origin-Host is only the sender's claim: it selects a configured peer,
+// which is then admitted from its own addresses alone, so that no other
+// host can take its name, its traffic and the requests only it may send
+// (RFC 6733 §2.7 leaves peer authorisation to the node; without TLS the
+// source address is what can be checked). why is empty when the
+// connection is admitted; pc is then nil for an unknown peer
+// (AllowUnknownPeers).
+func (n *Node) admit(host string, ips []netip.Addr) (pc *PeerConfig, why string) {
+	for i := range n.cfg.Peers {
+		c := &n.cfg.Peers[i]
+		switch {
+		case !hostMatches(c.Host, host):
+			continue
+		case c.admits(ips):
+			return c, ""
+		case c.bound():
+			why = "source address is not one of this peer's"
+		case n.cfg.AllowUnknownPeers:
+			return c, ""
+		default:
+			why = "no address or sources are configured for this peer"
+		}
+	}
+	if why == "" && !n.cfg.AllowUnknownPeers {
+		why = "peer not configured"
+	}
+	return nil, why
+}
+
+// knownSource reports whether ips are the addresses of a configured peer.
+func (n *Node) knownSource(ips []netip.Addr) bool {
+	for i := range n.cfg.Peers {
+		if n.cfg.Peers[i].admits(ips) {
+			return true
+		}
+	}
+	return false
+}
+
+// refuse closes an inbound connection at once. Refusals are logged at
+// most once a second, so that a scan cannot flood the log.
+func (n *Node) refuse(conn net.Conn, why string) {
+	addr := "unknown"
+	if a := conn.RemoteAddr(); a != nil {
+		addr = a.String()
+	}
+	_ = conn.Close()
+	now, last := time.Now().UnixNano(), n.refusedAt.Load()
+	if now-last < int64(time.Second) || !n.refusedAt.CompareAndSwap(last, now) {
+		n.suppressed.Add(1)
+		return
+	}
+	n.log.Warn("diameter connection refused", "address", addr, "reason", why, "unlogged_refusals", n.suppressed.Swap(0))
 }
 
 func (n *Node) servesRealm(r string) bool {
@@ -336,7 +500,7 @@ func (n *Node) handleRequest(p *Peer, m *Message, decodeErr error) {
 		return
 	}
 	if st := p.State(); st != StateOpen && st != StateSuspect {
-		p.log.Warn("diameter request before capabilities exchange; closing", "code", m.Code)
+		p.logger().Warn("diameter request before capabilities exchange; closing", "code", m.Code)
 		p.close()
 		return
 	}
@@ -392,17 +556,15 @@ func (n *Node) handleRequest(p *Peer, m *Message, decodeErr error) {
 	}
 	go func() {
 		defer func() { <-n.sem }()
+		defer safe.Recover(n.log, "diameter request")
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.HandlerTimeout)
 		defer cancel()
 		var ans *Message
 		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					n.log.Error("diameter handler panic", "app", AppName(m.AppID), "cmd", m.Code, "panic", r)
-					ans = m.ErrorAnswer(ResultUnableToComply, "internal error")
-				}
-			}()
+			defer safe.Handle(n.log, "diameter handler "+AppName(m.AppID)+" "+itoa(m.Code), func(any) {
+				ans = m.ErrorAnswer(ResultUnableToComply, "internal error")
+			})
 			ans = h(ctx, p, m)
 		}()
 		if ans == nil {
@@ -510,8 +672,13 @@ func (n *Node) route(host, realm string, app uint32) []*Peer {
 			out = append(out, p)
 		}
 	}
+	// Connections with one identity are tried in the order they opened:
+	// the one open longest keeps the traffic, so a newer connection under
+	// the same name cannot take it over (RFC 6733 §5.6.4 keeps a single
+	// connection per peer). A broken connection leaves the list when its
+	// watchdog finds it out.
 	byOpened := func(list []*Peer) {
-		sort.Slice(list, func(i, j int) bool { return list[i].opened().After(list[j].opened()) })
+		sort.Slice(list, func(i, j int) bool { return list[i].opened().Before(list[j].opened()) })
 		for _, p := range list {
 			add(p)
 		}
@@ -597,12 +764,14 @@ func (n *Node) Disconnect(host string, cause uint32) int {
 	}
 	n.mu.RUnlock()
 	for _, p := range list {
-		n.sendDPR(p, cause)
+		n.sendDPR(context.Background(), p, cause)
 	}
 	return len(list)
 }
 
-func (n *Node) sendDPR(p *Peer, cause uint32) {
+// sendDPR asks the peer to disconnect (waiting for its answer at most 2 s,
+// or until ctx ends) and closes the connection.
+func (n *Node) sendDPR(ctx context.Context, p *Peer, cause uint32) {
 	if p.Open() {
 		dpr := NewRequest(CmdDisconnectPeer, AppCommon)
 		dpr.Flags = FlagRequest
@@ -610,11 +779,39 @@ func (n *Node) sendDPR(p *Peer, cause uint32) {
 		n.addIdentity(dpr)
 		dpr.Add(DisconnectCause.U32(cause))
 		p.setState(StateClosing)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_, _ = p.roundTrip(ctx, dpr, true)
 		cancel()
 	}
 	p.close()
+}
+
+// warnAdmission tells the operator, when the node starts listening, which
+// peers its admission rules leave out or let in from anywhere.
+func (n *Node) warnAdmission() {
+	if n.cfg.AllowUnknownPeers {
+		n.log.Warn("diameter: unknown peers are admitted (allow_unknown_peers): any host that reaches a listener " +
+			"can connect under a name no configured peer has, and configured peers without an address or sources from anywhere")
+		return
+	}
+	for _, pc := range n.cfg.Peers {
+		if !pc.bound() {
+			n.log.Warn("diameter peer has no IP address or sources, so it cannot connect to this node's listeners", "peer", pc.Host)
+		}
+	}
+}
+
+// CloseListeners stops accepting connections and leaves those already
+// made as they are, so that a node replacing this one can listen on the
+// same addresses before this one is closed.
+func (n *Node) CloseListeners() {
+	n.mu.Lock()
+	lns := n.listeners
+	n.listeners = nil
+	n.mu.Unlock()
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
 }
 
 // Listen starts accepting connections. transport is tcp, sctp or tls.
@@ -641,9 +838,11 @@ func (n *Node) Listen(transport, addr string, tlsConf *tls.Config) (net.Addr, er
 	n.mu.Lock()
 	n.listeners = append(n.listeners, ln)
 	n.mu.Unlock()
+	n.listenOnce.Do(n.warnAdmission)
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
+		defer safe.Recover(n.log, "diameter listener")
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -654,10 +853,28 @@ func (n *Node) Listen(transport, addr string, tlsConf *tls.Config) (net.Addr, er
 				time.Sleep(100 * time.Millisecond)
 				continue
 			}
+			// Only configured peers can be admitted: a connection from
+			// anywhere else is closed before anything is read from it.
+			ips := addrIPs(conn.RemoteAddr())
+			if !n.cfg.AllowUnknownPeers && !n.knownSource(ips) {
+				n.refuse(conn, "not the address of a configured peer")
+				continue
+			}
+			var src netip.Addr
+			if len(ips) > 0 {
+				src = ips[0]
+			}
+			slot, why := n.inbound.take(src, n.cfg.MaxConnections, n.cfg.MaxPendingCER)
+			if slot == nil {
+				n.refuse(conn, why)
+				continue
+			}
 			n.wg.Add(1)
 			go func() {
 				defer n.wg.Done()
-				n.serveConn(conn, transport, nil, false)
+				defer slot.release()
+				defer safe.Handle(n.log, "diameter connection", func(any) { _ = conn.Close() })
+				n.serve(conn, transport, nil, false, slot)
 			}()
 		}
 	}()
@@ -684,23 +901,13 @@ func (n *Node) Start() {
 func (n *Node) maintain(pc *PeerConfig) {
 	backoff := time.Second
 	for !n.closing.Load() {
-		conn, err := dialPeer(n.ctx, pc)
-		if err != nil {
-			n.log.Debug("diameter dial failed", "peer", pc.Host, "address", pc.Address, "err", err)
-		} else {
-			start := time.Now()
-			p := n.serveConn(conn, pc.Transport, pc, true)
-			if time.Since(start) > 30*time.Second {
-				backoff = time.Second
-			}
-			if p != nil {
-				p.mu.Lock()
-				cause := p.discCause
-				p.mu.Unlock()
-				if cause == int64(DisconnectDoNotWantToTalkToYou) {
-					backoff = 5 * time.Minute
-				}
-			}
+		var long, refused bool
+		safe.Run(n.log, "diameter peer "+pc.Host, func() { long, refused = n.connect(pc) })
+		if long {
+			backoff = time.Second
+		}
+		if refused {
+			backoff = 5 * time.Minute
 		}
 		select {
 		case <-n.ctx.Done():
@@ -711,6 +918,28 @@ func (n *Node) maintain(pc *PeerConfig) {
 			backoff *= 2
 		}
 	}
+}
+
+// connect dials the peer and serves the connection until it ends. It
+// reports whether the connection lasted long enough to start the back-off
+// again, and whether the peer asked not to be called again. A panic ends
+// only this attempt; maintain dials again.
+func (n *Node) connect(pc *PeerConfig) (long, refused bool) {
+	conn, err := dialPeer(n.ctx, pc)
+	if err != nil {
+		n.log.Debug("diameter dial failed", "peer", pc.Host, "address", pc.Address, "err", err)
+		return false, false
+	}
+	defer safe.Handle(n.log, "diameter peer "+pc.Host, func(any) { _ = conn.Close() })
+	start := time.Now()
+	p := n.serveConn(conn, pc.Transport, pc, true)
+	long = time.Since(start) > 30*time.Second
+	if p != nil {
+		p.mu.Lock()
+		refused = p.discCause == int64(DisconnectDoNotWantToTalkToYou)
+		p.mu.Unlock()
+	}
+	return long, refused
 }
 
 func dialPeer(ctx context.Context, pc *PeerConfig) (net.Conn, error) {
@@ -728,8 +957,16 @@ func dialPeer(ctx context.Context, pc *PeerConfig) (net.Conn, error) {
 	}
 }
 
-// serveConn runs one connection to completion and returns its peer.
+// serveConn runs one connection to completion and returns its peer, or
+// nil when the connection was gone before it could be served. A panic
+// while serving it ends only this connection.
 func (n *Node) serveConn(conn net.Conn, transport string, pc *PeerConfig, initiator bool) *Peer {
+	return n.serve(conn, transport, pc, initiator, nil)
+}
+
+// serve is serveConn for a connection that holds an inbound slot (nil for
+// one the node dialled).
+func (n *Node) serve(conn net.Conn, transport string, pc *PeerConfig, initiator bool, slot *inboundSlot) *Peer {
 	if n.closing.Load() {
 		_ = conn.Close()
 		return nil
@@ -740,6 +977,13 @@ func (n *Node) serveConn(conn net.Conn, transport string, pc *PeerConfig, initia
 		}
 	}
 	p := newPeer(n, conn, transport, initiator, pc)
+	if p == nil {
+		_ = conn.Close()
+		n.log.Debug("diameter connection ended before it could be served", "transport", transport)
+		return nil
+	}
+	p.slot = slot
+	defer safe.Handle(p.logger(), "diameter connection", func(any) { p.close() })
 	n.addPeer(p)
 	// A peer may send its capabilities as soon as TCP connects. Set the
 	// initial state before the reader can dispatch a message or EOF.
@@ -770,11 +1014,11 @@ func (n *Node) serveConn(conn net.Conn, transport string, pc *PeerConfig, initia
 		common := n.commonApps(remoteApps(cea), pc)
 		p.applyCapabilities(cea, pc, common)
 		p.setState(StateOpen)
-		p.log.Info("diameter peer connected", "host", p.Host(), "realm", p.Realm(), "initiator", true)
+		p.logger().Info("diameter peer connected", "host", p.Host(), "realm", p.Realm(), "initiator", true)
 	} else {
 		time.AfterFunc(10*time.Second, func() {
 			if p.State() == StateWaitCER {
-				p.log.Warn("diameter CER timeout")
+				p.logger().Warn("diameter CER timeout")
 				p.close()
 			}
 		})
@@ -801,12 +1045,22 @@ func (n *Node) Close(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, p := range peers {
 		wg.Add(1)
-		go func() { defer wg.Done(); n.sendDPR(p, DisconnectRebooting) }()
+		go func() { defer wg.Done(); n.sendDPR(ctx, p, DisconnectRebooting) }()
 	}
-	wg.Wait()
+	waitFor(ctx, wg.Wait)
+	// A peer that has not answered its DPR by now is closed: a stalled
+	// peer must not hold up a shutdown or a configuration reload.
+	for _, p := range peers {
+		p.close()
+	}
 	n.cancel()
+	waitFor(ctx, n.wg.Wait)
+}
+
+// waitFor runs wait until it returns or ctx ends.
+func waitFor(ctx context.Context, wait func()) {
 	done := make(chan struct{})
-	go func() { n.wg.Wait(); close(done) }()
+	go func() { wait(); close(done) }()
 	select {
 	case <-done:
 	case <-ctx.Done():

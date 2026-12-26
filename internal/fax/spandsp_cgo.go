@@ -378,35 +378,37 @@ const (
 	tagBitsPerSamp  = 258
 )
 
-// Raster reads every page of a bilevel TIFF (any compression libtiff
+// rasterEach reads the pages of a bilevel TIFF (any compression libtiff
 // knows, such as the T.4/T.6 of received faxes) into bitmaps with 1 for
-// black.
-func Raster(path string) ([]Page, error) {
+// black, and gives each to fn in turn. A page's size is checked against
+// the limits before its bitmap is made.
+func rasterEach(path string, lim rasterLimits, fn func(Page) error) error {
 	l, err := tiffLib()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	cp, cm := C.CString(path), C.CString("r")
 	defer C.free(unsafe.Pointer(cp))
 	defer C.free(unsafe.Pointer(cm))
 	tif := C.hx_tiff_open(l.syms["TIFFOpen"], cp, cm)
 	if tif == nil {
-		return nil, fmt.Errorf("fax: cannot read %s as TIFF", path)
+		return fmt.Errorf("fax: cannot read %s as TIFF", path)
 	}
 	defer C.hx_i_p(l.syms["TIFFClose"], tif)
-	var pages []Page
+	var n int
+	var total int64
 	for {
 		var w, h C.uint32_t
 		var bps, photo, unit C.uint16_t
 		var xr, yr C.float
 		get := l.syms["TIFFGetField"]
 		if C.hx_tiff_get_u32(get, tif, tagImageWidth, &w) == 0 || C.hx_tiff_get_u32(get, tif, tagImageLength, &h) == 0 {
-			return nil, errors.New("fax: TIFF page without a size")
+			return errors.New("fax: TIFF page without a size")
 		}
 		bps = 1
 		C.hx_tiff_get_u16(get, tif, tagBitsPerSamp, &bps)
 		if bps != 1 {
-			return nil, fmt.Errorf("fax: TIFF page has %d bits per sample, not 1", bps)
+			return fmt.Errorf("fax: TIFF page has %d bits per sample, not 1", bps)
 		}
 		C.hx_tiff_get_u16(get, tif, tagPhotometric, &photo)
 		unit = 2
@@ -417,19 +419,26 @@ func Raster(path string) ([]Page, error) {
 		if unit == 3 { // per centimetre
 			xr, yr = xr*2.54, yr*2.54
 		}
-		if w == 0 || h == 0 || w > 10000 || h > 40000 {
-			return nil, fmt.Errorf("fax: TIFF page of %dx%d", w, h)
+		size := (int64(w) + 7) / 8 * int64(h)
+		if w == 0 || h == 0 || w > 10000 || h > 40000 || size > maxPageBytes {
+			return fmt.Errorf("fax: TIFF page of %dx%d", w, h)
+		}
+		if n++; n > lim.pages {
+			return fmt.Errorf("fax: TIFF of more than %d pages", lim.pages)
+		}
+		if total += size; total > lim.bytes {
+			return fmt.Errorf("fax: TIFF of more than %d MiB of pages", lim.bytes>>20)
 		}
 		stride := int(C.hx_tiff_l_p(l.syms["TIFFScanlineSize"], tif))
-		if stride < (int(w)+7)/8 {
-			return nil, errors.New("fax: TIFF scanline size")
+		if stride < (int(w)+7)/8 || stride > 1<<20 {
+			return errors.New("fax: TIFF scanline size")
 		}
 		p := Page{Width: int(w), Height: int(h), XRes: float64(xr), YRes: float64(yr), Stride: (int(w) + 7) / 8}
 		p.Bits = make([]byte, p.Stride*p.Height)
 		line := make([]byte, stride)
 		for y := 0; y < p.Height; y++ {
 			if C.hx_tiff_scanline(l.syms["TIFFReadScanline"], tif, unsafe.Pointer(&line[0]), C.uint32_t(y)) < 0 {
-				return nil, fmt.Errorf("fax: TIFF row %d unreadable", y)
+				return fmt.Errorf("fax: TIFF row %d unreadable", y)
 			}
 			row := p.Bits[y*p.Stride : (y+1)*p.Stride]
 			copy(row, line)
@@ -439,10 +448,12 @@ func Raster(path string) ([]Page, error) {
 				}
 			}
 		}
-		pages = append(pages, p)
+		if err := fn(p); err != nil {
+			return err
+		}
 		if C.hx_i_p(l.syms["TIFFReadDirectory"], tif) == 0 {
 			break
 		}
 	}
-	return pages, nil
+	return nil
 }

@@ -3,6 +3,7 @@ package tas
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
@@ -248,27 +250,32 @@ func (t *TAS) ussdCall(r *proxy.Request, s served, code string) {
 		}
 	}
 	t.answer(r, d, body, sip.Header{Name: sip.HdrRecvInfo, Value: ussdPackage}, sip.Header{Name: sip.HdrAccept, Value: ussdType + ", application/sdp, multipart/mixed"})
-	go func() {
-		defer func() {
-			if recover() != nil {
-				t.Log.Error("USSD service panic")
-			}
-			sess.cancel()
-			d.hangup("")
-		}()
-		// answer owns the INVITE timeout. Do not execute a service or
-		// change a setting before the handset confirms this dialog.
-		select {
-		case <-d.acked:
-		case <-sess.ctx.Done():
-			return
-		}
-		if sess.ctx.Err() != nil {
-			return
-		}
-		t.Emit("tas.ussd", "tas", s.key, "USSD session", nil)
-		t.runUSSD(sess, code)
+	safe.Go(t.Log, "tas USSD session", func() { t.serveUSSD(sess, code) })
+}
+
+// serveUSSD runs the service for a USSI session's string once the handset
+// has confirmed the dialog, then ends the session. A panic in the service
+// is logged with its stack and counted (and logged as "USSD service
+// panic", as before), and the session still ends.
+func (t *TAS) serveUSSD(sess *ussdSession, code string) {
+	d := sess.d
+	defer func() {
+		sess.cancel()
+		d.hangup("")
 	}()
+	defer safe.Handle(t.Log, "tas USSD session", func(any) { t.Log.Error("USSD service panic") })
+	// answer owns the INVITE timeout. Do not execute a service or
+	// change a setting before the handset confirms this dialog.
+	select {
+	case <-d.acked:
+	case <-sess.ctx.Done():
+		return
+	}
+	if sess.ctx.Err() != nil {
+		return
+	}
+	t.Emit("tas.ussd", "tas", sess.s.key, "USSD session", nil)
+	t.runUSSD(sess, code)
 }
 
 // runUSSD answers a USSD string: supplementary service codes first, then
@@ -415,7 +422,9 @@ func (t *TAS) mmi(s served, code string) (string, bool) {
 	deactivate := proc == "#" || proc == "##"
 	query := proc == "*#"
 	set := func(text string) (string, bool) {
-		if err := t.SaveServices(s.key, svc); err != nil {
+		// The subscriber's own settings: the operator's barring stays as
+		// stored.
+		if err := t.saveServices(s.key, svc, false); err != nil {
 			return "The setting could not be changed: " + err.Error(), true
 		}
 		t.Emit("tas.services", "tas", s.key, "Changed by service code", nil)
@@ -443,6 +452,10 @@ func (t *TAS) mmi(s served, code string) (string, bool) {
 				to = "voicemail"
 			} else if !isDialString(to) {
 				return "That number is not valid.", true
+			}
+			if to != "voicemail" && t.forwardRefusal(s.key, svc, t.targetURI(to)) != "" {
+				// A number the subscriber may not call (forwarding.go).
+				return "Calls cannot be forwarded to that number.", true
 			}
 			if sc == "61" || sc == "004" || sc == "002" {
 				// TS 22.030 Table B.1: SIB is a basic service group,
@@ -509,15 +522,29 @@ func (t *TAS) mmi(s served, code string) (string, bool) {
 		default:
 			p = &svc.Barring.AllIncoming
 		}
+		// Barring by the operator is not the subscriber's to lift.
+		o := svc.Barring.Operator
+		byOperator := o != nil && map[string]bool{"33": o.AllOutgoing, "331": o.International, "332": o.InternationalHome, "35": o.AllIncoming}[sc]
 		if query {
-			if *p {
+			if *p || byOperator {
 				return name + " are barred.", true
 			}
 			return name + " are not barred.", true
 		}
-		// The barring password is the voicemail PIN when one is set.
-		if pin := svc.Voicemail.PIN; pin != "" && arg(0) != pin {
+		// Changes need the barring password (TS 22.030 §6.5.4): the one the
+		// operator issued, or else the voicemail PIN. With neither, whoever
+		// holds the phone could lift the subscriber's barring.
+		pw := svc.Voicemail.PIN
+		if o != nil && o.Password != "" {
+			pw = o.Password
+		}
+		switch {
+		case pw == "":
+			return "Barring cannot be changed from the phone until a barring password is set.", true
+		case subtle.ConstantTimeCompare([]byte(arg(0)), []byte(pw)) != 1:
 			return "The barring password is not correct.", true
+		case deactivate && byOperator:
+			return name + " are barred. The setting could not be changed.", true
 		}
 		*p = activate
 		if activate {

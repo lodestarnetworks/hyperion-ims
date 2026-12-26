@@ -201,12 +201,22 @@ func (n *Node) requestTo(ctx context.Context, d *Dialog, s *DialogSide, method, 
 		if l != nil {
 			sock = l
 		}
+		if !n.permit(m, dst, false, false) {
+			return 0
+		}
 	} else {
-		var err error
-		if dst, err = n.nextHop(ctx, m, Target{}); err != nil {
+		// The route set and the remote target are what the dialog's
+		// parties wrote: the egress guard holds them to every rule, as
+		// it does a relayed request's.
+		dsts, err := n.nextHops(ctx, m, Target{})
+		if err == nil {
+			dsts, err = n.permitted(m, dsts, Target{})
+		}
+		if err != nil {
 			n.Log.Debug("no route for a request inside a dialog", "method", method, "call", d.CallID, "err", err)
 			return 0
 		}
+		dst = dsts[0]
 	}
 	if !usable(sock, dst) {
 		sock = n.Listener(dst.Proto, dst.Addr.Addr())

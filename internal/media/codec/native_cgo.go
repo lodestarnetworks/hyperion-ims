@@ -167,7 +167,13 @@ func openAMR(wb, encoder bool) (amrNative, error) {
 func (a *amrInst) decode(frame []byte, out []int16) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.st == nil || len(frame) == 0 || len(out) == 0 {
+	if a.st == nil || len(frame) == 0 || len(out) < amrFrameSamples(a.wb) {
+		return
+	}
+	// The library reads as many bytes as the frame type in the header
+	// says and writes a whole frame of PCM: a crash in C cannot be
+	// recovered, so nothing else reaches it.
+	if bits, ok := frameBits(a.wb, int(frame[0]>>3)&0x0F); !ok || len(frame) < 1+(bits+7)/8 {
 		return
 	}
 	C.hx_amr_decode(a.fn, a.st, (*C.uchar)(unsafe.Pointer(&frame[0])), (*C.short)(unsafe.Pointer(&out[0])), 0)
@@ -178,6 +184,13 @@ func (a *amrInst) encode(mode int, pcm []int16) ([]byte, error) {
 	defer a.mu.Unlock()
 	if a.st == nil {
 		return nil, errors.New("amr: encoder closed")
+	}
+	// The mode indexes the library's tables (opencore-amrnb crashes on 9).
+	if n := amrSpeechModes(a.wb); mode < 0 || mode >= n {
+		return nil, fmt.Errorf("%s: mode %d is not one of the codec's (0 to %d)", a.l.name, mode, n-1)
+	}
+	if len(pcm) < amrFrameSamples(a.wb) {
+		return nil, fmt.Errorf("%s: %d samples is less than a frame", a.l.name, len(pcm))
 	}
 	out := make([]byte, 128)
 	n := C.hx_amr_encode(a.fn, a.st, C.int(mode), (*C.short)(unsafe.Pointer(&pcm[0])), (*C.uchar)(unsafe.Pointer(&out[0])), 0)
@@ -222,9 +235,21 @@ func newG729() (Codec, error) {
 func (g *g729) SampleRate() int   { return 8000 }
 func (g *g729) FrameSamples() int { return 80 }
 
+// Decode takes a payload of 10-byte frames and at most one 2-byte Annex B
+// comfort noise frame at its end (RFC 3551 section 4.5.6); the library
+// reads two bytes for the latter, so other lengths are refused.
 func (g *g729) Decode(p []byte, out []int16) ([]int16, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.dec == nil {
+		return out, errors.New("g729: closed")
+	}
+	if r := len(p) % 10; r != 0 && r != 2 {
+		return out, fmt.Errorf("g729: a payload of %d bytes", len(p))
+	}
+	if len(p)/10 > 2*maxFrames { // 10 ms frames
+		return out, errTooManyFrames
+	}
 	for len(p) > 0 {
 		n, sid := 10, 0
 		if len(p) < 10 {
@@ -242,6 +267,9 @@ func (g *g729) Decode(p []byte, out []int16) ([]int16, error) {
 func (g *g729) Encode(pcm []int16) ([]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.enc == nil {
+		return nil, errors.New("g729: closed")
+	}
 	out := make([]byte, 0, len(pcm)/8)
 	var frame [10]byte
 	for i := 0; i+80 <= len(pcm); i += 80 {
@@ -301,6 +329,9 @@ func (o *opus) FrameSamples() int { return 320 }
 func (o *opus) Decode(p []byte, out []int16) ([]int16, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.dec == nil {
+		return out, errors.New("opus: closed")
+	}
 	if len(p) == 0 {
 		return out, nil
 	}
@@ -316,6 +347,12 @@ func (o *opus) Decode(p []byte, out []int16) ([]int16, error) {
 func (o *opus) Encode(pcm []int16) ([]byte, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.enc == nil {
+		return nil, errors.New("opus: closed")
+	}
+	if len(pcm) == 0 {
+		return nil, nil
+	}
 	data := make([]byte, 1500)
 	n := C.hx_opus_encode(o.l.syms["opus_encode"], o.enc, (*C.int16_t)(unsafe.Pointer(&pcm[0])), C.int(len(pcm)),
 		(*C.uchar)(unsafe.Pointer(&data[0])), C.int32_t(len(data)))

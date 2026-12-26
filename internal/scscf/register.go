@@ -103,9 +103,17 @@ func (s *SCSCF) register(r *proxy.Request) {
 		r.Reply(403, "Forbidden (not allowed on this IMS)", nil)
 		return
 	}
-	protectedParam := strings.ToLower(cred.Get("integrity-protected"))
+	// Only this network's P-CSCF says whether a REGISTER came over a
+	// security association it set up with the handset (TS 24.229
+	// §5.2.2.1, TS 33.203 §7.4): from anywhere else integrity-protected is
+	// the sender's own claim, and the vectors' keys are not handed out.
+	fromCore := s.Node.E.FromCore(m)
+	protectedParam := ""
+	if fromCore {
+		protectedParam = strings.ToLower(cred.Get("integrity-protected"))
+	}
 	protected := protectedParam == "yes" || protectedParam == "ip-assoc-yes" || protectedParam == "tls-yes"
-	viaPCSCF := protectedParam != "" || m.Has(sip.HdrPath)
+	viaPCSCF := protectedParam != "" || (fromCore && m.Has(sip.HdrPath))
 
 	binds, removeAll, err := s.parseContacts(m)
 	if err != nil {
@@ -140,7 +148,11 @@ func (s *SCSCF) register(r *proxy.Request) {
 			s.challenge(r, impi, impu, pa.scheme, data, viaPCSCF, false)
 			return
 		case pa != nil && cred.Get("response") != "":
-			ok := strings.EqualFold(pa.impi, impi)
+			// The answer counts for the identities the challenge was
+			// issued for: the private identity and the public one in To
+			// (TS 24.229 §5.4.1.2.1), so credentials for one challenge do
+			// not register another public identity.
+			ok := strings.EqualFold(pa.impi, impi) && sip.IdentityKey(pa.impu) == sip.IdentityKey(impu)
 			if ok {
 				if aka.IsAKA(pa.alg) {
 					ok = aka.Verify(&cred, m.Method, m.Body, pa.alg, aka.Password(pa.alg, pa.xres, pa.ik, pa.ck), "")
@@ -164,11 +176,23 @@ func (s *SCSCF) register(r *proxy.Request) {
 			return
 		}
 	}
-	if !authenticated && protected && existing && (dereg || cfg.SCSCF.Auth.SkipProtected) {
+	if !authenticated && protected && existing {
 		// Integrity protected re-/de-registration from an already
-		// registered UE (TS 24.229 §5.4.1.2.1 / §5.4.1.4).
-		authenticated = true
-		s.M.Auth.With("protected").Inc()
+		// registered UE (TS 24.229 §5.4.1.2.1 / §5.4.1.4): only for the
+		// private identity that registered and the bindings it made through
+		// the same P-CSCF. Skipping authentication on a re-registration
+		// (skip_protected) needs IPsec (TS 33.203 §7.4), which binds the
+		// association to the handset that authenticated; it never adds a
+		// binding.
+		switch {
+		case dereg:
+			authenticated = protectedFlow(record, impi, m.Values(sip.HdrPath), binds, removeAll)
+		case cfg.SCSCF.Auth.SkipProtected && protectedParam == "yes":
+			authenticated = protectedFlow(record, impi, m.Values(sip.HdrPath), binds, false)
+		}
+		if authenticated {
+			s.M.Auth.With("protected").Inc()
+		}
 	}
 	if !authenticated {
 		s.challenge(r, impi, impu, scheme, nil, viaPCSCF, false)
@@ -179,6 +203,33 @@ func (s *SCSCF) register(r *proxy.Request) {
 
 var errTooBrief = errors.New("interval too brief")
 
+// protectedFlow reports whether an integrity protected REGISTER may change
+// a registration without authenticating again: it is for the private
+// identity that registered, and every binding it refreshes or removes (all
+// of them for Contact: *) is one that identity made through the P-CSCF the
+// request came through (its Path). A new binding always needs
+// authentication.
+func protectedFlow(rec *registrar.Record, impi string, path []string, binds []*registrar.Contact, removeAll bool) bool {
+	if rec == nil || !strings.EqualFold(rec.IMPI, impi) {
+		return false
+	}
+	if removeAll {
+		for _, c := range rec.Contacts {
+			if !slices.Equal(c.Path, path) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, b := range binds {
+		c := rec.Binding(b)
+		if c == nil || !slices.Equal(c.Path, path) {
+			return false
+		}
+	}
+	return len(binds) > 0
+}
+
 func allZero(b []*registrar.Contact) bool {
 	now := time.Now()
 	for _, c := range b {
@@ -187,6 +238,18 @@ func allZero(b []*registrar.Contact) bool {
 		}
 	}
 	return true
+}
+
+// temporaryIMPU reports whether impu is the temporary public identity of
+// the private identity impi: sip:<IMSI>@<domain> for <IMSI>@<domain> (TS
+// 23.003 §13.4B), as a handset without an ISIM derives both from its IMSI
+// (TS 23.003 §13.3). An IMSI has at most 15 digits (TS 23.003 §2.2).
+func temporaryIMPU(impi, impu string) bool {
+	user, _, ok := strings.Cut(impi, "@")
+	if !ok || len(user) < 6 || len(user) > 15 || strings.Trim(user, "0123456789") != "" {
+		return false
+	}
+	return sip.IdentityKey(impu) == sip.IdentityKey("sip:"+impi)
 }
 
 // parseContacts turns Contact headers into bindings with resolved expiry.
@@ -341,6 +404,8 @@ func cxReason(res cx.Result) string {
 func (s *SCSCF) completeRegistration(r *proxy.Request, impi, impu string, binds []*registrar.Contact, removeAll, existing bool) {
 	cfg := s.Cfg()
 	m := r.In
+	// The private identity that authenticated, before the HSS names its own.
+	authIMPI := impi
 	dereg := removeAll || allZero(binds)
 	var sat uint32
 	switch {
@@ -390,6 +455,36 @@ func (s *SCSCF) completeRegistration(r *proxy.Request, impi, impu string, binds 
 		}
 		if impi2 := saa.IMPI; impi2 != "" {
 			impi = impi2
+		}
+	}
+	if sub != nil && len(sub.AllIdentities()) > 0 && sub.ProfileFor(impu) == nil {
+		switch {
+		case temporaryIMPU(authIMPI, impu):
+			// A handset without an ISIM registers the temporary public
+			// identity derived from the IMSI of its private identity (TS
+			// 23.003 §13.3, §13.4B), which some HSSs leave out of the
+			// profile. It names the subscriber that just authenticated,
+			// and the registration covers the whole subscription.
+			s.Log.Debug("temporary public identity not in the profile", "impi", impi, "impu", impu)
+		case cfg.SCSCF.IMPUCheckLogOnly():
+			s.M.Registrations.With("scscf", "unlisted").Inc()
+			s.Log.Warn("public identity not in the private identity's profile, registered (scscf.impu_check: log)", "impi", impi, "impu", impu)
+			if !existing {
+				s.Emit("reg.unlisted", "scscf", impu, "Registered an identity the subscriber's profile does not list (scscf.impu_check: log)", map[string]any{"impi": impi})
+			}
+		default:
+			// The HSS's profile for the private identity that
+			// authenticated does not hold the public identity in To: that
+			// identity is someone else's, whatever the HSS assigned (TS
+			// 29.228 §6.1.2, TS 24.229 §5.4.1.2.2).
+			s.M.Registrations.With("scscf", "rejected").Inc()
+			s.Log.Warn("registration refused: public identity not in the private identity's profile", "impi", impi, "impu", impu)
+			s.Emit("reg.reject", "scscf", impu, "Registration refused: identity not in the subscriber's profile", map[string]any{"impi": impi})
+			if !existing {
+				go s.sarAsync(impi, impu, cx.SATUserDeregistration)
+			}
+			r.Reply(403, "Forbidden (public identity not in the subscription)", nil)
+			return
 		}
 	}
 	if sub != nil {
@@ -636,8 +731,10 @@ func (s *SCSCF) thirdParty(rec *registrar.Record, req, resp *sip.Message, expire
 		if as.ServiceInfo != "" && reg.Body == nil {
 			reg.SetBody("application/3gpp-ims+xml", []byte(`<?xml version="1.0"?><ims-3gpp version="1"><service-info>`+xmlEscape(as.ServiceInfo)+`</service-info></ims-3gpp>`))
 		}
+		// The AS is the iFC's, a server the S-CSCF is configured to use,
+		// as for the requests it hands an AS (toAS).
 		ctx, cancel := context.WithTimeout(context.Background(), s.Cfg().SCSCF.ISC.Timeout.Duration)
-		res, err := s.Node.SendRequest(ctx, reg, "", s.Cfg().SCSCF.ISC.Timeout.Duration)
+		res, err := s.Node.SendRequestVetted(ctx, reg, "", s.Cfg().SCSCF.ISC.Timeout.Duration)
 		cancel()
 		switch {
 		case err == nil && res.StatusCode/100 == 2:

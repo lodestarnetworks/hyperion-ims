@@ -327,3 +327,34 @@ func TestTruncatedUserData(t *testing.T) {
 		t.Fatal("short header decoded")
 	}
 }
+
+// TestHeader: a message's header is read alone, the text left as it is;
+// one that runs past the user data, or an element past the header, does
+// not parse.
+func TestHeader(t *testing.T) {
+	p, err := EncodePart("part one", 0, &Concat{Ref: 7, Parts: 2, Seq: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewDeliver(Number("+447700900001"), 0, p, time.Now())
+	if h, err := d.Header(); err != nil || len(h) != 1 {
+		t.Fatalf("header %v, %v", h, err)
+	} else if c, ok := h.Concat(); !ok || c.Ref != 7 || c.Parts != 2 || c.Seq != 1 {
+		t.Fatalf("concatenation %+v", c)
+	}
+	s := &Submit{UDHI: true}
+	for _, ud := range []string{"", "05000301", "0470000502", "0470000502AA"} {
+		s.UD = unhex(t, ud)
+		if h, err := s.Header(); err == nil {
+			t.Errorf("header %s read as %v", ud, h)
+		}
+	}
+	s.UD = unhex(t, "027000AA")
+	if h, err := s.Header(); err != nil || len(h) != 1 || h[0].ID != 0x70 {
+		t.Fatalf("header %v, %v", h, err)
+	}
+	s.UDHI = false
+	if h, err := s.Header(); err != nil || h != nil {
+		t.Fatalf("no header read as %v, %v", h, err)
+	}
+}

@@ -355,11 +355,17 @@ func (t *TAS) cugTerminating(r *proxy.Request, s served, svc Services) bool {
 // 24.239): all at once, or one after another. It returns false when the
 // number has no usable member (the call goes on as an ordinary one).
 func (t *TAS) flexAlert(r *proxy.Request, s served, fa FlexAlert) bool {
+	if r.Out.First(sip.HdrRoute) == "" {
+		return false // no route back to the S-CSCF (proceed)
+	}
 	var members []string
 	for _, m := range fa.Members {
 		uri := t.targetURI(m)
 		if t.Key(uri) == s.key {
 			continue // the pilot is not its own member
+		}
+		if !t.plainTarget("fa", s.key, m, uri) {
+			continue
 		}
 		members = append(members, uri)
 	}

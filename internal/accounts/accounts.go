@@ -15,12 +15,10 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/netip"
 	"os"
 	"regexp"
@@ -36,7 +34,9 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/metrics"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/statefile"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -74,14 +74,26 @@ type Accounts struct {
 	// registration (expiry is not a change: every node expires the same
 	// times).
 	OnBindings func(user string)
-	// calleeWebRTC: call key -> the account's phones are all browsers.
-	calleeWebRTC sync.Map
+	// anchorMu makes the requests of one call leg (forks.go) share one
+	// media anchor.
+	anchorMu sync.Mutex
 	// ForkRemote lists the other nodes of a cluster holding phones of a
 	// user (their accounts function's URI), whose phones ring as well.
 	ForkRemote func(user string) []string
 	// PeerURI resolves a live peer's accounts endpoint for per-contact routing.
 	// When provided this replaces the legacy node-only ForkRemote lookup.
 	PeerURI func(node string) string
+
+	nonces nonceTable // Digest nonces answered, with their counts
+
+	// subs holds the subscription dialogs relayed (subscriptions.go), and
+	// hostAddrs this host's addresses, which no relayed request goes to
+	// but at a SIP listener (hops.go).
+	subs      subscriptions
+	hostAddrs hostAddrs
+	// refused counts the subsequent requests and ACKs not relayed, by
+	// kind and reason (dialog_target.go).
+	refused *metrics.Vec
 }
 
 // allWebSocket reports whether every binding came over WebSocket (a
@@ -110,6 +122,11 @@ type Binding struct {
 	// are offered SRTP too.
 	SRTP bool            `json:"srtp,omitempty"`
 	flow *transport.Conn // owning local flow; never serialized or replicated
+	// The nonce the REGISTER that made the binding answered, and when the
+	// binding was made; not serialized or replicated either (a nonce is
+	// good only on the node that made it).
+	nonce  string
+	stored time.Time
 }
 
 // NAT reports whether the phone sends from another address than its
@@ -131,6 +148,22 @@ func New(env *core.Env, dataDir string) (*Accounts, error) {
 	a := &Accounts{Env: env, Users: users, binds: map[string][]*Binding{}, failures: map[netip.Addr][]time.Time{}, remote: map[string]map[string][]Binding{},
 		byContact: make(map[string][]*Binding), done: make(chan struct{}), snapPath: dataDir + "/accounts-bindings.json", dirty: make(chan struct{}, 1), stop: make(chan struct{})}
 	_, _ = rand.Read(a.secret[:])
+	if env != nil && env.M != nil && env.M.Reg != nil {
+		a.refused = env.M.Reg.Vec("ims_accounts_dialog_refused_total",
+			"Subsequent requests and ACKs the SIP accounts function did not relay, and responses whose dialog it did not keep, by kind (request, ack, response) and reason (no_dialog, sender, next_hop, unreachable, capped)",
+			"kind", "reason")
+		a.subs.capped = env.M.Reg.Vec("ims_accounts_subscriptions_capped_total",
+			"Subscriptions the SIP accounts function refused (503) or forgot at its bounds (accounts.subscriptions), by leg (o: its phones' own, t: towards them), bound (account, total) and action (refused, evicted: one no 2xx had accepted yet, or on leg o the account's own ending soonest)",
+			"leg", "bound", "action")
+		env.M.Reg.Gauge("ims_accounts_subscriptions", "Subscription dialogs the SIP accounts function keeps a record of (accounts.subscriptions.max bounds them)",
+			func() float64 { return float64(a.subs.len()) })
+	}
+	a.subs.limits = func() (int, int) {
+		if a.Env == nil {
+			return 0, 0 // the defaults
+		}
+		return a.Cfg().Accounts.Subscriptions.Limits()
+	}
 	// A damaged contact cache must not prevent fresh registrations.
 	// Account credentials are loaded separately and remain mandatory.
 	data, err := os.ReadFile(a.snapPath)
@@ -159,6 +192,13 @@ func New(env *core.Env, dataDir string) (*Accounts, error) {
 // Name implements proxy.Function.
 func (a *Accounts) Name() string { return "accounts" }
 
+// ownHost reports whether a URI names this node: the accounts domain, the
+// network's home domain, or an address or alias of its listeners.
+func (a *Accounts) ownHost(u *sip.URI) bool {
+	cfg := a.Cfg()
+	return strings.EqualFold(u.Host, cfg.Accounts.Domain) || cfg.IsHomeDomain(u.Host) || (a.Node != nil && a.Node.IsLocal(u))
+}
+
 // NodeConfig derives the proxy settings.
 func NodeConfig(c *config.Config) proxy.NodeConfig {
 	aliases := append([]string(nil), c.Accounts.Aliases...)
@@ -169,12 +209,24 @@ func NodeConfig(c *config.Config) proxy.NodeConfig {
 	return proxy.NodeConfig{NoResponse: c.Timers.NoResponse.Duration, Ringing: c.Timers.Ringing.Duration, Aliases: aliases}
 }
 
-// Start runs expiry, NAT keepalives, snapshots and the account sync.
+// logger is the function's logger for recovered panics (nil, slog's
+// default, without an environment).
+func (a *Accounts) logger() *slog.Logger {
+	if a.Env == nil {
+		return nil
+	}
+	return a.Log
+}
+
+// Start runs expiry, NAT keepalives, snapshots and the account sync. A
+// panic in one round of any of them is logged and counted, and the next
+// round goes on.
 func (a *Accounts) Start() {
 	a.startOnce.Do(func() {
-		go a.syncLoop()
-		go a.runSnapshots()
-		go func() {
+		log := a.logger()
+		safe.Go(log, "accounts sync loop", a.syncLoop)
+		safe.Go(log, "accounts snapshot loop", a.runSnapshots)
+		safe.Go(log, "accounts sweep loop", func() {
 			sweep := time.NewTicker(10 * time.Second)
 			defer sweep.Stop()
 			var lastKeepalive time.Time
@@ -183,33 +235,47 @@ func (a *Accounts) Start() {
 				case <-a.stop:
 					return
 				case now := <-sweep.C:
-					a.expire(now)
-					if ka := a.Cfg().Accounts.Keepalive.Duration; ka > 0 && now.Sub(lastKeepalive) >= ka {
-						lastKeepalive = now
-						a.keepalive()
-					}
+					a.sweep(now, &lastKeepalive)
 				}
 			}
-		}()
+		})
+	})
+}
+
+// sweep is one round of the sweep: the bindings and subscriptions that
+// expired go, and the phones behind NAT get their keepalives when due.
+// Each runs on its own: a panic in one is logged and counted, and the
+// others, and the next round, go on.
+func (a *Accounts) sweep(now time.Time, lastKeepalive *time.Time) {
+	log := a.logger()
+	safe.Run(log, "accounts expiry", func() { a.expire(now) })
+	safe.Run(log, "accounts subscription expiry", func() { a.subs.sweep(now) })
+	safe.Run(log, "accounts keepalive", func() {
+		if ka := a.Cfg().Accounts.Keepalive.Duration; ka > 0 && now.Sub(*lastKeepalive) >= ka {
+			*lastKeepalive = now
+			a.keepalive()
+		}
 	})
 }
 
 // Debounce bursts without delaying shutdown or NAT keepalives. A failed
-// publication queues a retry even if no further REGISTER arrives.
+// publication queues a retry even if no further REGISTER arrives. A panic
+// in one publication is logged and counted, and the next goes on.
 func (a *Accounts) runSnapshots() {
 	defer close(a.done)
+	save := func() { safe.Run(a.logger(), "accounts snapshot", a.save) }
 	for {
 		select {
 		case <-a.stop:
-			a.save()
+			save()
 			return
 		case <-a.dirty:
 			select {
 			case <-a.stop:
-				a.save()
+				save()
 				return
 			case <-time.After(a.snapshotDelay()):
-				a.save()
+				save()
 			}
 		}
 	}
@@ -316,24 +382,29 @@ func (a *Accounts) keepalive() {
 
 // Bindings lists the live bindings (of one account, or all).
 func (a *Accounts) Bindings(user string) []Binding {
-	a.mu.RLock()
-	now := time.Now()
-	var out []Binding
-	collect := func(bs []*Binding) {
-		for _, b := range bs {
-			if b.live(now) {
-				out = append(out, *b)
+	// The registrar's lock is let go by a deferred call: a panic while
+	// the bindings are walked must not leave it held (a cluster member
+	// publishes an account's bindings on a recovered goroutine).
+	out := func() (out []Binding) {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		now := time.Now()
+		collect := func(bs []*Binding) {
+			for _, b := range bs {
+				if b.live(now) {
+					out = append(out, *b)
+				}
 			}
 		}
-	}
-	if user != "" {
-		collect(a.binds[user])
-	} else {
-		for _, bs := range a.binds {
-			collect(bs)
+		if user != "" {
+			collect(a.binds[user])
+		} else {
+			for _, bs := range a.binds {
+				collect(bs)
+			}
 		}
-	}
-	a.mu.RUnlock()
+		return out
+	}()
 	if len(out) > 1 {
 		sort.Slice(out, func(i, j int) bool {
 			return out[i].User < out[j].User || out[i].User == out[j].User && out[i].Contact < out[j].Contact
@@ -458,28 +529,6 @@ func (a *Accounts) URI() string { return a.Cfg().Accounts.Name }
 
 // ---------------------------------------------------------------- digest
 
-func (a *Accounts) nonce() string {
-	b := make([]byte, 8, 20)
-	binary.BigEndian.PutUint64(b, uint64(time.Now().Unix()))
-	m := hmac.New(sha256.New, a.secret[:])
-	m.Write(b[:8])
-	return base64.RawURLEncoding.EncodeToString(append(b, m.Sum(nil)[:12]...))
-}
-
-// nonceAge checks one of our nonces and returns its age.
-func (a *Accounts) nonceAge(n string) (time.Duration, bool) {
-	b, err := base64.RawURLEncoding.DecodeString(n)
-	if err != nil || len(b) != 20 {
-		return 0, false
-	}
-	m := hmac.New(sha256.New, a.secret[:])
-	m.Write(b[:8])
-	if !hmac.Equal(m.Sum(nil)[:12], b[8:]) {
-		return 0, false
-	}
-	return time.Since(time.Unix(int64(binary.BigEndian.Uint64(b[:8])), 0)), true
-}
-
 // blocked reports a source that keeps failing authentication (password
 // guessing): 20 failures within 5 minutes block it for 10.
 func (a *Accounts) blocked(src netip.Addr, failed bool) bool {
@@ -513,6 +562,32 @@ func (a *Accounts) blocked(src netip.Addr, failed bool) bool {
 // Proxy-Authorization for other requests) and challenges when they are
 // missing, stale or wrong.
 func (a *Accounts) authenticate(r *proxy.Request, proxyAuth bool) (User, bool) {
+	u, _, ok := a.authenticateNonce(r, proxyAuth)
+	return u, ok
+}
+
+// usedNonce is the nonce a request was authenticated with, and when it
+// was made.
+type usedNonce struct {
+	nonce  string
+	issued time.Time
+}
+
+// newSequence reports whether a REGISTER authenticated with n begins a
+// new CSeq sequence for the Call-ID of binding b. RFC 3261 §10.3 wants a
+// REGISTER under a binding's Call-ID to have a higher CSeq, so that one
+// delayed in the network changes nothing. A phone that restarts with the
+// same Call-ID (one made from its MAC address, say) counts from 1 again,
+// though; it answers a new challenge first, and its nonce was made after
+// the binding was. One delayed in the network answered the nonce of the
+// binding's REGISTER, or an older one. Nonce times are in whole seconds.
+func (n usedNonce) newSequence(b *Binding) bool {
+	return n.nonce != b.nonce && !n.issued.Before(b.stored.Truncate(time.Second))
+}
+
+// authenticateNonce is authenticate, and tells which nonce the request
+// answered.
+func (a *Accounts) authenticateNonce(r *proxy.Request, proxyAuth bool) (User, usedNonce, bool) {
 	cfg := a.Cfg().Accounts
 	hdr, chal, code := sip.HdrAuthorization, sip.HdrWWWAuthenticate, 401
 	if proxyAuth {
@@ -528,7 +603,7 @@ func (a *Accounts) authenticate(r *proxy.Request, proxyAuth bool) (User, bool) {
 	r.ST.Quiet(true)
 	if a.blocked(src, false) {
 		r.Discard() // it has guessed too often: not another word
-		return User{}, false
+		return User{}, usedNonce{}, false
 	}
 	stale := false
 	for _, v := range r.In.GetAll(hdr) {
@@ -536,32 +611,57 @@ func (a *Accounts) authenticate(r *proxy.Request, proxyAuth bool) (User, bool) {
 		if err != nil || !strings.EqualFold(cred.Scheme, "Digest") || cred.Get("realm") != cfg.Realm {
 			continue
 		}
-		age, ours := a.nonceAge(cred.Get("nonce"))
+		nonce := cred.Get("nonce")
+		issued, sameSource, ours := a.checkNonce(nonce, src)
 		if !ours {
 			continue
 		}
-		if age > 5*time.Minute {
+		if time.Since(issued) > nonceLifetime || !sameSource {
 			stale = true
+			continue
+		}
+		// With qop the answer carries a nonce count and the phone's own
+		// nonce (RFC 2617 §3.2.2); an answer without either is not one.
+		qop := cred.Get("qop")
+		nc, counted := nonceCount(cred.Get("nc"))
+		switch {
+		case qop == "":
+		case (strings.EqualFold(qop, "auth") || strings.EqualFold(qop, "auth-int")) && counted && cred.Get("cnonce") != "":
+		default:
 			continue
 		}
 		u, ok := a.Users.Get(cred.Get("username"))
 		want := ""
 		if ok {
-			want = sip.DigestResponse(md5.New, u.HA1, r.In.Method, cred.Get("uri"), cred.Get("nonce"), cred.Get("nc"), cred.Get("cnonce"), cred.Get("qop"), r.In.Body)
+			want = sip.DigestResponse(md5.New, u.HA1, r.In.Method, cred.Get("uri"), nonce, cred.Get("nc"), cred.Get("cnonce"), qop, r.In.Body)
 		}
 		if !ok || !hmac.Equal([]byte(want), []byte(strings.ToLower(cred.Get("response")))) {
 			a.blocked(src, true)
 			a.Emit("accounts.auth", "accounts", cred.Get("username"), "Authentication failed from "+src.String(), nil)
 			if a.strike(src, 2, "password") {
 				r.Discard()
-				return User{}, false
+				return User{}, usedNonce{}, false
 			}
 			r.Reply(403, "Forbidden (wrong password)", nil)
-			return User{}, false
+			return User{}, usedNonce{}, false
+		}
+		// The answer is right; it must also be for this request, and new.
+		// A phone that gets the uri wrong is refused but not counted
+		// against: it knows the password, and its address may be shared.
+		if !sameTarget(cred.Get("uri"), r.In.RequestURI, a.ownHost) {
+			a.Emit("accounts.auth", "accounts", u.Username, "Credentials for another request from "+src.String()+" (Authorization uri is not the Request-URI)", nil)
+			r.Reply(400, "Bad Request (credentials for another Request-URI)", nil)
+			return User{}, usedNonce{}, false
+		}
+		if !a.nonces.accept(nonce, issued.Add(nonceLifetime), qop != "", nc, time.Now()) {
+			// Sent before: a phone that reuses a count answers a new
+			// challenge at once (stale=true); a copy cannot.
+			stale = true
+			continue
 		}
 		if !u.Enabled {
 			r.Reply(403, "Forbidden (account disabled)", nil)
-			return User{}, false
+			return User{}, usedNonce{}, false
 		}
 		a.pardon(src)
 		r.ST.Quiet(false)
@@ -569,20 +669,20 @@ func (a *Accounts) authenticate(r *proxy.Request, proxyAuth bool) (User, bool) {
 			// Known now: its phone is told the call is in hand.
 			_ = r.ST.Respond(sip.NewResponse(r.In, 100, "Trying", ""))
 		}
-		return u, true
+		return u, usedNonce{nonce, issued}, true
 	}
 	// No credentials of ours: every phone begins that way and answers the
 	// challenge; what never answers is counted until it is banned.
 	if !stale && a.strike(src, 1, "challenge") {
 		r.Discard()
-		return User{}, false
+		return User{}, usedNonce{}, false
 	}
-	ch := `Digest realm="` + cfg.Realm + `", nonce="` + a.nonce() + `", qop="auth", algorithm=MD5`
+	ch := `Digest realm="` + cfg.Realm + `", nonce="` + a.nonce(src) + `", qop="auth", algorithm=MD5`
 	if stale {
 		ch += ", stale=true"
 	}
 	r.Reply(code, "", []sip.Header{{Name: chal, Value: ch}})
-	return User{}, false
+	return User{}, usedNonce{}, false
 }
 
 // strike counts an offence by an address with the SIP guard and tells
@@ -643,28 +743,29 @@ func (a *Accounts) OnRequest(r *proxy.Request) {
 	}
 }
 
+// trustedSource reports whether a request came from a trusted source
+// (accounts.trusted): an address, a prefix, or one address and port.
+func (a *Accounts) trustedSource(src netip.AddrPort) bool {
+	for _, c := range a.Cfg().Accounts.Trusted {
+		if ap, err := netip.ParseAddrPort(c); err == nil {
+			if ap.Addr().Unmap() == src.Addr().Unmap() && ap.Port() == src.Port() {
+				return true
+			}
+			continue
+		}
+		if p, err := netip.ParsePrefix(config.CIDR(c)); err == nil && p.Contains(src.Addr().Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
 // trustedCall is the account number a request from a trusted source
 // (accounts.trusted) is for: "" when the source is not trusted or the
 // request is not for an account's number, so it is treated as any other.
 func (a *Accounts) trustedCall(r *proxy.Request) string {
 	cfg := a.Cfg()
-	if len(cfg.Accounts.Trusted) == 0 || r.In.Recv == nil {
-		return ""
-	}
-	src := r.In.Recv.Src
-	trusted := false
-	for _, c := range cfg.Accounts.Trusted {
-		if ap, err := netip.ParseAddrPort(c); err == nil {
-			if ap.Addr().Unmap() == src.Addr().Unmap() && ap.Port() == src.Port() {
-				trusted = true
-			}
-			continue
-		}
-		if p, err := netip.ParsePrefix(config.CIDR(c)); err == nil && p.Contains(src.Addr().Unmap()) {
-			trusted = true
-		}
-	}
-	if !trusted {
+	if len(cfg.Accounts.Trusted) == 0 || r.In.Recv == nil || !a.trustedSource(r.In.Recv.Src) {
 		return ""
 	}
 	u, err := sip.ParseURI(r.In.RequestURI)
@@ -689,7 +790,7 @@ func (a *Accounts) trustedCall(r *proxy.Request) string {
 
 func (a *Accounts) register(r *proxy.Request) {
 	cfg := a.Cfg().Accounts
-	u, ok := a.authenticate(r, false)
+	u, used, ok := a.authenticateNonce(r, false)
 	if !ok {
 		// A challenge is not a refusal; a 403 is (wrong password, account
 		// disabled, too many attempts).
@@ -763,58 +864,85 @@ func (a *Accounts) register(r *proxy.Request) {
 		updates = append(updates, change{uri: c.URI.String(), seconds: exp})
 	}
 	agent := strings.Clone(r.In.Get(sip.HdrUserAgent))
-	a.mu.Lock()
-	bs := a.binds[u.Username]
-	for _, b := range bs {
-		a.unindexBindingLocked(b)
-		if b.flow != nil {
-			delete(a.flowUsers[b.flow], u.Username)
-		}
-	}
-	now := time.Now()
-	bs = slices.DeleteFunc(bs, func(b *Binding) bool { return !b.live(now) })
-	had := len(bs)
-	for _, update := range updates {
-		if update.wildcard {
-			bs = nil
-			continue
-		}
-		uri, exp := update.uri, update.seconds
-		keep := bs[:0]
-		srtp := false
+	used.nonce = strings.Clone(used.nonce)
+	// The registrar's lock is let go by a deferred call: a panic while the
+	// bindings change (contactKey parses their Contact URIs) ends this
+	// REGISTER only, and must not leave every later registration, binding
+	// lookup and call to an account waiting on the lock.
+	var now time.Time
+	bs, had, stale := func() ([]*Binding, int, bool) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		bs := a.binds[u.Username]
+		now = time.Now()
+		// A contact bound under this Call-ID changes only with a higher CSeq
+		// (RFC 3261 §10.3 steps 6 and 7), so a REGISTER sent again, by the
+		// network or by whoever copied it, changes nothing; one answering a
+		// new challenge begins a new sequence (newSequence).
 		for _, b := range bs {
-			if b.Contact != uri {
-				keep = append(keep, b)
-			} else {
-				srtp = b.SRTP
+			if !b.live(now) || b.CallID != callID || cseq > b.CSeq || used.newSequence(b) {
+				continue
+			}
+			for _, update := range updates {
+				if update.wildcard || update.uri == b.Contact {
+					return nil, 0, true
+				}
 			}
 		}
-		bs = keep
-		if exp > 0 {
-			bs = append(bs, &Binding{User: u.Username, Contact: uri, Received: received, Proto: proto, Listener: listener,
-				Expires: now.Add(time.Duration(exp) * time.Second), CallID: callID, CSeq: cseq, UserAgent: agent,
-				SRTP: srtp, flow: flow})
-		}
-	}
-	max := cfg.MaxContacts
-	if u.MaxContacts > 0 {
-		max = u.MaxContacts
-	}
-	if len(bs) > max {
-		bs = bs[len(bs)-max:] // the newest win
-	}
-	if len(bs) == 0 {
-		delete(a.binds, u.Username)
-	} else {
-		a.binds[u.Username] = bs
 		for _, b := range bs {
-			a.indexBindingLocked(b)
+			a.unindexBindingLocked(b)
+			if b.flow != nil {
+				delete(a.flowUsers[b.flow], u.Username)
+			}
 		}
+		bs = slices.DeleteFunc(bs, func(b *Binding) bool { return !b.live(now) })
+		had := len(bs)
+		for _, update := range updates {
+			if update.wildcard {
+				bs = nil
+				continue
+			}
+			uri, exp := update.uri, update.seconds
+			keep := bs[:0]
+			srtp := false
+			for _, b := range bs {
+				if b.Contact != uri {
+					keep = append(keep, b)
+				} else {
+					srtp = b.SRTP
+				}
+			}
+			bs = keep
+			if exp > 0 {
+				bs = append(bs, &Binding{User: u.Username, Contact: uri, Received: received, Proto: proto, Listener: listener,
+					Expires: now.Add(time.Duration(exp) * time.Second), CallID: callID, CSeq: cseq, UserAgent: agent,
+					SRTP: srtp, flow: flow, nonce: used.nonce, stored: now})
+			}
+		}
+		max := cfg.MaxContacts
+		if u.MaxContacts > 0 {
+			max = u.MaxContacts
+		}
+		if len(bs) > max {
+			bs = bs[len(bs)-max:] // the newest win
+		}
+		if len(bs) == 0 {
+			delete(a.binds, u.Username)
+		} else {
+			a.binds[u.Username] = bs
+			for _, b := range bs {
+				a.indexBindingLocked(b)
+			}
+		}
+		// Binding objects are immutable after registration. Copy the slice
+		// before releasing the lock so response formatting cannot block refreshes.
+		return slices.Clone(bs), had, false
+	}()
+	if stale {
+		a.M.Registrations.With("accounts", "rejected").Inc()
+		r.Reply(400, "Invalid CSeq number", nil)
+		return
 	}
-	// Binding objects are immutable after registration. Copy the slice
-	// before releasing the lock so response formatting cannot block refreshes.
-	bs = slices.Clone(bs)
-	a.mu.Unlock()
 	resp := r.Response(200, "OK")
 	for _, b := range bs {
 		resp.Add(sip.HdrContact, "<"+b.Contact+">;expires="+strconv.Itoa(int(b.Expires.Sub(now).Seconds()+0.5)))
@@ -833,7 +961,8 @@ func (a *Accounts) register(r *proxy.Request) {
 		}
 	}
 	if f := a.OnBindings; f != nil {
-		go f(u.Username)
+		user := u.Username
+		safe.Go(a.logger(), "accounts bindings callback", func() { f(user) })
 	}
 	a.changed()
 	if len(contacts) > 0 {
@@ -914,18 +1043,31 @@ func (a *Accounts) originating(r *proxy.Request) {
 	}
 	callID := r.In.CallID()
 	key := calls.Key("accounts", callID, "o")
+	// The dialogs the request sets up, with the phone as their caller: only
+	// their parties' subsequent requests are relayed (inDialog).
+	var ds *dialogSet
+	if invite := r.In.Method == sip.MethodInvite; invite || subscribes(r.In.Method) {
+		ds = newDialogSet("o", callID, r.In.FromTag(), u.Username, invite, a.phoneFrom(r, u.Username))
+	}
 	if r.In.Method == sip.MethodInvite {
-		a.Calls.Start(&calls.Call{Key: key, CallID: callID, Function: "accounts", Leg: "orig", Caller: "+" + u.Number, Callee: a.dialledURI(r.In.RequestURI),
-			FromTag: r.In.FromTag(), UE: u.Username})
+		if !a.joinLeg(r, func() *calls.Call {
+			return &calls.Call{Key: key, CallID: callID, Function: "accounts", Leg: "orig", Caller: "+" + u.Number, Callee: a.dialledURI(r.In.RequestURI),
+				FromTag: r.In.FromTag(), UE: u.Username}
+		}) {
+			return
+		}
+		ds = a.keepDialogs(key, ds)
 		if restricted {
 			a.RestrictAccountForwarding(key, r)
 		}
 		if core.HasSDP(r.In) && savpRe.Match(r.In.SDP()) {
 			a.noteSRTP(r.In.Get(sip.HdrContact))
 		}
-		if !a.media(r, key, true, u.Record) {
+		if !a.media(r, key, true, u.Record, false) {
 			return
 		}
+	} else if ds != nil && !a.subscribe(r, ds) {
+		return
 	}
 	t := proxy.Target{URI: a.coreURI(r.Out.RequestURI), Routes: []string{"<" + cfg.Accounts.SCSCF + ";lr;orig>"}, RecordRoute: true, RRParams: ";acc=o",
 		Modify: func(m *sip.Message) {
@@ -935,18 +1077,25 @@ func (a *Accounts) originating(r *proxy.Request) {
 			m.Set(sip.HdrPAssertedIdentity, "<tel:+"+u.Number+">")
 			m.Set(core.HdrAccount, a.SignAccount(u.Number, callID))
 		}}
-	a.forward(r, t, key)
+	a.forward(r, t, key, ds)
 }
 
 // terminating delivers a call for an account's number to its phones.
+//
+// A REFER outside a dialog never reaches them: nothing in the network
+// sends one to a phone, and a phone that acted on it would call whoever
+// its sender named, in its account's name (the "click to dial" of desk
+// phones). It is refused alike for every number, whatever the account
+// and its settings (whether its rated calls may be forwarded), so that
+// the reply tells its sender nothing of the account.
 func (a *Accounts) terminating(r *proxy.Request, number string) {
+	if r.In.Method == sip.MethodRefer {
+		r.Reply(403, "Forbidden", nil)
+		return
+	}
 	u, ok := a.Users.ByNumber(number)
 	if !ok || !u.Enabled {
 		r.Reply(404, "Not Found", nil)
-		return
-	}
-	if r.In.Method == sip.MethodRefer && u.Rated && a.Cfg().Accounts.BlockRatedForwarding {
-		r.Reply(403, core.ForwardingUnavailable, nil)
 		return
 	}
 	bs, remote := a.CallTargets(u.Username)
@@ -963,18 +1112,30 @@ func (a *Accounts) terminating(r *proxy.Request, number string) {
 	}
 	callID := r.In.CallID()
 	key := calls.Key("accounts", callID, "t")
+	// The dialogs the request sets up, with the network as their caller:
+	// only their parties' subsequent requests are relayed (inDialog).
+	var ds *dialogSet
+	if invite := r.In.Method == sip.MethodInvite; invite || subscribes(r.In.Method) {
+		ds = newDialogSet("t", callID, r.In.FromTag(), u.Username, invite, a.networkSide(r.In, r.In.Values(sip.HdrRecordRoute)))
+	}
 	if r.In.Method == sip.MethodInvite {
-		a.Calls.Start(&calls.Call{Key: key, CallID: callID, Function: "accounts", Leg: "term", Caller: recordCaller(r.In), Callee: "+" + u.Number,
-			FromTag: r.In.FromTag(), UE: u.Username})
+		// A call the network forked to several accounts arrives once for
+		// each, on one leg (forks.go).
+		if !a.joinLeg(r, func() *calls.Call {
+			return &calls.Call{Key: key, CallID: callID, Function: "accounts", Leg: "term", Caller: recordCaller(r.In), Callee: "+" + u.Number,
+				FromTag: r.In.FromTag(), UE: u.Username}
+		}) {
+			return
+		}
+		ds = a.keepDialogs(key, ds)
 		if u.Rated && a.Cfg().Accounts.BlockRatedForwarding {
 			a.RestrictAccountForwarding(key, r)
 		}
-		a.calleeWebRTC.Store(key, allWebSocket(bs))
-		ok := a.media(r, key, false, u.Record)
-		a.calleeWebRTC.Delete(key)
-		if !ok {
+		if !a.media(r, key, false, u.Record, allWebSocket(bs)) {
 			return
 		}
+	} else if ds != nil && !a.subscribe(r, ds) {
+		return
 	}
 	// Desk phones show From: it carries the caller's number with its '+'
 	// for the phone, and is put back on the way to the network.
@@ -1047,10 +1208,25 @@ func (a *Accounts) terminating(r *proxy.Request, number string) {
 	}
 	if forked == 0 {
 		r.Reply(480, "Temporarily Unavailable (no reachable phone)", nil)
-		a.Calls.End(key, 480, "No reachable phone", "network")
+		if r.In.Method == sip.MethodInvite {
+			a.leaveLeg(key, 480, "No reachable phone", "network")
+		}
 		return
 	}
-	a.watch(r, key)
+	if r.In.Method == sip.MethodInvite {
+		number, user := "+"+u.Number, u.Username
+		prev := r.OnReply
+		r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
+			if resp.StatusCode/100 == 2 {
+				a.answeredBy(key, resp, number, user)
+			}
+			if prev != nil {
+				return prev(b, resp)
+			}
+			return true
+		}
+	}
+	a.watch(r, key, ds)
 }
 
 // target is where to send to a binding: the address and listener it
@@ -1103,22 +1279,28 @@ func (a *Accounts) bindingFor(contact string) *Binding {
 	return nil
 }
 
-func (a *Accounts) forward(r *proxy.Request, t proxy.Target, key string) {
+func (a *Accounts) forward(r *proxy.Request, t proxy.Target, key string, ds *dialogSet) {
 	if !r.ForwardOrFail(t) {
 		if r.In.Method == sip.MethodInvite {
-			a.Calls.End(key, r.Replied(), "", "network")
+			a.leaveLeg(key, r.Replied(), "", "network")
 		}
 		return
 	}
-	a.watch(r, key)
+	a.watch(r, key, ds)
 }
 
-func (a *Accounts) watch(r *proxy.Request, key string) {
+// watch follows a call's answers: the early and confirmed dialogs they set
+// up (ds, by the callee's tag), and the call's progress, until the request
+// leaves the leg (forks.go).
+func (a *Accounts) watch(r *proxy.Request, key string, ds *dialogSet) {
 	if r.In.Method != sip.MethodInvite {
 		return
 	}
 	prev := r.OnReply
 	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
+		if resp.StatusCode > 100 && resp.StatusCode < 300 {
+			a.noteAnswer(ds, b, resp)
+		}
 		switch {
 		case resp.StatusCode >= 180 && resp.StatusCode < 200:
 			a.Calls.Early(key)
@@ -1135,19 +1317,18 @@ func (a *Accounts) watch(r *proxy.Request, key string) {
 		return true
 	}
 	r.OnDone = func(final *sip.Message) {
-		if final == nil || final.StatusCode/100 != 2 {
-			code, reason := 0, ""
-			if final != nil {
-				code, reason = final.StatusCode, final.Reason
-			}
-			a.Calls.End(key, code, reason, "network")
+		code, reason := 0, ""
+		if final != nil {
+			code, reason = final.StatusCode, final.Reason
 		}
+		a.leaveLeg(key, code, reason, "network")
 	}
 }
 
 // media anchors the call's media at the relay (phones on one side, the
-// core on the other). It replies and returns false when that fails.
-func (a *Accounts) media(r *proxy.Request, key string, phoneOffers, record bool) bool {
+// core on the other); webRTC: the phones called are all browsers. It
+// replies and returns false when that fails.
+func (a *Accounts) media(r *proxy.Request, key string, phoneOffers, record, webRTC bool) bool {
 	cfg := a.Cfg().Accounts
 	if cfg.Media != "builtin" {
 		return true
@@ -1179,43 +1360,66 @@ func (a *Accounts) media(r *proxy.Request, key string, phoneOffers, record bool)
 		}
 		o = core.MediaOptions{CallerIface: coreSide, CalleeIface: phone, Transcode: cfg.Transcode, CalleeTakes: takes, CalleeSRTP: srtp, CalleeHold: true}
 		// Browsers (registered over WebSocket) get WebRTC media.
-		if v, ok := a.calleeWebRTC.Load(key); ok && v.(bool) {
+		if webRTC {
 			o.CalleeWebRTC, o.CalleeSRTP = true, false
 		}
 	}
 	o.Record = record
-	ml := a.AnchorLeg("builtin", key, r.In.CallID(), r.In.FromTag(), o)
+	// The forks of a call share the anchor the first set up, with its
+	// settings: the offer passes through it once for them all (passOffer),
+	// and the answer of the phone that takes the call is what the anchor
+	// carries on with.
+	// The lock is let go by a deferred call: a panic while the anchor is
+	// set up must not leave it held, for every call's media after.
+	ml, fm := func() (*core.MediaLeg, *forkMedia) {
+		a.anchorMu.Lock()
+		defer a.anchorMu.Unlock()
+		ml := a.MediaLegOf(key)
+		if ml == nil {
+			ml = a.AnchorLeg("builtin", key, r.In.CallID(), r.In.FromTag(), o)
+		}
+		return ml, a.forkMediaOf(key)
+	}()
 	if ml == nil {
 		return true
 	}
 	lateOffer := !core.HasSDP(r.Out)
 	if !lateOffer {
+		// The offer's writer is the caller: the phone, the core, or a
+		// trusted carrier. A phone behind NAT sends its media from where
+		// its INVITE came from, whatever its SDP says.
 		ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
-		body, err := ml.Pass(ctx, core.SDPOffer, true, r.In.FromTag(), r.Out.SDP())
+		body, err := fm.passOffer(r.Out.SDP(), func(offer []byte) ([]byte, error) {
+			return ml.PassFrom(ctx, core.SDPOffer, true, r.In.FromTag(), offer, a.SignalOf(r.In))
+		})
 		cancel()
 		if errors.Is(err, media.ErrNoCodec) {
 			r.Reply(488, "Not Acceptable Here (no codec in common)", nil)
-			a.Calls.End(key, 488, "No codec in common", "network")
+			a.leaveLeg(key, 488, "No codec in common", "network")
 			return false
 		}
 		if errors.Is(err, media.ErrNoCrypto) {
 			r.Reply(488, "Not Acceptable Here (no SRTP crypto suite in common)", nil)
-			a.Calls.End(key, 488, "No SRTP crypto suite in common", "network")
+			a.leaveLeg(key, 488, "No SRTP crypto suite in common", "network")
 			return false
+		}
+		if core.TooLarge(err) {
+			r.Reply(488, core.TooLargeReason, nil)
+			a.leaveLeg(key, 488, "Session description too large", "network")
+			return false
+		}
+		if err != nil {
+			ml.Unanchored(err)
 		}
 		r.Out.SetSDP(body)
 	}
 	prev := r.OnReply
 	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
-		if core.HasSDP(resp) && resp.StatusCode < 300 {
-			kind := core.SDPAnswer
-			if lateOffer {
-				kind = core.SDPOffer
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			b, _ := ml.Pass(ctx, core.KindOf(kind, resp), false, resp.ToTag(), resp.SDP())
-			resp.SetSDP(b)
-			cancel()
+		switch {
+		case core.HasSDP(resp) && resp.StatusCode < 300:
+			a.answerMedia(key, ml, fm, resp, lateOffer)
+		case resp.StatusCode/100 == 2 && !lateOffer:
+			a.reanswer(key, ml, fm, resp)
 		}
 		if prev != nil {
 			return prev(b, resp)
@@ -1223,6 +1427,100 @@ func (a *Accounts) media(r *proxy.Request, key string, phoneOffers, record bool)
 		return true
 	}
 	return true
+}
+
+// answerMedia passes the session description of a response to a call's
+// INVITE (resp) through the leg's anchor: the callee's answer, or its
+// offer when the INVITE had none (lateOffer).
+//
+// Once the leg is answered, the anchor carries on with the dialog that
+// answered it, and a response in another dialog does not reach it: the
+// 2xx of a fork that answered at the same time (it crossed the CANCEL,
+// and the forking proxy forwards every 2xx, RFC 3261 §16.7), or a late
+// provisional response of one. Passed as an answer, it would move the
+// anchor's callee side to that fork's phone, and the call kept would lose
+// its audio. Nor does the caller get it as it came, with where that phone
+// (or the far end) is. A 2xx to the caller's offer is given the answer
+// the caller was given in the dialog that answered: the relay's address,
+// where the caller's media goes anyway, so that the caller can
+// acknowledge that dialog and end it with a BYE (RFC 3261 §13.2.2.4). It
+// goes on with no session description when that answer is still on its
+// way in another fork's transaction, or when the 2xx carries the callee's
+// offer (the INVITE had none): the caller then has nothing to answer, and
+// ends the dialog all the same. A provisional response loses its
+// description too. Later offers and answers in that dialog are refused
+// (inDialog, ackAnswer).
+//
+// The forks pass their descriptions through the anchor one at a time
+// (the forks' lock), and the dialog that answered is looked up under that
+// lock: otherwise a fork's description could pass as the leg is answered
+// in another dialog, and move the anchor after that dialog's own answer
+// (reanswer).
+func (a *Accounts) answerMedia(key string, ml *core.MediaLeg, fm *forkMedia, resp *sip.Message, lateOffer bool) {
+	tag := resp.ToTag()
+	defer fm.lock()()
+	if answered, ok := a.answeredTag(key); ok && tag != answered {
+		var body []byte
+		if !lateOffer && resp.StatusCode/100 == 2 {
+			body = fm.answerIn(answered)
+		}
+		if body == nil {
+			dropSDP(resp)
+		} else {
+			resp.SetSDP(body)
+		}
+		return
+	}
+	kind := core.SDPAnswer
+	if lateOffer {
+		kind = core.SDPOffer
+	}
+	// From the callee: a phone answers from where it registered, the core
+	// in memory or from one of its nodes.
+	own := resp.SDP()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	body, err := ml.PassFrom(ctx, core.KindOf(kind, resp), false, tag, own, a.SignalOf(resp))
+	cancel()
+	given := body
+	if err != nil {
+		ml.Unanchored(err)
+		given, own = nil, nil
+	}
+	if lateOffer || resp.StatusCode >= 200 {
+		own = nil // only an early answer is taken again
+	}
+	fm.passed(tag, given, own)
+	if resp.StatusCode/100 == 2 {
+		fm.answered()
+	}
+	resp.SetSDP(body)
+}
+
+// reanswer is for a 2xx with no session description (resp) to a call's
+// INVITE that carried an offer: in the dialog the leg goes on in, the
+// callee gave its answer in a reliable provisional response (RFC 3262
+// §5), which its 2xx need not repeat (RFC 3261 §13.3.1.4). When the
+// anchor took another fork's description after that one (its early
+// answer, or one of an offer and answer in its dialog), it still sends the
+// call's media to that fork's phone (or the far end that wrote it): the
+// callee's own answer passes the anchor again, its latest (retake).
+func (a *Accounts) reanswer(key string, ml *core.MediaLeg, fm *forkMedia, resp *sip.Message) {
+	tag := resp.ToTag()
+	defer fm.lock()()
+	if answered, ok := a.answeredTag(key); !ok || tag != answered {
+		return
+	}
+	own := fm.retake(tag)
+	fm.answered()
+	if own == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err := ml.PassFrom(ctx, core.SDPAnswer, false, tag, own, a.SignalOf(resp))
+	cancel()
+	if err != nil {
+		ml.Unanchored(err)
+	}
 }
 
 // dataFrom keeps, on a call to a phone, the caller's From as the network
@@ -1328,47 +1626,140 @@ func (a *Accounts) noteSRTP(contact string) {
 	if b == nil || b.SRTP {
 		return
 	}
-	a.mu.Lock()
-	for i, x := range a.binds[b.User] {
-		if x.Contact == b.Contact && !x.SRTP {
-			// Snapshots and keepalives may still hold the old pointer.
-			next := *x
-			next.SRTP = true
-			a.unindexBindingLocked(x)
-			a.binds[b.User][i] = &next
-			a.indexBindingLocked(&next)
+	// The registrar's lock is let go by a deferred call: a panic while the
+	// binding is replaced (contactKey parses its Contact URI) ends this
+	// request only, and must not leave the lock held.
+	func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for i, x := range a.binds[b.User] {
+			if x.Contact == b.Contact && !x.SRTP {
+				// Snapshots and keepalives may still hold the old pointer.
+				next := *x
+				next.SRTP = true
+				a.unindexBindingLocked(x)
+				a.binds[b.User][i] = &next
+				a.indexBindingLocked(&next)
+			}
 		}
-	}
-	a.mu.Unlock()
+	}()
 	a.changed()
 }
 
-// inDialog relays a subsequent request: to the phone's registered address
-// when it is for a phone, along the route set otherwise, with its SDP
-// through the call's media anchor.
+// passFrom passes a session description of a call's dialog through the
+// call's anchor (core.MediaLeg.PassFrom). A test makes it panic, as a
+// fault in the relay would.
+var passFrom = (*core.MediaLeg).PassFrom
+
+// inDialog relays a subsequent request in a dialog this function set up,
+// from a party of it, to the other party (dialog_target.go): to a phone on
+// its own flow, to the network along the dialog's route set, with its SDP
+// through the call's media anchor. A request in no such dialog is answered
+// 481, one from anyone else 403. A BYE from a party ends its call however
+// it is answered, but for one that ends the dialog of a fork that answered
+// after another (carriesLeg).
+//
+// The records of dialogs live in memory only: after a restart a BYE for a
+// call set up before it is in no dialog, answered 481 (and counted, reason
+// no_dialog) and not relayed. Relaying it without a record would hand the
+// S-CSCF, whose own records went with the same restart, a route set and
+// Request-URI the phone wrote, as a request from the core. The far end
+// releases the call by its own media or session timers.
 func (a *Accounts) inDialog(r *proxy.Request) {
 	blocked := a.AccountCallForwardingBlocked(r.In.CallID())
-	if blocked && r.In.Method == sip.MethodRefer {
-		r.Reply(403, core.ForwardingUnavailable, nil)
-		return
-	}
 	if blocked && r.In.Method == sip.MethodInvite {
 		core.BlockAccountRedirects(r)
 	}
-	leg := ""
-	for _, p := range r.PoppedRoutes {
-		if v, ok := p.URI.Param("acc"); ok {
-			leg = v
-		}
+	// The leg of the Route entry this function wrote, which a request
+	// addressed to this node itself, with no Route, does not have.
+	leg, ok := legOf(r.PoppedRoutes)
+	var ds *dialogSet
+	if ok {
+		ds = a.dialogOf(leg, r.In)
 	}
-	if leg == "" && r.Out.First(sip.HdrRoute) == "" {
+	if ds == nil {
+		a.refuse("request", refusedNoDialog, r.In)
 		r.Reply(481, "Call/Transaction Does Not Exist", nil)
 		return
 	}
+	from, to, toCallee, known := ds.ends(r.In.FromTag(), r.In.ToTag())
+	if !known {
+		p, why := a.notifier(r, ds, toCallee)
+		if why != "" {
+			a.refuse("request", why, r.In)
+			r.Reply(481, "Call/Transaction Does Not Exist", nil)
+			return
+		}
+		from = p
+	}
+	if !a.sentBy(from, r.In) {
+		a.refuse("request", refusedSender, r.In)
+		r.Reply(403, "Forbidden (not a party of this dialog)", nil)
+		return
+	}
+	// A REFER in a call whose rated calls may not be forwarded is refused
+	// once its sender is known to be a party of the call: anyone else is
+	// refused above, as in any account's call, and learns nothing of the
+	// account from the reply.
+	if blocked && r.In.Method == sip.MethodRefer {
+		r.Reply(403, a.blockedReferReason(r, from), nil)
+		return
+	}
+	a.vouchTransfer(r.Out, ds, from, to)
 	key := calls.Key("accounts", r.In.CallID(), leg)
-	t := a.dialogTarget(r.Out, leg)
+	// A BYE in a call (not in a subscription's dialog with the same
+	// Call-ID) ends it, but for one in the dialog of a fork that answered
+	// after another (carriesLeg), which ends that dialog only. No session
+	// description of such a dialog reaches the call's anchor, where it
+	// would move the media of the call kept to that fork's phone
+	// (answerMedia), or the other party, who would learn where that phone
+	// is. An offer there, or a request whose response could make one (an
+	// INVITE or UPDATE), is refused. A BYE ends the dialog whatever it
+	// carries (RFC 3261 §15.1.1): it goes on without its description.
+	// Other requests go on, and their responses lose theirs (a 200 to an
+	// OPTIONS may carry one, RFC 3261 §11.2).
+	inLeg := !ds.call || a.carriesLeg(key, r.In, toCallee)
+	bye := r.In.Method == sip.MethodBye && ds.call && inLeg
+	if !inLeg {
+		ends := r.In.Method == sip.MethodBye || r.In.Method == sip.MethodCancel
+		if !ends && (core.HasSDP(r.In) || r.In.Method == sip.MethodInvite || r.In.Method == sip.MethodUpdate) {
+			r.Reply(488, "Not Acceptable Here (the call goes on in another dialog)", nil)
+			return
+		}
+		if core.HasSDP(r.Out) {
+			dropSDP(r.Out)
+		}
+		prev := r.OnReply
+		r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
+			if core.HasSDP(resp) {
+				dropSDP(resp)
+			}
+			if prev != nil {
+				return prev(b, resp)
+			}
+			return true
+		}
+	}
+	t, code, phrase, why := a.hopTo(r.Ctx, to, r.Out)
+	if code != 0 {
+		a.refuse("request", why, r.In)
+		if bye {
+			// Its sender has hung up whatever the answer (RFC 3261
+			// §15.1.1): the call ends here, as when the other party does
+			// not answer, so that its media anchor and record do not
+			// outlive it (as the S-CSCF does).
+			reason := "BYE (next hop refused)"
+			if code != 403 {
+				reason = "BYE (next hop unreachable)"
+			}
+			a.Calls.End(key, 200, reason, "party")
+		}
+		r.Reply(code, phrase, nil)
+		return
+	}
+	a.dialogUsage(r, ds, from, to, toCallee)
 	if c, ok := a.Calls.Get(key); ok {
-		if pair, ok := c.Data[dataFrom].([2]string); ok {
+		if pair, ok := a.Calls.Value(key, dataFrom).([2]string); ok {
 			// The caller's identity as the phone knows it, and as the
 			// network does.
 			fromCaller := core.FromCaller(r.In, c.FromTag)
@@ -1390,27 +1781,101 @@ func (a *Accounts) inDialog(r *proxy.Request) {
 				return true
 			}
 		}
-		if ml := a.MediaLegOf(key).ForDialog(r); ml != nil && r.In.Method != sip.MethodBye && r.In.Method != sip.MethodCancel {
+		// Only the dialog the call goes on in reaches its anchor (above).
+		var ml *core.MediaLeg
+		if inLeg {
+			ml = a.MediaLegOf(key).ForDialog(r)
+		}
+		if ml != nil && r.In.Method != sip.MethodBye && r.In.Method != sip.MethodCancel {
 			fromCaller := core.FromCaller(r.In, c.FromTag)
-			if core.HasSDP(r.Out) {
-				ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
-				b, err := ml.Pass(ctx, core.SDPAuto, fromCaller, r.In.FromTag(), r.Out.SDP())
-				cancel()
-				if err != nil && ml.RefuseFailedChange(r, r.In) {
-					return
+			// The descriptions of a dialog pass the anchor one at a time
+			// with those of the forks (the forks' lock). An offer here and
+			// its answer in a 2xx change what the anchor has of the
+			// callee of this dialog (callee: its tag), and are noted as
+			// that 2xx passes (moved, reanswer). An offer that a non-2xx
+			// refuses leaves the session as it was (RFC 3311 §5.1): it is
+			// not noted.
+			//
+			// A request of a fork's early dialog (an UPDATE, or a PRACK
+			// with an offer) can be let in while the leg is unanswered and
+			// answered after another fork has answered the leg. Its
+			// response's description then does not reach the anchor
+			// either, which carries on with the dialog that answered
+			// (answerMedia), looked up under the forks' lock: a 2xx to an
+			// UPDATE or INVITE is refused 488 as one whose answer the
+			// anchor failed (RefuseFailedChange), so that the session of
+			// this dialog stays as it was and its staged offer is dropped
+			// (ForDialog), and any other response goes on without its
+			// description.
+			fm, _ := a.Calls.Value(key, dataMedia).(*forkMedia)
+			callee := r.In.FromTag()
+			if toCallee {
+				callee = r.In.ToTag()
+			}
+			offered := core.HasSDP(r.Out)
+			if offered {
+				// The lock and the timeout are let go by deferred calls:
+				// a panic in the anchor ends this request only, and must
+				// not leave the forks' lock held for every later
+				// description of the call.
+				b, err := func() ([]byte, error) {
+					defer fm.lock()()
+					ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
+					defer cancel()
+					return passFrom(ml, ctx, core.SDPAuto, fromCaller, r.In.FromTag(), r.Out.SDP(), a.SignalOf(r.In))
+				}()
+				if err != nil {
+					if ml.RefuseFailedChange(r, r.In) {
+						return
+					}
+					if core.TooLarge(err) {
+						// An offer in a PRACK, refused as at the start of the call.
+						r.Reply(488, core.TooLargeReason, nil)
+						return
+					}
+					ml.Unanchored(err)
 				}
 				r.Out.SetSDP(b)
 			}
 			prev := r.OnReply
 			r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
 				if core.HasSDP(resp) && resp.StatusCode < 300 {
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					b, err := ml.Pass(ctx, core.KindOf(core.SDPAuto, resp), !fromCaller, resp.ToTag(), resp.SDP())
-					cancel()
-					if err != nil && ml.RefuseFailedChange(r, resp) {
+					answer := resp.SDP()
+					elsewhere := false
+					body, err := func() ([]byte, error) {
+						defer fm.lock()()
+						if answered, ok := a.answeredTag(key); ok && answered != callee {
+							elsewhere = true
+							return nil, nil
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer cancel()
+						out, err := passFrom(ml, ctx, core.KindOf(core.SDPAuto, resp), !fromCaller, resp.ToTag(), answer, a.SignalOf(resp))
+						if err == nil && resp.StatusCode/100 == 2 {
+							switch {
+							case toCallee && offered:
+								fm.moved(callee, answer) // its answer to the caller's offer
+							case toCallee || offered:
+								fm.moved(callee, nil) // the callee's offer
+							}
+						}
+						return out, err
+					}()
+					switch {
+					case elsewhere && resp.StatusCode/100 == 2 && (r.In.Method == sip.MethodInvite || r.In.Method == sip.MethodUpdate):
+						r.Reply(488, "Not Acceptable Here (the call goes on in another dialog)", nil)
 						return false
+					case elsewhere:
+						dropSDP(resp)
+					default:
+						if err != nil {
+							if ml.RefuseFailedChange(r, resp) {
+								return false
+							}
+							ml.Unanchored(err)
+						}
+						resp.SetSDP(body)
 					}
-					resp.SetSDP(b)
 				}
 				if prev != nil {
 					return prev(b, resp)
@@ -1420,42 +1885,175 @@ func (a *Accounts) inDialog(r *proxy.Request) {
 		}
 		a.DialogSeen([]string{key}, r.In, r.Out)
 	}
-	if r.In.Method == sip.MethodBye {
+	if bye {
 		r.OnDone = func(*sip.Message) { a.Calls.End(key, 200, "", "party") }
 	}
-	r.ForwardOrFail(t)
+	if !r.ForwardOrFail(t) && bye {
+		a.Calls.End(key, 200, "BYE (next hop unreachable)", "party")
+	}
 }
 
-// OnAck implements proxy.Function: an ACK for a phone goes to its
-// registered address; an ACK with SDP answers a late offer.
+// notifier is the party a NOTIFY comes from that sets up the dialog of a
+// subscription before the 2xx to its SUBSCRIBE or REFER does (RFC 6665
+// §4.1.2.4), which is recorded as an early answer until that 2xx comes:
+// the network, from the core, when a phone subscribed; a phone of the
+// account, from where it is registered, when the network did. Anything
+// else, a request with a callee tag this node did not record, is no
+// dialog of it: the reason to refuse it is returned.
+func (a *Accounts) notifier(r *proxy.Request, ds *dialogSet, toCallee bool) (party, string) {
+	if r.In.Method != sip.MethodNotify || ds.call || toCallee {
+		return party{}, refusedNoDialog
+	}
+	var p party
+	if ds.callerSide().phone {
+		if !a.fromCore(r.In) {
+			return party{}, refusedNoDialog
+		}
+		p = a.networkSide(r.In, nil)
+	} else {
+		rv := r.In.Recv
+		if rv == nil || rv.Loopback || !a.registeredAt(ds.user, rv.Src.Addr().Unmap()) {
+			return party{}, refusedNoDialog
+		}
+		p = a.phoneFrom(r, ds.user)
+		p.routes = nil
+	}
+	if !ds.answered(r.In.FromTag(), p) {
+		return party{}, refusedCapped
+	}
+	return p, ""
+}
+
+// dialogUsage follows what a subsequent request does to its dialog's
+// record: a target refresh moves where a side's requests go once it is
+// accepted (RFC 3261 §12.2, refreshed); a NOTIFY or a
+// refreshing SUBSCRIBE says how long a subscription lasts (RFC 6665
+// §4.1.2.2, §4.2.1); a REFER or SUBSCRIBE inside a call keeps the dialog's
+// record for the subscription it sets up (keepUsage).
+func (a *Accounts) dialogUsage(r *proxy.Request, ds *dialogSet, from, to party, toCallee bool) {
+	in := r.In
+	if in.Method == sip.MethodNotify {
+		ds.notified(in)
+	}
+	refresh := targetRefresh(in.Method)
+	usage := subscribes(in.Method)
+	if !refresh && !usage {
+		return
+	}
+	fromCaller := toCallee
+	fromTag, toTag, contact := in.FromTag(), in.ToTag(), contactOf(in)
+	prev := r.OnReply
+	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
+		if resp.StatusCode/100 == 2 {
+			if refresh {
+				a.refreshed(ds, fromCaller, fromTag, from, contact)
+				a.refreshed(ds, !fromCaller, toTag, to, contactOf(resp))
+			}
+			switch {
+			case usage && ds.call:
+				a.keepUsage(ds, in, resp)
+			case usage:
+				ds.setExpiry(time.Now().Add(subLifetime(subExpires(in, resp)) + subGrace))
+			}
+		}
+		if prev != nil {
+			return prev(b, resp)
+		}
+		return true
+	}
+}
+
+// ackResolve bounds the resolution of an ACK's next hop: an ACK is relayed
+// on the transport's reader, and the 2xx it acknowledges is sent again.
+const ackResolve = 2 * time.Second
+
+// OnAck implements proxy.Function: the ACK of a 2xx in a call this
+// function set up is relayed as its other subsequent requests are
+// (inDialog), with SDP answering a late offer through the media anchor;
+// any other ACK is dropped.
 func (a *Accounts) OnAck(ack *proxy.Ack) {
-	leg, _ := ack.PoppedParam("acc")
-	t := a.dialogTarget(ack.Out, leg)
-	for _, p := range ack.PoppedRoutes {
-		if leg, ok := p.URI.Param("acc"); ok && leg == "t" {
-			if c, ok := a.Calls.Get(calls.Key("accounts", ack.In.CallID(), leg)); ok {
-				if pair, ok := c.Data[dataFrom].([2]string); ok && core.FromCaller(ack.In, c.FromTag) {
-					ack.Out.Set(sip.HdrFrom, pair[1])
-				}
+	leg, ok := legOf(ack.PoppedRoutes)
+	var ds *dialogSet
+	if ok {
+		ds = a.dialogOf(leg, ack.In)
+	}
+	if ds == nil || !ds.call {
+		a.refuse("ack", refusedNoDialog, ack.In)
+		return
+	}
+	from, to, _, known := ds.ends(ack.In.FromTag(), ack.In.ToTag())
+	if !known {
+		a.refuse("ack", refusedNoDialog, ack.In)
+		return
+	}
+	if !a.sentBy(from, ack.In) {
+		a.refuse("ack", refusedSender, ack.In)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ackResolve)
+	t, code, _, why := a.hopTo(ctx, to, ack.Out)
+	cancel()
+	if code != 0 {
+		a.refuse("ack", why, ack.In)
+		return
+	}
+	if leg == "t" {
+		key := calls.Key("accounts", ack.In.CallID(), leg)
+		if c, ok := a.Calls.Get(key); ok {
+			if pair, ok := a.Calls.Value(key, dataFrom).([2]string); ok && core.FromCaller(ack.In, c.FromTag) {
+				ack.Out.Set(sip.HdrFrom, pair[1])
 			}
 		}
 	}
-	if core.HasSDP(ack.Out) {
-		for _, p := range ack.PoppedRoutes {
-			if leg, ok := p.URI.Param("acc"); ok {
-				key := calls.Key("accounts", ack.In.CallID(), leg)
-				if c, ok := a.Calls.Get(key); ok {
-					if ml := a.MediaLegOf(key); ml != nil {
-						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-						b, _ := ml.Pass(ctx, core.SDPAnswer, core.FromCaller(ack.In, c.FromTag), ack.In.FromTag(), ack.Out.SDP())
-						ack.Out.SetSDP(b)
-						cancel()
-					}
-				}
-			}
-		}
-	}
+	a.ackAnswer(ack)
 	_ = ack.Forward(t)
+}
+
+// ackAnswer passes the answer to a late offer, in an ACK, through the
+// media anchoring of the legs the ACK goes through. A Record-Route doubled
+// across two listeners pops two entries of one leg, and each leg takes the
+// answer once: a second pass would take the relay's own rewrite for the
+// party's media. The first leg is next to the ACK's sender; what later
+// ones see is the relay's SDP, which says nothing about where the sender
+// is.
+func (a *Accounts) ackAnswer(ack *proxy.Ack) {
+	if !core.HasSDP(ack.Out) {
+		return
+	}
+	signal := a.SignalOf(ack.In)
+	var done []string
+	for _, p := range ack.PoppedRoutes {
+		leg, ok := p.URI.Param("acc")
+		if !ok {
+			continue
+		}
+		key := calls.Key("accounts", ack.In.CallID(), leg)
+		if slices.Contains(done, key) {
+			continue
+		}
+		done = append(done, key)
+		c, ok := a.Calls.Get(key)
+		ml := a.MediaLegOf(key)
+		if !ok || ml == nil {
+			continue
+		}
+		fromCaller := core.FromCaller(ack.In, c.FromTag)
+		if !a.carriesLeg(key, ack.In, fromCaller) {
+			// An ACK in the dialog of a fork that answered after another
+			// has nothing for the anchor, which carries on with the call
+			// in the other (answerMedia), nor for that fork's callee.
+			dropSDP(ack.Out)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		b, err := ml.PassFrom(ctx, core.SDPAnswer, fromCaller, ack.In.FromTag(), ack.Out.SDP(), signal)
+		cancel()
+		if err != nil {
+			ml.Unanchored(err)
+		}
+		ack.Out.SetSDP(b)
+		signal = netip.Addr{}
+	}
 }
 
 // EndCall cuts off an account's answered call.

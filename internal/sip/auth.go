@@ -25,7 +25,7 @@ type Auth struct {
 func ParseAuth(v string) (Auth, error) {
 	var a Auth
 	v = trimSpace(v)
-	sp := strings.IndexAny(v, " \t")
+	sp := strings.IndexAny(v, " \t\r\n")
 	if sp <= 0 {
 		if v == "" {
 			return a, ErrHeader
@@ -36,7 +36,12 @@ func ParseAuth(v string) (Auth, error) {
 	a.Scheme = v[:sp]
 	rest := v[sp+1:]
 	for {
-		rest = strings.TrimLeft(rest, " \t,")
+		// Every character trimSpace takes from a key separates parameters
+		// here too: a key that kept a leading comma (after a carriage
+		// return) would be read as another key once String wrote it out,
+		// and the next hop would see a parameter that Set had not
+		// replaced, such as the integrity-protected the P-CSCF writes.
+		rest = strings.TrimLeft(rest, " \t\r\n,")
 		if rest == "" {
 			break
 		}

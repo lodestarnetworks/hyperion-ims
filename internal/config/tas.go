@@ -72,6 +72,20 @@ type TAS struct {
 	// Transfer is network (the TAS carries out its subscribers' REFERs,
 	// TS 24.629, whatever the other party supports) or off.
 	Transfer string `yaml:"transfer" json:"transfer"`
+	// TransferProof says whose REFERs the TAS carries out only with the
+	// proof that the served user's own device sent them, which the
+	// function the device reached gives: all (the default, also when
+	// empty) or accounts. With accounts only Home Voice accounts need it
+	// (from the accounts function), and an IMS subscriber's REFER is
+	// carried out on its From tag, which the sender writes: the other
+	// party of a call, or a carrier that passes REFER, can then transfer
+	// the call in the subscriber's name, a new call charged to the
+	// subscriber. That is insecure, and logged while it happens; do not
+	// set it. A cluster whose other nodes run a version that gives no
+	// proof yet needs no setting: a subscriber registered only through
+	// such a node's P-CSCF has a REFER without the proof carried out as
+	// before (counted and logged), until that node is upgraded.
+	TransferProof string `yaml:"transfer_proof,omitempty" json:"transfer_proof,omitempty"`
 	// Ringback plays network ringback as early media while the called
 	// party rings without its own (TS 24.182).
 	Ringback Ringback `yaml:"ringback" json:"ringback"`
@@ -197,6 +211,13 @@ type Ut struct {
 	BSFHost     string   `yaml:"bsf_host" json:"bsf_host"`
 	NAFHost     string   `yaml:"naf_host" json:"naf_host"`
 	KeyLifetime Duration `yaml:"key_lifetime" json:"key_lifetime"`
+	// TrustedProxies are the reverse proxies (addresses or CIDRs) that pass
+	// handsets' requests on to Listen, such as a web server on this host
+	// publishing the BSF and XCAP names on port 443. GBA bootstrapping is
+	// limited per client address, and for a request from one of these the
+	// client is the address the proxy gives in X-Forwarded-For, which it
+	// must set or append. Empty: loopback addresses (a list replaces them).
+	TrustedProxies []string `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
 }
 
 // Ringback is network early-media ringback.
@@ -237,6 +258,12 @@ type TASMedia struct {
 	PortMin   int      `yaml:"port_min" json:"port_min"`
 	PortMax   int      `yaml:"port_max" json:"port_max"`
 	Codecs    []string `yaml:"codecs" json:"codecs"` // preference order (empty: wideband first)
+	// NATLatch takes a party's media from another address than its SDP
+	// gives while nothing comes from that one: for phones behind NAT that
+	// send media to the application server directly (SIP accounts with
+	// accounts.media none). Whoever reaches the media ports first can then
+	// take such a party's stream, so it is off unless set.
+	NATLatch bool `yaml:"nat_latch,omitempty" json:"nat_latch,omitempty"`
 }
 
 // Scripts configures what call scripts may use.
@@ -268,6 +295,38 @@ type Scripts struct {
 	// wake-up call service. Only that command and a few status queries are
 	// answered.
 	EventSocket EventSocket `yaml:"event_socket,omitempty" json:"event_socket"`
+	// MaxRunning is how many script processes may run at once; calls
+	// beyond it are answered 503. 0: 64.
+	MaxRunning int `yaml:"max_running,omitempty" json:"max_running,omitempty"`
+	// Reserve keeps the last of those places for short scripts such as
+	// balance lines and star codes: a number one of whose scripts has been
+	// running for more than a minute (a music, radio or hold line) does not
+	// get them. Calls to a subscriber's own line (incoming entries, such as
+	// a business line) and calls placed through the event socket (alarm and
+	// ring-back calls) may still use them. 0: an eighth of max_running;
+	// -1: none.
+	Reserve int `yaml:"reserve,omitempty" json:"reserve,omitempty"`
+}
+
+// defaultMaxScripts is how many script processes may run at once when
+// tas.scripts.max_running is not set.
+const defaultMaxScripts = 64
+
+// Places are the script places in effect: MaxRunning, and how many of
+// them Reserve keeps for short scripts.
+func (s Scripts) Places() (total, reserve int) {
+	total = s.MaxRunning
+	if total <= 0 {
+		total = defaultMaxScripts
+	}
+	switch {
+	case s.Reserve < 0:
+	case s.Reserve == 0:
+		reserve = total / 8
+	default:
+		reserve = min(s.Reserve, total-1)
+	}
+	return total, reserve
 }
 
 // EventSocket is the FreeSWITCH event socket stand-in.
@@ -357,6 +416,10 @@ type ServiceNumber struct {
 	// phones ring) instead of calls dialling a service. The application's
 	// own call to the number rings the phones.
 	Incoming bool `yaml:"incoming,omitempty" json:"incoming,omitempty"`
+	// MaxRunning caps how many scripts this entry runs at once, within
+	// tas.scripts.max_running: for a music or radio line that should not
+	// fill the places the other numbers need. 0: no cap of its own.
+	MaxRunning int `yaml:"max_running,omitempty" json:"max_running,omitempty"`
 }
 
 // USSDCode is a USSD string answered by a service.
@@ -578,10 +641,22 @@ func itoa(n int) string {
 
 var dialRe = regexp.MustCompile(`^[0-9*#+]{1,32}$`)
 
+// The values of tas.transfer_proof (TAS.TransferProof); empty is
+// TransferProofAll.
+const (
+	TransferProofAll      = "all"
+	TransferProofAccounts = "accounts"
+)
+
 func (c *Config) validateTAS(add func(string, ...any)) {
 	t := c.TAS
 	if !t.Enabled {
 		return
+	}
+	switch t.TransferProof {
+	case "", TransferProofAll, TransferProofAccounts:
+	default:
+		add("tas.transfer_proof must be all or accounts")
 	}
 	u := t.Ut
 	if u.TLSListen != "" || u.TLSCert != "" || u.TLSKey != "" {
@@ -592,6 +667,13 @@ func (c *Config) validateTAS(add func(string, ...any)) {
 		}
 		if u.NAFHost == "" || strings.ContainsAny(u.NAFHost, ":/[]@*") || net.ParseIP(u.NAFHost) != nil {
 			add("tas.ut.naf_host must be the NAF's DNS name for TLS")
+		}
+	}
+	for _, p := range u.TrustedProxies {
+		if pfx, err := ParsePrefix(p); err != nil {
+			add("tas.ut.trusted_proxies: %q is not an address or CIDR", p)
+		} else if pfx.Bits() == 0 {
+			add("tas.ut.trusted_proxies: %q would let every client name its own address", p)
 		}
 	}
 	if t.Attach != "all" && t.Attach != "hss" {
@@ -680,6 +762,14 @@ func (c *Config) validateTAS(add func(string, ...any)) {
 				add("%s: voicemail access number while tas.voicemail is disabled", where)
 			}
 		}
+		if n.MaxRunning < 0 || (n.MaxRunning > 0 && n.App != "script") {
+			add("%s: max_running is how many scripts a script number runs at once (0: no cap of its own)", where)
+		}
+	}
+	if s := t.Scripts; s.Reserve < -1 {
+		add("tas.scripts.reserve must be -1 (none), 0 (an eighth of max_running) or a number of places")
+	} else if total, _ := s.Places(); s.Reserve >= total {
+		add("tas.scripts.reserve must be less than max_running (%d)", total)
 	}
 	if es := t.Scripts.EventSocket; es.Listen != "" {
 		if ap, err := netip.ParseAddrPort(es.Listen); err != nil {

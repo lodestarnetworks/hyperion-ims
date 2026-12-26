@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // Content types, handshake types and the values used.
@@ -188,7 +190,12 @@ type Conn struct {
 	sendSeq     uint16 // next handshake message_seq to send
 	recvSeq     uint16 // next handshake message_seq expected
 	frags       map[uint16]*reassembly
-	flight      [][]byte // last flight sent, for retransmission
+	buffered    int       // bytes of the messages in frags
+	flight      [][]byte  // last flight sent, for retransmission
+	resend      bool      // the peer showed it missed the last flight (Feed)
+	lastResend  time.Time // when the last flight last went out
+	cookieKey   []byte    // server: makes and checks HelloVerifyRequest cookies
+	inSeq       uint64    // the record sequence number of the epoch-0 record being read
 	rtx         *time.Timer
 	rtxWait     time.Duration
 	gotCertReq  bool
@@ -200,7 +207,26 @@ type reassembly struct {
 	typ  uint8
 	body []byte
 	have []bool
+	got  int // bytes of body received
 }
+
+// What a peer can make a handshake hold before it is authenticated. RFC
+// 6347 §4.2.3 lets a receiver keep messages that arrive ahead of the one
+// it expects; nothing obliges it to keep many, or large ones.
+const (
+	// maxMessage is the largest handshake message taken. A browser's
+	// certificate is a few hundred bytes; a chain of several still fits.
+	maxMessage = 16 << 10
+	// maxAhead is how far past the next expected message_seq a message is
+	// kept: a whole flight arriving in reverse order.
+	maxAhead = 4
+	// maxBuffered caps the bytes of all messages being put together.
+	maxBuffered = 32 << 10
+	// resendGap is the least time between two sendings of a flight the
+	// peer's stale messages ask for: records cost nothing to forge, and
+	// a flight is several times larger than what asks for it.
+	resendGap = 500 * time.Millisecond
+)
 
 // New prepares a handshake; Start begins it.
 func New(cfg Config, send func([]byte) error) *Conn {
@@ -210,7 +236,9 @@ func New(cfg Config, send func([]byte) error) *Conn {
 	if len(cfg.Profiles) == 0 {
 		cfg.Profiles = DefaultProfiles
 	}
-	return &Conn{cfg: cfg, send: send, done: make(chan struct{}), frags: map[uint16]*reassembly{}, rtxWait: time.Second}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return &Conn{cfg: cfg, send: send, done: make(chan struct{}), frags: map[uint16]*reassembly{}, rtxWait: time.Second, cookieKey: key}
 }
 
 // Start sends the first flight as client; a server waits for the peer.
@@ -433,8 +461,26 @@ func (c *Conn) sendFlight(recs [][]byte) {
 	for _, d := range dgrams {
 		_ = c.send(d)
 	}
+	c.lastResend = time.Now()
 	c.rtxWait = time.Second
 	c.armRetransmit()
+}
+
+// resendFlight sends the last flight again when the peer's stale records
+// showed it missed it (RFC 6347 §4.2.4): once per datagram and at most
+// every resendGap, however many such records the datagram carries.
+func (c *Conn) resendFlight() {
+	if !c.resend {
+		return
+	}
+	c.resend = false
+	if c.err != nil || c.closed || time.Since(c.lastResend) < resendGap {
+		return
+	}
+	c.lastResend = time.Now()
+	for _, d := range c.flight {
+		_ = c.send(d)
+	}
 }
 
 func (c *Conn) armRetransmit() {
@@ -446,6 +492,7 @@ func (c *Conn) armRetransmit() {
 	}
 	wait := c.rtxWait
 	c.rtx = time.AfterFunc(wait, func() {
+		defer safe.Recover(nil, "dtls retransmission")
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.finished || c.err != nil || c.closed {
@@ -468,6 +515,13 @@ func (c *Conn) armRetransmit() {
 // IsDTLS reports whether a datagram is DTLS (RFC 7983: first byte 20-63).
 func IsDTLS(p []byte) bool { return len(p) >= 13 && p[0] >= 20 && p[0] <= 63 }
 
+// IsClientHello reports whether a datagram starts a handshake: its first
+// record carries the start of a client's first hello (message_seq 0).
+func IsClientHello(p []byte) bool {
+	return len(p) >= 13+12 && p[0] == ctHandshake && binary.BigEndian.Uint16(p[3:]) == 0 && p[13] == hsClientHello &&
+		binary.BigEndian.Uint16(p[17:]) == 0 && uint24(p[19:]) == 0
+}
+
 // Feed processes a received datagram.
 func (c *Conn) Feed(pkt []byte) {
 	c.mu.Lock()
@@ -475,6 +529,7 @@ func (c *Conn) Feed(pkt []byte) {
 	if c.err != nil || c.closed {
 		return
 	}
+	defer c.resendFlight()
 	for len(pkt) >= 13 {
 		typ := pkt[0]
 		epoch := binary.BigEndian.Uint16(pkt[3:])
@@ -487,11 +542,12 @@ func (c *Conn) Feed(pkt []byte) {
 		if epoch != c.readEpoch {
 			if c.finished && epoch == 0 && typ == ctHandshake && !c.cfg.Client {
 				// The client did not get our last flight: send it again.
-				for _, d := range c.flight {
-					_ = c.send(d)
-				}
+				c.resend = true
 			}
 			continue
+		}
+		if epoch == 0 {
+			c.inSeq = uint64(hdr[5])<<40 | uint64(hdr[6])<<32 | uint64(binary.BigEndian.Uint32(hdr[7:]))
 		}
 		if epoch > 0 {
 			if len(data) < 8+16 {
@@ -511,7 +567,11 @@ func (c *Conn) Feed(pkt []byte) {
 		}
 		switch typ {
 		case ctAlert:
-			if len(data) >= 2 && data[0] == 2 {
+			// An alert before the keys proves nothing: anyone who can
+			// send from the peer's address could end the handshake with
+			// one. A peer that really gives up stops answering, and the
+			// handshake times out.
+			if epoch > 0 && len(data) >= 2 && data[0] == 2 {
 				c.failLocked(fmt.Errorf("%w: the peer sent alert %d", ErrHandshake, data[1]))
 				return
 			}
@@ -537,7 +597,7 @@ func (c *Conn) handshakeData(data []byte) {
 		length := uint24(data[1:])
 		seq := binary.BigEndian.Uint16(data[4:])
 		off, n := uint24(data[6:]), uint24(data[9:])
-		if len(data) < 12+n || off+n > length || length > 1<<16 {
+		if len(data) < 12+n || off+n > length || length > maxMessage {
 			return
 		}
 		frag := data[12 : 12+n]
@@ -545,27 +605,42 @@ func (c *Conn) handshakeData(data []byte) {
 		if seq < c.recvSeq {
 			// A retransmission: the peer missed our last flight.
 			if !c.finished || !c.cfg.Client {
-				for _, d := range c.flight {
-					_ = c.send(d)
-				}
+				c.resend = true
 			}
 			continue
 		}
+		if seq-c.recvSeq > maxAhead {
+			continue // too far ahead: the peer sends it again
+		}
 		r := c.frags[seq]
-		if r == nil {
+		switch {
+		case r == nil:
+			if c.buffered+length > maxBuffered {
+				continue
+			}
 			r = &reassembly{typ: typ, body: make([]byte, length), have: make([]bool, length)}
 			c.frags[seq] = r
+			c.buffered += length
+		case r.typ != typ || len(r.body) != length:
+			// Every fragment of a message gives its type and whole
+			// length (RFC 6347 §4.2.3): one that disagrees with the
+			// first is not part of it.
+			continue
 		}
 		copy(r.body[off:], frag)
 		for i := off; i < off+n; i++ {
-			r.have[i] = true
+			if !r.have[i] {
+				r.have[i] = true
+				r.got++
+			}
 		}
 		for {
 			next := c.frags[c.recvSeq]
-			if next == nil || !complete(next) {
+			if next == nil || next.got < len(next.body) {
 				break
 			}
 			delete(c.frags, c.recvSeq)
+			c.buffered -= len(next.body)
 			c.recvSeq++
 			c.message(next.typ, c.recvSeq-1, next.body)
 			if c.err != nil {
@@ -573,15 +648,6 @@ func (c *Conn) handshakeData(data []byte) {
 			}
 		}
 	}
-}
-
-func complete(r *reassembly) bool {
-	for _, h := range r.have {
-		if !h {
-			return false
-		}
-	}
-	return true
 }
 
 func (c *Conn) addTranscript(typ uint8, seq uint16, body []byte) {
@@ -780,6 +846,10 @@ func (c *Conn) serverMessage(typ uint8, seq uint16, body []byte) {
 			c.fail("bad ClientHello")
 			return
 		}
+		if want := c.helloCookie(h.random); !hmac.Equal(h.cookie, want) {
+			c.verifyHello(want)
+			return
+		}
 		has := false
 		for i := 0; i+1 < len(suites); i += 2 {
 			if binary.BigEndian.Uint16(suites[i:]) == suiteECDHEECDSAAES128GCM {
@@ -902,6 +972,34 @@ func (c *Conn) serverMessage(typ uint8, seq uint16, body []byte) {
 		c.succeedLocked()
 	default:
 		c.fail("unexpected handshake message %d", typ)
+	}
+}
+
+// helloCookie is the cookie a client hello with this random must carry.
+func (c *Conn) helloCookie(random []byte) []byte {
+	m := hmac.New(sha256.New, c.cookieKey)
+	m.Write(random)
+	return m.Sum(nil)[:20]
+}
+
+// verifyHello answers a ClientHello without the cookie with a
+// HelloVerifyRequest (RFC 6347 §4.2.1): the client proves it receives at
+// its address before the server's flight, many times larger than the
+// hello, goes there. The first hello and the request stay out of the
+// transcript; the request takes the hello's record sequence number.
+func (c *Conn) verifyHello(cookie []byte) {
+	body := append([]byte{byte(version10 >> 8), byte(version10 & 0xff), byte(len(cookie))}, cookie...)
+	if c.writeEpoch == 0 && c.inSeq < 1<<48-1 {
+		c.writeSeq[0] = c.inSeq
+	}
+	recs := c.handshake(hsHelloVerifyRequest, body)
+	c.writeSeq[0] = max(c.writeSeq[0], c.inSeq+1)
+	c.transcript = nil
+	// No retransmission: the client sends its hello again.
+	c.flight = recs
+	c.lastResend = time.Now()
+	for _, d := range recs {
+		_ = c.send(d)
 	}
 }
 

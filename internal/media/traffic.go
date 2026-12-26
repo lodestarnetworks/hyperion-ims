@@ -12,8 +12,10 @@ type PoolTraffic struct {
 	// (including injected audio). Bytes are UDP payload bytes on the wire.
 	RTPPacketsIn, RTPBytesIn, RTPPacketsOut, RTPBytesOut uint64
 
-	// User-space datagrams including RTCP. NoPeer covers an unknown peer or
-	// pending WebRTC keys. Read/WriteErrors exclude ordinary socket shutdown.
+	// User-space datagrams including RTCP. SourceDrops covers datagrams
+	// from elsewhere than the party. NoPeer covers an unknown or refused
+	// peer, or pending WebRTC keys. Read/WriteErrors exclude ordinary
+	// socket shutdown.
 	SourceDrops, SRTPDrops, NoPeerDrops, WriteErrors, ReadErrors uint64
 
 	// Changes in estimated loss, including downward corrections when late
@@ -25,6 +27,13 @@ type PoolTraffic struct {
 	// Kernel forwarding, counted once at the ingress rule when harvested.
 	// Includes RTCP and uses skb bytes (including headers), not UDP payload.
 	KernelPackets, KernelBytes uint64
+
+	// NonMediaDrops are datagrams from a party that are not media (RTP,
+	// RTCP, ZRTP, STUN or DTLS, or UDPTL on a fax stream): neither relayed
+	// nor learnt from. DestinationRefused counts media addresses given in
+	// SDP that the relay does not send to (policy.go), by the pool of the
+	// leg facing that party.
+	NonMediaDrops, DestinationRefused uint64
 }
 
 // Spread traffic over independent counters chosen once at bind time. A
@@ -35,6 +44,7 @@ type trafficShard struct {
 	sourceDrops, srtpDrops, noPeerDrops, writeErrors, readErrors atomic.Uint64
 	sequenceGaps, lossCorrections, jitterMicros, jitterSamples   atomic.Uint64
 	kernelPackets, kernelBytes                                   atomic.Uint64
+	nonMediaDrops, destinationRefused                            atomic.Uint64
 	_                                                            [64]byte
 }
 
@@ -64,6 +74,8 @@ func (r *Relay) Traffic() []PoolTraffic {
 			p.JitterSamples += s.jitterSamples.Load()
 			p.KernelPackets += s.kernelPackets.Load()
 			p.KernelBytes += s.kernelBytes.Load()
+			p.NonMediaDrops += s.nonMediaDrops.Load()
+			p.DestinationRefused += s.destinationRefused.Load()
 		}
 	}
 	return out

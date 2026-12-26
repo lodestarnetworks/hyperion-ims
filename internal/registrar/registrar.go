@@ -372,6 +372,17 @@ func cloneContact(c *Contact) *Contact {
 	return &cc
 }
 
+// Binding returns the record's binding that c would refresh or remove
+// (sameBinding), or nil.
+func (r *Record) Binding(c *Contact) *Contact {
+	for _, x := range r.Contacts {
+		if sameBinding(x, c) {
+			return x
+		}
+	}
+	return nil
+}
+
 // sameBinding matches bindings per RFC 5626 (instance + reg-id) or by URI.
 func sameBinding(a, b *Contact) bool {
 	if a.Instance != "" && b.Instance != "" {

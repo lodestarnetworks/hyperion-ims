@@ -145,6 +145,9 @@ func parseEVSPayload(p []byte, hfOnly bool) ([]evsFrame, evsCMR, error) {
 			return nil, noCMR, errors.New("evs: CMR byte inside the table of contents")
 		}
 		frames = append(frames, evsFrame{io: b&0x20 != 0, q: b&0x10 != 0, index: int(b & 0x0F)})
+		if len(frames) > maxFrames {
+			return nil, noCMR, errTooManyFrames
+		}
 		if b&0x40 == 0 {
 			break
 		}
@@ -279,12 +282,10 @@ func newEVS(fmtp string) (Codec, error) {
 		return nil, err
 	}
 	e := &evs{amr: c.(*amr), hfOnly: p["hf-only"] == "1"}
-	if ms := modeSet(p["mode-set"]); len(ms) > 0 {
+	if ms := modeSet(p["mode-set"], len(amrWBRates)); len(ms) > 0 {
 		e.allowed = map[int]bool{}
 		for _, m := range ms {
-			if m >= 0 && m <= 8 {
-				e.allowed[m] = true
-			}
+			e.allowed[m] = true
 		}
 	}
 	e.want = e.mode

@@ -140,6 +140,8 @@ type AppSessionContextReqData struct {
 	MedComponents map[string]MediaComponent `json:"medComponents,omitempty"`
 	EvSubsc       *EventsSubscReqData       `json:"evSubsc,omitempty"`
 	SIPForkInd    string                    `json:"sipForkInd,omitempty"`
+	// ServURN marks an emergency session (rx.AAR.ServiceURN, TS 29.514).
+	ServURN string `json:"servUrn,omitempty"`
 }
 
 // AppSessionContext is the resource.
@@ -268,6 +270,7 @@ func (c *Client) AAR(ctx context.Context, a *rx.AAR) (string, rx.Result, error) 
 	if a.AFAppID != "" {
 		req.AFAppID = a.AFAppID
 	}
+	req.ServURN = a.ServiceURN
 	if a.UE.Is4() {
 		req.UEIPv4 = a.UE.String()
 	} else if a.UE.IsValid() {

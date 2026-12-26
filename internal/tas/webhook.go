@@ -18,6 +18,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -260,7 +261,7 @@ func (f *hookFlow) run(actions []Action) {
 	c := f.call
 	defer func() {
 		ev := f.event("hangup")
-		go func() { _, _ = f.post(context.Background(), "", ev) }()
+		safe.Go(f.t.Log, "tas webhook hang-up event", func() { _, _ = f.post(context.Background(), "", ev) })
 	}()
 	for len(actions) > 0 && c.Alive() && f.steps < 500 {
 		f.steps++

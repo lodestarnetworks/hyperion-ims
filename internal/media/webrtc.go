@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/dtls"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -38,9 +39,16 @@ type webrtcSide struct {
 	mu         sync.Mutex
 	ufrag, pwd string // ours
 	webDescription
-	conn      *dtls.Conn
-	connected atomic.Bool // an ICE check succeeded
-	secure    atomic.Bool // DTLS done, SRTP keyed
+	conn   *dtls.Conn
+	secure atomic.Bool // DTLS done, SRTP keyed
+}
+
+// ice reports whether the party uses ICE: then its connectivity checks,
+// not its SDP, say where it is (RFC 8445).
+func (w *webrtcSide) ice() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.peerUfrag != ""
 }
 
 var (
@@ -136,10 +144,12 @@ func (st *stream) webrtcIn(s *sdp.Session, m *sdp.Media, side int, offer bool) e
 }
 
 // Only apply a negotiated change of remote identity to the live
-// transport once accepted. The draft never owns a live connection.
+// transport once accepted. The draft never owns a live connection. A
+// handshake made before the party's certificate was known (none) or with
+// another certificate is not the party's.
 func (st *stream) applyWebDescription(side int, w *webrtcSide, desc webDescription) {
 	w.mu.Lock()
-	changed := w.fingerprint != "" && !strings.EqualFold(w.fingerprint, desc.fingerprint)
+	changed := !strings.EqualFold(w.fingerprint, desc.fingerprint)
 	w.webDescription = desc
 	if changed && w.conn != nil {
 		w.conn.Close()
@@ -260,19 +270,28 @@ func (st *stream) iceLite(w *webrtcSide, side int, in *leg, p []byte, src netip.
 	if !hmac.Equal(mac.Sum(nil), p[miAt+4:miAt+24]) {
 		return
 	}
+	// The check is the party's: only it has the password the relay's
+	// SDP gave (RFC 8445 §7.3), so its source is the party's candidate,
+	// wherever that is. Still neither the answer nor media goes where
+	// media must not (policy.go), as for a party learnt from its SDP.
+	if _, ok := st.sess.relay.destination(st.iface(side), src); !ok {
+		return
+	}
 	resp := stunSuccess(p[8:20], src, pwd)
 	_, _ = in.conn.WriteToUDPAddrPort(resp, src)
 	if useCandidate || !in.latch.Load() {
 		in.peer.Store(&src)
 		in.latch.Store(true)
 	}
-	if !w.connected.Swap(true) {
-		w.mu.Lock()
-		client := w.roleKnown && !w.server && w.conn == nil
-		w.mu.Unlock()
-		if client {
-			st.startDTLS(w, side, in, true)
-		}
+	// As the DTLS client, start the handshake once the party is found and
+	// its certificate known (its answer may come after its first check),
+	// and start again after one that failed.
+	w.mu.Lock()
+	c := w.conn
+	client := w.roleKnown && !w.server && w.fingerprint != "" && (c == nil || c.Err() != nil)
+	w.mu.Unlock()
+	if client {
+		st.startDTLS(w, side, in, true, c)
 	}
 }
 
@@ -327,15 +346,20 @@ func stunSuccess(txid []byte, src netip.AddrPort, pwd string) []byte {
 
 // ---------------------------------------------------------------- DTLS
 
-func (st *stream) startDTLS(w *webrtcSide, side int, in *leg, client bool) {
+// startDTLS starts the party's handshake, in place of prev (nil, or one
+// that failed) unless another has taken its place meanwhile.
+func (st *stream) startDTLS(w *webrtcSide, side int, in *leg, client bool, prev *dtls.Conn) {
 	cert, err := dtlsCert()
 	if err != nil {
 		return
 	}
 	w.mu.Lock()
-	if w.conn != nil {
+	if w.conn != prev || w.fingerprint == "" {
 		w.mu.Unlock()
 		return
+	}
+	if prev != nil {
+		prev.Close()
 	}
 	send := func(p []byte) error {
 		dst := in.peer.Load()
@@ -348,7 +372,7 @@ func (st *stream) startDTLS(w *webrtcSide, side int, in *leg, client bool) {
 	c := dtls.New(dtls.Config{Cert: cert, Client: client, PeerFingerprint: w.fingerprint}, send)
 	w.conn = c
 	w.mu.Unlock()
-	go func() {
+	safe.Go(nil, "webrtc keys", func() {
 		<-c.Done()
 		keys, ok := c.Keys()
 		if !ok {
@@ -365,30 +389,48 @@ func (st *stream) startDTLS(w *webrtcSide, side int, in *leg, client bool) {
 		if err1 != nil || err2 != nil {
 			return
 		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.conn != c {
+			return // replaced: the party's certificate changed meanwhile
+		}
 		st.sec[side].Store(&srtpPair{recv: recv, send: send, name: name + " (DTLS-SRTP)"})
 		w.secure.Store(true)
-	}()
+	})
 	if client {
 		c.Start()
 	}
 }
 
 // dtlsIn passes a DTLS record from the party to its handshake (started on
-// the party's first one when the relay is the server).
+// the party's first one when the relay is the server). Records come only
+// from the party: the address its ICE checks proved, or for a party
+// without ICE the address its SDP gives (policy.go). Nothing is taken
+// before the party's SDP gives the certificate to expect.
 func (st *stream) dtlsIn(w *webrtcSide, side int, in *leg, p []byte, src netip.AddrPort) {
-	if p := in.peer.Load(); p == nil || !in.latch.Load() {
-		in.peer.Store(&src)
+	w.mu.Lock()
+	ice, known, server, c := w.peerUfrag != "", w.fingerprint != "", w.server, w.conn
+	w.mu.Unlock()
+	if !known {
+		return // the party sends again once its SDP is here
+	}
+	if in.latch.Load() {
+		if peer := in.peer.Load(); peer == nil || *peer != src {
+			return
+		}
+	} else if ice || !st.sess.relay.admits(st.iface(side), in, src) {
+		return
+	} else {
+		learned := src
+		in.peer.Store(&learned)
 		in.latch.Store(true)
 	}
-	w.mu.Lock()
-	c := w.conn
-	server := !w.roleKnown || w.server
-	w.mu.Unlock()
-	if c == nil {
+	if c == nil || c.Err() != nil && dtls.IsClientHello(p) {
+		// The first hello, or one starting over after a handshake failed.
 		if !server {
 			return
 		}
-		st.startDTLS(w, side, in, false)
+		st.startDTLS(w, side, in, false, c)
 		w.mu.Lock()
 		c = w.conn
 		w.mu.Unlock()

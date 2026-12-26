@@ -156,11 +156,17 @@ func newEVSPlus(fmtp string, pl *Plugin) (Codec, error) {
 
 // configure reads the session's parameters. Direction-specific variants
 // (br-send, br-recv...) narrow the range whichever side wrote them, so
-// what Hyperion sends fits the session from either point of view.
+// what Hyperion sends fits the session from either point of view. Values
+// out of their range (TS 26.445 A.3.2) are ignored: a mode-set keeps only
+// AMR-WB IO modes, and one naming none is no mode-set (the plug-in is
+// never asked for a rate that does not exist).
 func (e *evsPlus) configure(fmtp string) {
 	p := fmtpParams(fmtp)
+	ms := modeSet(p["mode-set"], len(amrWBRates))
 	e.hfOnly = p["hf-only"] == "1"
-	e.cmrParam, _ = strconv.Atoi(p["cmr"])
+	if v, err := strconv.Atoi(p["cmr"]); err == nil && v >= -1 && v <= 1 {
+		e.cmrParam = v
+	}
 	lo, hi := evsRates[0], evsRates[len(evsRates)-1]
 	narrowed := false
 	for _, k := range []string{"br", "br-send", "br-recv"} {
@@ -191,16 +197,13 @@ func (e *evsPlus) configure(fmtp string) {
 			}
 		}
 	}
-	if ms := modeSet(p["mode-set"]); len(ms) > 0 {
+	// AMR-WB IO: the highest mode of the mode-set, else 12.65 kbit/s.
+	e.ioMode = 2
+	if len(ms) > 0 {
 		e.ioAllowed = map[int]bool{}
 		for _, m := range ms {
-			if m >= 0 && m <= 8 {
-				e.ioAllowed[m] = true
-			}
+			e.ioAllowed[m] = true
 		}
-	}
-	e.ioMode = 2 // 12.65 kbit/s
-	if ms := modeSet(p["mode-set"]); len(ms) > 0 && ms[len(ms)-1] <= 8 {
 		e.ioMode = ms[len(ms)-1]
 	}
 	switch v, _ := strconv.Atoi(p["ch-aw-recv"]); v {
@@ -293,7 +296,13 @@ func (e *evsPlus) obey(c evsCMR) {
 
 func (e *evsPlus) params() encodeParams {
 	if e.io {
-		return encodeParams{bitrate: amrWBRates[e.ioMode], bandwidth: bwWB, io: true}
+		// configure and obey keep the mode within the table; the check
+		// keeps an index out of range from ever ending the process.
+		mode := e.ioMode
+		if mode < 0 || mode >= len(amrWBRates) {
+			mode = 2
+		}
+		return encodeParams{bitrate: amrWBRates[mode], bandwidth: bwWB, io: true}
 	}
 	p := encodeParams{bitrate: e.bitrate, bandwidth: e.bw}
 	if e.bitrate == 13200 && e.caOffset > 0 && (e.bw == bwWB || e.bw == bwSWB) {

@@ -69,6 +69,15 @@ type SMSC struct {
 	stop   chan struct{}
 	once   sync.Once
 	st     stats
+	// rates is each handset's allowance of messages for the queue.
+	rates rates
+	// offNetWarned is when a refusal for another network's number was
+	// last logged (Unix nanoseconds).
+	offNetWarned atomic.Int64
+	// sendHook, when set (in tests), stands in for the S-CSCF: it takes
+	// every MESSAGE the server sends to a handset and gives the final
+	// status the S-CSCF would.
+	sendHook func(m *sip.Message) int
 }
 
 // compiled is a configuration generation, ready to use.
@@ -80,6 +89,8 @@ type compiled struct {
 	// Authorization values from token files ("" when missing).
 	apiToken, dispatchToken, resultToken, credToken string
 	dest, pduDest, credDest, credPattern            *regexp.Regexp
+	numbering                                       numbering
+	specialFrom                                     *regexp.Regexp
 }
 
 // New creates the server with its queue under the data directory (sms/).
@@ -105,11 +116,7 @@ func New(env *core.Env) (*SMSC, error) {
 	if cfg.Cluster.Enabled {
 		// The queue will be shared (ShareQueue): what was on disk waits
 		// until the cluster has been heard.
-		hold := time.Now().Add(ShareHoldoff)
-		for _, m := range q.msgs {
-			m.startupUntil = hold
-			m.Next = hold
-		}
+		q.hold(time.Now().Add(ShareHoldoff), false)
 	}
 	return s, nil
 }
@@ -142,6 +149,13 @@ func (s *SMSC) Reconfigure(c *config.Config) {
 		k.routes = append(k.routes, rt)
 	}
 	k.trusted = trustedPrefixes(c)
+	k.numbering = numberingOf(c)
+	if c.SMS.SpecialFrom != "" {
+		k.specialFrom, _ = regexp.Compile(c.SMS.SpecialFrom)
+	}
+	if !k.numbering.refuse {
+		s.Log.Warn("SMS: sms.queue.off_net is queue: messages for other networks' numbers wait in the queue until they expire, and their senders are told they were sent")
+	}
 	k.apiToken = s.token(c.SMS.HTTP.TokenFile, "sms.http.token_file")
 	if d := c.SMS.Dispatch; d.Enabled {
 		k.dispatchToken = s.token(d.TokenFile, "sms.dispatch.token_file")
@@ -246,6 +260,7 @@ func (s *SMSC) Start() {
 			case now := <-tick.C:
 				s.corr.sweep(now, corrLife)
 				s.q.forget(now)
+				s.rates.sweep(now)
 			}
 		}
 	}()
@@ -549,7 +564,9 @@ func (s *SMSC) target(ctx context.Context, k *compiled) (transport.Target, error
 	if k.cfg.SCSCF == "" {
 		return transport.Target{}, errors.New("sms.scscf is not set")
 	}
-	dst, err := s.Node.NextHop(ctx, &sip.Message{RequestURI: k.cfg.SCSCF})
+	// sms.scscf is a server this node is configured to use, wherever it
+	// listens (proxy.Target.Vetted).
+	dst, err := s.Node.NextHopTo(ctx, &sip.Message{RequestURI: k.cfg.SCSCF}, proxy.Target{Vetted: true})
 	if err != nil {
 		return dst, err
 	}
@@ -590,6 +607,10 @@ func (s *SMSC) replyMessage(k *compiled, number, to string, body []byte) *sip.Me
 func (s *SMSC) toHandset(number, to string, body []byte) {
 	k := s.conf.Load()
 	m := s.replyMessage(k, number, to, body)
+	if s.sendHook != nil {
+		s.sendHook(m)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	dst, err := s.target(ctx, k)
 	cancel()

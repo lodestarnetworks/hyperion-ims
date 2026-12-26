@@ -1,5 +1,7 @@
 package media
 
+import "net/netip"
+
 // A Reoffer belongs to one in-dialog SIP transaction. Until its answer is
 // accepted, keep using the existing sockets, learned destinations, codecs
 // and hold audio. In particular, replaying the old SDP on failure would
@@ -11,7 +13,8 @@ type Reoffer struct {
 	base           int
 	version        uint64
 	answered, done bool
-	// Only a stream with an accepted, nonzero answer changes its media.
+	// Only a stream with an accepted, nonzero answer changes its media;
+	// one the accepted answer refuses (port 0) ends.
 	accepted map[int]bool
 	offerer  int
 }
@@ -43,6 +46,8 @@ func (p *Reoffer) prepare(s *session, fromCaller bool) {
 		}
 		st.clock.Store(live.clock.Load())
 		st.formats.Store(live.formats.Load())
+		st.udptl.Store(live.udptl.Load())
+		st.faxTLS.Store(live.faxTLS.Load())
 		d.streams = append(d.streams, st)
 	}
 	p.draft = d
@@ -67,12 +72,15 @@ func (p *Reoffer) Finish(success bool) {
 	current := r.sessions[s.key] == s
 	r.mu.Unlock()
 	commit := success && p.answered && current && s.version == p.version && len(s.streams) == p.base
+	var declined []*stream // live streams the accepted answer refused (port 0)
 	for i, st := range d.streams {
 		if !commit || !p.accepted[st.line] {
 			st.setTranscoders(nil, nil)
 			if i >= p.base {
 				st.closeWebRTC()
 				r.releaseSockets(st)
+			} else if commit {
+				declined = append(declined, s.streams[i])
 			}
 			continue
 		}
@@ -85,8 +93,12 @@ func (p *Reoffer) Finish(success bool) {
 			live := s.streams[i]
 			for side := range 2 {
 				for sock := range 2 {
-					if ap := st.leg(side, sock).peer.Load(); ap != nil {
-						setPeer(live.leg(side, sock), *ap)
+					if ap := st.leg(side, sock).sdp.Load(); ap != nil {
+						var signal netip.Addr
+						if src := st.leg(side, sock).from.Load(); src != nil {
+							signal = src.signal
+						}
+						r.setPeer(live.iface(side), live.leg(side, sock), ap.Addr(), int(ap.Port()), signal)
 					}
 				}
 				if web := st.web[side]; web != nil {
@@ -102,7 +114,15 @@ func (p *Reoffer) Finish(success bool) {
 			live.neg, live.sdes = st.neg, st.sdes
 			live.clock.Store(st.clock.Load())
 			live.formats.Store(st.formats.Load())
-			if st.neg != nil && st.neg.answered {
+			// Fax (T.38) or audio again, as the accepted answer says.
+			fax := st.udptl.Load()
+			live.udptl.Store(fax)
+			live.faxTLS.Store(st.faxTLS.Load())
+			switch {
+			case fax:
+				st.setTranscoders(nil, nil)
+				live.setTranscoders(nil, nil) // the audio's translation ends with it
+			case st.neg != nil && st.neg.answered:
 				live.setTranscoders(st.xc[0].Swap(nil), st.xc[1].Swap(nil))
 			}
 			live.holdPending = st.holdPending
@@ -122,6 +142,9 @@ func (p *Reoffer) Finish(success bool) {
 		st.kernelSync()
 	}
 	if commit {
+		for _, st := range declined {
+			r.dropStream(s, st)
+		}
 		s.held, s.bridged, s.webrtc = d.held, d.bridged, d.webrtc
 		s.version++
 		r.changed(s.key, false)

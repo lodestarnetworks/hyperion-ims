@@ -44,25 +44,43 @@ func (s *Server) apiKey(tok string) (config.APIKey, bool) {
 	return config.APIKey{}, false
 }
 
-// keyAllows checks a request against a key's scopes.
-func keyAllows(k config.APIKey, r *http.Request) bool {
-	has := func(s string) bool { return slices.Contains(k.Scopes, s) }
-	p := r.URL.Path
-	switch {
-	case has("admin"):
-		return true
-	case strings.HasPrefix(p, "/api/v1/apikeys"):
-		return false // keys are managed by an administrator
-	case strings.HasPrefix(p, "/api/v1/tas/mcid"):
-		return false // identified callers, withheld numbers included: administrators only
-	case r.Method == http.MethodGet && has("read"):
-		return true
-	case strings.HasPrefix(p, "/api/v1/accounts"):
-		return has("accounts")
-	case strings.HasPrefix(p, "/api/v1/tas/"):
-		return has("services")
+// The scopes of API keys (config.APIScopes). Each route names the ones
+// that may call it; admin may call every route.
+const (
+	scopeRead     = "read"     // what the network does: status, registrations, calls, CDRs, events
+	scopeAccounts = "accounts" // SIP accounts
+	scopeServices = "services" // subscribers' services, their voicemail and faxes
+	scopeContent  = "content"  // what people said or sent: recordings, voicemail, faxes
+	scopeTrace    = "trace"    // SIP traces, which hold whole messages
+	scopeAdmin    = "admin"    // everything
+)
+
+// keyAllows reports whether a key with the given scopes may call a route
+// that names routeScopes. Only admin reaches a route that names none, so
+// a route added without a decision is not opened to every key.
+func keyAllows(keyScopes, routeScopes []string) bool {
+	for _, sc := range keyScopes {
+		if sc == scopeAdmin || slices.Contains(routeScopes, sc) {
+			return true
+		}
 	}
 	return false
+}
+
+// scopesCtx holds the scopes of the API key a request came with.
+type scopesCtx struct{}
+
+// keyScopes returns the scopes of the API key a request came with; false
+// for the console, whose administrator may do everything.
+func keyScopes(r *http.Request) ([]string, bool) {
+	ks, ok := r.Context().Value(scopesCtx{}).([]string)
+	return ks, ok
+}
+
+// may reports whether a request may see what a scope covers.
+func may(r *http.Request, scope string) bool {
+	ks, ok := keyScopes(r)
+	return !ok || keyAllows(ks, []string{scope})
 }
 
 var keyNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,48}$`)
@@ -89,15 +107,9 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, errors.New("name: 1 to 48 letters, digits and . _ -"))
 		return
 	}
-	if len(in.Scopes) == 0 {
-		fail(w, 400, errors.New("give at least one scope: "+strings.Join(config.APIScopes, ", ")))
+	if err := checkScopes(in.Scopes); err != nil {
+		fail(w, 400, err)
 		return
-	}
-	for _, sc := range in.Scopes {
-		if !slices.Contains(config.APIScopes, sc) {
-			fail(w, 400, fmt.Errorf("unknown scope %q (%s)", sc, strings.Join(config.APIScopes, ", ")))
-			return
-		}
 	}
 	raw := make([]byte, 32)
 	_, _ = rand.Read(raw)
@@ -117,6 +129,61 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"name": in.Name, "scopes": in.Scopes, "key": key,
 		"note": "Store this key now: it is not shown again. Send it as Authorization: Bearer <key>."})
+}
+
+// checkScopes checks the scopes given for a key.
+func checkScopes(scopes []string) error {
+	if len(scopes) == 0 {
+		return errors.New("give at least one scope: " + strings.Join(config.APIScopes, ", "))
+	}
+	for _, sc := range scopes {
+		if !slices.Contains(config.APIScopes, sc) {
+			return fmt.Errorf("unknown scope %q (%s)", sc, strings.Join(config.APIScopes, ", "))
+		}
+	}
+	return nil
+}
+
+// errNoSuchKey: the key named is not one of the node's.
+var errNoSuchKey = errors.New("no such key")
+
+// rescopeKey changes what a key may do, at once and without a new secret,
+// so the programs that use it need not change: the scopes a key has are
+// otherwise fixed until the node restarts with an edited file.
+func (s *Server) rescopeKey(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var in struct {
+		Scopes []string `json:"scopes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+		fail(w, 400, err)
+		return
+	}
+	if !keyNameRe.MatchString(name) {
+		fail(w, 404, errNoSuchKey)
+		return
+	}
+	if err := checkScopes(in.Scopes); err != nil {
+		fail(w, 400, err)
+		return
+	}
+	err := s.changeSecurity(r, "API key "+name+" now has the scopes "+strings.Join(in.Scopes, ", "), func(sec *config.Security) error {
+		for i := range sec.APIKeys {
+			if sec.APIKeys[i].Name == name {
+				sec.APIKeys[i].Scopes = slices.Clone(in.Scopes)
+				return nil
+			}
+		}
+		return errNoSuchKey
+	})
+	switch {
+	case errors.Is(err, errNoSuchKey):
+		fail(w, 404, err)
+	case err != nil:
+		fail(w, 400, err)
+	default:
+		writeJSON(w, 200, map[string]any{"name": name, "scopes": in.Scopes})
+	}
 }
 
 func (s *Server) deleteKey(w http.ResponseWriter, r *http.Request) {

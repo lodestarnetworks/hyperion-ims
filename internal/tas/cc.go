@@ -16,6 +16,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -55,7 +56,8 @@ type CCRequest struct {
 	// Used (CCNR): the subscriber has been in a call since the request.
 	Used bool `json:"used,omitempty"`
 	// NotBefore holds the recall while the caller is still on the call
-	// that made the request.
+	// that made the request, and for a while after a recall that could
+	// not start or found the line busy again.
 	NotBefore time.Time `json:"not_before,omitempty"`
 	Recalls   int       `json:"recalls,omitempty"`
 	Node      string    `json:"node,omitempty"` // the node that took it
@@ -78,6 +80,11 @@ type ccLast struct {
 // ccHold is how long a new request waits for the call that made it to
 // end, at most.
 const ccHold = 30 * time.Second
+
+// ccRetry is how long a request whose recall could not start, for want of
+// a media endpoint (none configured, or every port in use), waits before
+// it is tried again.
+const ccRetry = 30 * time.Second
 
 func (t *TAS) ccInit() {
 	c := &t.cc
@@ -547,17 +554,18 @@ func (t *TAS) ccBusyChanged(key string, started bool) {
 		t.cc.mu.Unlock()
 		if len(changed) > 0 {
 			// Not inline: this can run inside the cluster's replication.
-			go func() {
+			safe.Go(t.Log, "tas call completion update", func() {
 				for _, r := range changed {
 					t.ccPut(r)
 				}
-			}()
+			})
 		}
 	}
 	t.ccWake()
 }
 
-// ccLoop watches the requests this node acts on.
+// ccLoop watches the requests this node acts on. A pass that fails ends
+// there, logged and counted, and the next tick or wake runs another.
 func (t *TAS) ccLoop() {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -568,86 +576,116 @@ func (t *TAS) ccLoop() {
 		case <-tick.C:
 		case <-t.cc.wake:
 		}
-		t.ccCheck()
+		safe.Run(t.Log, "tas call completion check", t.ccCheck)
 	}
 }
 
+// ccCheck goes through the requests this node acts on. One whose check or
+// update fails (in its owner's answer or its replication, say) is left
+// for the next pass, logged and counted: the others are still checked,
+// and the table's lock is released all the same.
 func (t *TAS) ccCheck() {
 	enabled := t.ccEnabled()
 	now := time.Now()
-	t.cc.mu.Lock()
-	list := make([]*CCRequest, 0, len(t.cc.reqs))
-	for _, r := range t.cc.reqs {
-		list = append(list, r)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Created.Before(list[j].Created) })
-	busyCallee := map[string]bool{}
-	for id := range t.cc.recalling {
-		if r, ok := t.cc.reqs[id]; ok {
-			busyCallee[r.Callee] = true
-		}
-	}
 	var expired []string
 	var changed, recall []CCRequest
-	for _, r := range list {
-		if t.cc.recalling[r.ID] || !t.ccMine(r) {
-			continue
+	func() {
+		t.cc.mu.Lock()
+		defer t.cc.mu.Unlock()
+		list := make([]*CCRequest, 0, len(t.cc.reqs))
+		for _, r := range t.cc.reqs {
+			list = append(list, r)
 		}
-		if now.After(r.Expires) || !enabled {
-			expired = append(expired, r.ID)
-			continue
-		}
-		if r.State == "recalling" {
-			// The node recalling it failed.
-			r.State = "queued"
-			changed = append(changed, *r)
-		}
-		if busyCallee[r.Callee] || now.Before(r.NotBefore) || t.busy.active(r.Callee) > 0 || (r.Kind == "no-reply" && !r.Used) {
-			continue
-		}
-		if t.busy.active(r.Caller) > 0 {
-			if r.State != "suspended" {
-				r.State = "suspended"
-				changed = append(changed, *r)
+		sort.Slice(list, func(i, j int) bool { return list[i].Created.Before(list[j].Created) })
+		busyCallee := map[string]bool{}
+		for id := range t.cc.recalling {
+			if r, ok := t.cc.reqs[id]; ok {
+				busyCallee[r.Callee] = true
 			}
-			continue
 		}
-		busyCallee[r.Callee] = true
-		t.cc.recalling[r.ID] = true
-		recall = append(recall, *r)
-	}
-	t.cc.mu.Unlock()
+		for _, r := range list {
+			safe.Run(t.Log, "tas call completion request", func() {
+				if t.cc.recalling[r.ID] || !t.ccMine(r) {
+					return
+				}
+				if now.After(r.Expires) || !enabled {
+					expired = append(expired, r.ID)
+					return
+				}
+				if r.State == "recalling" {
+					// The node recalling it failed.
+					r.State = "queued"
+					changed = append(changed, *r)
+				}
+				if busyCallee[r.Callee] || now.Before(r.NotBefore) || t.busy.active(r.Callee) > 0 || (r.Kind == "no-reply" && !r.Used) {
+					return
+				}
+				if t.busy.active(r.Caller) > 0 {
+					if r.State != "suspended" {
+						r.State = "suspended"
+						changed = append(changed, *r)
+					}
+					return
+				}
+				busyCallee[r.Callee] = true
+				t.cc.recalling[r.ID] = true
+				recall = append(recall, *r)
+			})
+		}
+	}()
 	for _, id := range expired {
-		if enabled {
-			t.ccRemove(id, "expired")
-		} else {
-			t.ccRemove(id, "ended: the service is off")
-		}
+		safe.Run(t.Log, "tas call completion request", func() {
+			if enabled {
+				t.ccRemove(id, "expired")
+			} else {
+				t.ccRemove(id, "ended: the service is off")
+			}
+		})
 	}
 	for _, r := range changed {
-		t.ccPut(r)
+		safe.Run(t.Log, "tas call completion request", func() { t.ccPut(r) })
 	}
 	for _, r := range recall {
-		go t.ccRecall(r)
+		safe.Go(t.Log, "tas call completion recall", func() { t.ccRecall(r) })
 	}
 }
 
 // ccRecall rings the caller and, once they answer, calls the subscriber
-// for them.
+// for them. When it ends, the next pass runs at once (ccWake): another
+// request for the subscriber may go on. A recall that cannot start, for
+// want of a media endpoint, is tried again ccRetry later instead: at
+// once, the loop would spin while none is free. A recall that fails (a
+// panic in it, logged and counted) releases its media endpoint and its
+// call to the caller (releaseLeg) and ends the request, which would fail
+// the same way again, with no pass at once either.
 func (t *TAS) ccRecall(r CCRequest) {
+	wake := true
 	defer func() {
 		t.cc.mu.Lock()
 		delete(t.cc.recalling, r.ID)
 		t.cc.mu.Unlock()
-		t.ccWake()
+		if wake {
+			t.ccWake()
+		}
 	}()
+	var (
+		ep       *mrf.Endpoint
+		leg      *dialog
+		answered bool
+	)
+	defer safe.Handle(t.Log, "tas call completion recall", func(any) {
+		wake = false
+		t.releaseLeg("tas call completion recall", leg, answered, ep)
+		safe.Run(t.Log, "tas call completion recall", func() { t.ccRemove(r.ID, "failed: the recall stopped on an error") })
+	})
 	cfg := t.Cfg().TAS.CallCompletion
-	srv := t.Media()
-	if srv == nil {
-		return
+	if srv := t.Media(); srv != nil {
+		ep, _ = srv.NewEndpoint() // nil when every port is in use
 	}
-	ep, err := srv.NewEndpoint()
-	if err != nil {
+	if ep == nil {
+		wake = false
+		r.NotBefore = time.Now().Add(ccRetry)
+		t.ccPut(r)
 		return
 	}
 	r.State, r.Recalls = "recalling", r.Recalls+1
@@ -655,7 +693,7 @@ func (t *TAS) ccRecall(r CCRequest) {
 	callee := t.callerNumber(r.CalleeURI)
 	t.Emit("tas.cc", "tas", r.Caller, fmt.Sprintf("Call completion (%s): %s is free, calling %s back", ccName(r.Kind), callee, t.callerNumber(r.CallerURI)),
 		map[string]any{"id": r.ID})
-	leg := t.newDialog("leg")
+	leg = t.newDialog("leg")
 	leg.ep = ep
 	leg.term = true
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.RecallTimeout.Duration)
@@ -672,6 +710,7 @@ func (t *TAS) ccRecall(r CCRequest) {
 		t.ccRemove(r.ID, "cancelled: the recall was not answered ("+strconv.Itoa(code)+")")
 		return
 	}
+	answered = true
 	if err := ep.Accept(leg.answer); err != nil {
 		leg.hangup(`SIP;cause=488;text="Not Acceptable Here"`)
 		t.ccRemove(r.ID, "failed: no codec in common with the caller")

@@ -199,7 +199,9 @@ func TestGmTCPAuthenticatedRenewalOverESP(t *testing.T) {
 	}()
 	delivery := func(want int) {
 		t.Helper()
-		tr, e := ua.Listen("127.0.0.8:0")
+		// The S-CSCF's side: a core address (the P-CSCF takes terminating
+		// requests from the core alone).
+		tr, e := ua.Listen("127.0.0.1:0")
 		if e != nil {
 			t.Fatal(e)
 		}

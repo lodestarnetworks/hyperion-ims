@@ -6,15 +6,19 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // PeerState follows the RFC 6733 §5.6 peer state machine (simplified: no
-// election because concurrent connections to one peer are tolerated).
+// election because concurrent connections to one peer are tolerated;
+// requests use the one open longest, see Node.route).
 type PeerState int32
 
 const (
@@ -44,7 +48,10 @@ type Peer struct {
 	Initiator  bool
 	Config     *PeerConfig
 	RemoteAddr string
-	log        *slog.Logger
+	log        atomic.Pointer[slog.Logger] // named after the peer once it is known
+
+	remoteIPs []netip.Addr // where the connection comes from (each address of an SCTP association)
+	localIPs  []netip.Addr // this end's addresses, advertised as Host-IP-Address
 
 	state atomic.Int32
 
@@ -65,35 +72,53 @@ type Peer struct {
 	rxCount atomic.Uint64
 	txCount atomic.Uint64
 
-	wmu       sync.Mutex
+	wturn     chan struct{} // held while a message is written (see send)
 	done      chan struct{}
 	closeOnce sync.Once
+	slot      *inboundSlot // the listener's count of this connection, if inbound
 }
 
+// newPeer wraps a connection, or returns nil when its transport is already
+// gone: an SCTP association that was shut down or aborted before it was
+// accepted, or just after it was set up, has no peer addresses left, and
+// its RemoteAddr is nil.
 func newPeer(n *Node, conn net.Conn, transport string, initiator bool, pc *PeerConfig) *Peer {
+	ra := conn.RemoteAddr()
+	if ra == nil {
+		return nil
+	}
 	p := &Peer{
 		node:       n,
 		conn:       conn,
 		Transport:  transport,
 		Initiator:  initiator,
 		Config:     pc,
-		RemoteAddr: conn.RemoteAddr().String(),
+		RemoteAddr: ra.String(),
+		remoteIPs:  addrIPs(ra),
+		localIPs:   addrIPs(conn.LocalAddr()),
 		pending:    map[uint32]chan *Message{},
 		hbh:        rand.Uint32(),
+		wturn:      make(chan struct{}, 1),
 		done:       make(chan struct{}),
 		discCause:  -1,
 	}
-	p.log = n.log.With("peer_addr", p.RemoteAddr, "transport", transport)
+	p.log.Store(n.log.With("peer_addr", p.RemoteAddr, "transport", transport))
 	p.lastRx.Store(time.Now().UnixNano())
 	return p
 }
 
+// logger returns the connection's logger.
+func (p *Peer) logger() *slog.Logger { return p.log.Load() }
+
 // State returns the current peer state.
 func (p *Peer) State() PeerState { return PeerState(p.state.Load()) }
 
+// setState changes the state and tells the observer. The observer runs on
+// whatever goroutine changes the state, timers' included, so a panic in it
+// is contained here.
 func (p *Peer) setState(s PeerState) {
 	if PeerState(p.state.Swap(int32(s))) != s && p.node.hooks.OnPeerState != nil {
-		p.node.hooks.OnPeerState(p)
+		safe.Run(p.logger(), "diameter peer state hook", func() { p.node.hooks.OnPeerState(p) })
 	}
 }
 
@@ -157,15 +182,37 @@ func (p *Peer) Info() PeerInfo {
 	}
 }
 
-// write serialises and sends one message.
+// write sends a message the connection itself needs (an answer, a
+// watchdog, the capabilities exchange), waiting for its turn at most as
+// long as a write may take.
 func (p *Peer) write(m *Message) error {
+	ctx, cancel := context.WithTimeout(context.Background(), p.node.cfg.WriteTimeout)
+	defer cancel()
+	return p.send(ctx, m)
+}
+
+// send serialises and sends one message. Writers take turns, and one
+// waiting for its turn gives up when ctx ends or the connection closes, so
+// that nobody waits behind a stalled peer for longer than its caller can.
+// The write itself is bounded by Config.WriteTimeout; when it fails the
+// connection is closed and its requests fail over (a message written in
+// part cannot be taken back).
+func (p *Peer) send(ctx context.Context, m *Message) error {
 	b := m.Encode()
-	p.wmu.Lock()
-	_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, err := p.conn.Write(b)
-	p.wmu.Unlock()
+	select {
+	case p.wturn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.done:
+		return ErrPeerClosed
+	}
+	err := p.conn.SetWriteDeadline(time.Now().Add(p.node.cfg.WriteTimeout))
+	if err == nil {
+		_, err = p.conn.Write(b)
+	}
+	<-p.wturn
 	if err != nil {
-		p.log.Warn("diameter write failed", "err", err)
+		p.logger().Warn("diameter write failed", "err", err)
 		p.close()
 		return err
 	}
@@ -193,7 +240,7 @@ func (p *Peer) roundTrip(ctx context.Context, m *Message, force bool) (*Message,
 		delete(p.pending, m.HopByHop)
 		p.mu.Unlock()
 	}()
-	if err := p.write(m); err != nil {
+	if err := p.send(ctx, m); err != nil {
 		return nil, err
 	}
 	select {
@@ -210,23 +257,28 @@ func (p *Peer) close() {
 	p.closeOnce.Do(func() {
 		p.setState(StateClosed)
 		close(p.done)
+		p.slot.exchanged()
 		_ = p.conn.Close()
 		p.node.removePeer(p)
-		p.log.Info("diameter peer disconnected", "host", p.Host())
+		p.logger().Info("diameter peer disconnected", "host", p.Host())
 	})
 }
 
-// readLoop processes inbound messages until the connection fails.
+// readLoop processes inbound messages until the connection fails. A panic
+// while handling one ends only this connection.
 func (p *Peer) readLoop() {
 	defer p.close()
+	defer safe.Recover(p.logger(), "diameter reader")
+	limit := maxCapabilitiesSize // the first message is the CER or CEA
 	for {
-		raw, err := ReadMessage(p.conn)
+		raw, err := readMessage(p.conn, limit)
+		limit = MaxMessageSize
 		if err != nil {
 			select {
 			case <-p.done:
 			default:
 				if !errors.Is(err, net.ErrClosed) {
-					p.log.Debug("diameter read ended", "err", err)
+					p.logger().Debug("diameter read ended", "err", err)
 				}
 			}
 			return
@@ -235,7 +287,7 @@ func (p *Peer) readLoop() {
 		p.rxCount.Add(1)
 		m, derr := Decode(raw)
 		if m == nil {
-			p.log.Warn("diameter decode failed; closing", "err", derr)
+			p.logger().Warn("diameter decode failed; closing", "err", derr)
 			return
 		}
 		if h := p.node.hooks.OnMessage; h != nil {
@@ -265,7 +317,7 @@ func (p *Peer) onAnswer(m *Message) {
 	if ch != nil {
 		ch <- m
 	} else if m.Code != CmdDeviceWatchdog {
-		p.log.Debug("diameter answer without pending request", "code", m.Code, "hbh", m.HopByHop)
+		p.logger().Debug("diameter answer without pending request", "code", m.Code, "hbh", m.HopByHop)
 	}
 }
 
@@ -314,7 +366,7 @@ func (p *Peer) watchdog() {
 			p.mu.Unlock()
 			switch {
 			case pending && misses >= 2:
-				p.log.Warn("diameter watchdog expired; closing connection", "host", p.Host())
+				p.logger().Warn("diameter watchdog expired; closing connection", "host", p.Host())
 				p.close()
 				return
 			case pending:
@@ -341,6 +393,9 @@ func (p *Peer) watchdog() {
 
 // onCER handles capabilities exchange as responder.
 func (p *Peer) onCER(m *Message) {
+	// The connection has identified itself (or will be closed): it no
+	// longer counts against the limit on connections awaiting a CER.
+	p.slot.exchanged()
 	n := p.node
 	ans := m.Answer()
 	ans.Flags = 0
@@ -355,19 +410,16 @@ func (p *Peer) onCER(m *Message) {
 			ans.Add(ErrorMessage.Str(msg))
 		}
 		_ = p.write(ans)
-		p.log.Warn("diameter CER rejected", "origin_host", host, "result", code, "reason", msg)
+		p.logger().Warn("diameter CER rejected", "origin_host", host, "result", code, "reason", msg)
 		time.AfterFunc(200*time.Millisecond, p.close)
 	}
 	if host == "" || realm == "" {
 		fail(ResultMissingAVP, "Origin-Host and Origin-Realm are required")
 		return
 	}
-	pc := p.Config
-	if pc == nil {
-		pc = n.matchPeerConfig(host)
-	}
-	if pc == nil && !n.cfg.AllowUnknownPeers {
-		fail(ResultUnknownPeer, "peer not configured")
+	pc, why := n.admit(host, p.remoteIPs)
+	if why != "" {
+		fail(ResultUnknownPeer, why)
 		return
 	}
 	if p.Transport != "tls" {
@@ -394,7 +446,7 @@ func (p *Peer) onCER(m *Message) {
 	n.addCapabilities(ans, p, common)
 	if err := p.write(ans); err == nil {
 		p.setState(StateOpen)
-		p.log.Info("diameter peer connected", "host", host, "realm", realm, "product", p.product, "apps", p.Info().Applications)
+		p.logger().Info("diameter peer connected", "host", host, "realm", realm, "product", p.product, "apps", p.Info().Applications)
 	}
 }
 
@@ -407,7 +459,7 @@ func (p *Peer) applyCapabilities(m *Message, pc *PeerConfig, common map[uint32]b
 	p.apps = common
 	p.Config = pc
 	p.openedAt = time.Now()
-	p.log = p.node.log.With("peer", p.host, "peer_addr", p.RemoteAddr, "transport", p.Transport)
+	p.log.Store(p.node.log.With("peer", p.host, "peer_addr", p.RemoteAddr, "transport", p.Transport))
 	p.mu.Unlock()
 }
 
@@ -440,7 +492,7 @@ func (p *Peer) onDPR(m *Message) {
 	p.node.addIdentity(ans)
 	p.setState(StateClosing)
 	_ = p.write(ans)
-	p.log.Info("diameter peer requested disconnect", "host", p.Host(), "cause", m.U32(DisconnectCause))
+	p.logger().Info("diameter peer requested disconnect", "host", p.Host(), "cause", m.U32(DisconnectCause))
 	time.AfterFunc(250*time.Millisecond, p.close)
 }
 

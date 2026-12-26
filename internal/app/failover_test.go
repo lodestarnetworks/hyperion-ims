@@ -35,7 +35,13 @@ func TestFloatingFailover(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}
-	defer func() { floatActions.acquire, floatActions.release = failover.Acquire, failover.Release }()
+	// The interface is the fake one above: lo has 127.0.0.1 for real.
+	floatActions.present = func(failover.Address) (bool, error) { return false, nil }
+	floatActions.refresh = func(failover.Address) error { return nil }
+	defer func() {
+		floatActions.acquire, floatActions.release, floatActions.refresh = failover.Acquire, failover.Release, failover.Acquire
+		floatActions.present = failover.Present
+	}()
 	defer failover.SetFloating(nil)
 	vip := netip.MustParseAddr("127.0.0.1")
 	node := func(addr string, prio int) func(*config.Config) {
@@ -84,7 +90,9 @@ func TestFloatingFailover(t *testing.T) {
 	})
 	// The copy relays at the standby's address, on the same port.
 	port := sdpTarget(t, ans).Port()
-	if _, err := a.WriteToUDPAddrPort(make([]byte, 172), netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), port)); err != nil {
+	pkt := make([]byte, 172)
+	pkt[0], pkt[1] = 0x80, 8 // RTP: the relay relays media only
+	if _, err := a.WriteToUDPAddrPort(pkt, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), port)); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 2048)

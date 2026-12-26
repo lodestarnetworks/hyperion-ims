@@ -3,6 +3,7 @@ package app
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -15,8 +16,12 @@ import (
 func (a *App) reconcileTURN(cfg *config.Config) {
 	t := cfg.TURN
 	sig := ""
+	var ranges []turn.PeerRange
+	var denied []netip.Prefix
+	var own []netip.Addr
 	if t.Enabled {
-		sig = fmt.Sprintf("%+v", t)
+		ranges, denied, own = turnPeers(cfg)
+		sig = fmt.Sprintf("%+v %v %v %v", t, ranges, denied, own)
 	}
 	if sig == a.turnCfg {
 		return
@@ -39,22 +44,7 @@ func (a *App) reconcileTURN(cfg *config.Config) {
 	for _, u := range t.Users {
 		users[u.Username] = u.Password
 	}
-	// The media relay's and the application server's addresses may be
-	// private: TURN clients reach them.
 	var allowed []netip.Prefix
-	add := func(s string) {
-		if a, err := netip.ParseAddr(s); err == nil {
-			allowed = append(allowed, netip.PrefixFrom(a, a.BitLen()))
-		}
-	}
-	add(cfg.Media.Builtin.Address)
-	add(cfg.Media.Builtin.Advertise)
-	for _, f := range cfg.Media.Builtin.Interfaces {
-		add(f.Address)
-		add(f.Advertise)
-	}
-	add(cfg.TAS.Media.Address)
-	add(cfg.TAS.Media.Advertise)
 	for _, p := range t.AllowedPeers {
 		if pf, err := netip.ParsePrefix(strings.TrimSpace(p)); err == nil {
 			allowed = append(allowed, pf)
@@ -62,7 +52,7 @@ func (a *App) reconcileTURN(cfg *config.Config) {
 	}
 	tc := turn.Config{Listen: t.Listen, Relay: relay, Advertise: adv, PortMin: t.PortMin, PortMax: t.PortMax, Realm: t.Realm,
 		Secret: secret, Users: users, AllowedPeers: allowed, MaxAllocations: t.MaxAllocations, MaxPerUser: t.MaxPerUser,
-		MaxLifetime: t.MaxLifetime.Duration, Log: a.Log}
+		MaxLifetime: t.MaxLifetime.Duration, Log: a.Log, PeerRanges: ranges, DeniedPeers: denied, Own: own}
 	if t.TLSListen != "" {
 		cert, err := tls.LoadX509KeyPair(t.TLSCert, t.TLSKey)
 		if err != nil {
@@ -92,4 +82,76 @@ func TURNSecret(cfg *config.Config) (string, error) {
 		return strings.TrimSpace(string(b)), nil
 	}
 	return cfg.TURN.Secret, nil
+}
+
+// turnPeers says what TURN clients may relay to besides public addresses:
+// the media relay's and the application server's media ports, which may
+// be on private addresses. This node's other services (its listeners),
+// the networks media never goes to (media.policy.deny) and the trunks'
+// carriers, which trust this node's address, are out of reach.
+func turnPeers(cfg *config.Config) (ranges []turn.PeerRange, denied []netip.Prefix, own []netip.Addr) {
+	add := func(lo, hi int, addrs ...string) {
+		for _, s := range addrs {
+			if addr, err := netip.ParseAddr(s); err == nil && lo > 0 && hi >= lo {
+				addr = addr.Unmap()
+				ranges = append(ranges, turn.PeerRange{Prefix: netip.PrefixFrom(addr, addr.BitLen()), Min: lo, Max: hi})
+			}
+		}
+	}
+	b := cfg.Media.Builtin
+	add(b.PortMin, b.PortMax, b.Address, b.Advertise)
+	for _, f := range b.Interfaces {
+		lo, hi := f.PortMin, f.PortMax
+		if lo == 0 || hi == 0 {
+			lo, hi = b.PortMin, b.PortMax
+		}
+		add(lo, hi, f.Address, f.Advertise)
+	}
+	add(cfg.TAS.Media.PortMin, cfg.TAS.Media.PortMax, cfg.TAS.Media.Address, cfg.TAS.Media.Advertise)
+	for _, s := range cfg.Media.Policy.Local {
+		if addr, lo, hi, err := config.ParseMediaRange(s); err == nil && !addr.IsUnspecified() {
+			ranges = append(ranges, turn.PeerRange{Prefix: netip.PrefixFrom(addr, addr.BitLen()), Min: lo, Max: hi})
+		}
+	}
+	host := func(s string) string {
+		if h, _, err := net.SplitHostPort(s); err == nil {
+			s = h
+		}
+		return strings.Trim(strings.TrimSpace(s), "[]")
+	}
+	for _, s := range []string{cfg.TURN.Listen, cfg.TURN.TLSListen} {
+		if addr, err := netip.ParseAddr(host(s)); err == nil && !addr.IsUnspecified() {
+			own = append(own, addr.Unmap())
+		}
+	}
+	for _, l := range cfg.Listeners {
+		for _, s := range []string{l.Address, l.Advertise} {
+			if addr, err := netip.ParseAddr(host(s)); err == nil && !addr.IsUnspecified() {
+				own = append(own, addr.Unmap())
+			}
+		}
+	}
+	deny := func(s string) {
+		if pf, err := config.ParsePrefix(s); err == nil && pf.Bits() > 0 {
+			denied = append(denied, pf)
+		}
+	}
+	for _, s := range cfg.Media.Policy.Deny {
+		deny(s)
+	}
+	// Trunks given by name are not resolved here.
+	for _, tr := range cfg.Routing.Trunks {
+		for _, s := range tr.InboundIPs {
+			deny(host(s))
+		}
+		addr := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tr.Address), "sips:"), "sip:")
+		if i := strings.IndexAny(addr, ";?"); i >= 0 {
+			addr = addr[:i]
+		}
+		if _, after, ok := strings.Cut(addr, "@"); ok {
+			addr = after
+		}
+		deny(host(addr))
+	}
+	return ranges, denied, own
 }

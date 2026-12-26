@@ -135,6 +135,18 @@ func trunkHost(t config.Trunk) string {
 	return strings.TrimPrefix(strings.TrimPrefix(t.Address, "sip:"), "sips:")
 }
 
+// trunkDomain is the host of a trunk's address as a URI writes it (an IPv6
+// address in its brackets), without port or parameters: the domain of the
+// From and To a carrier gets and the realm it is registered in. Cutting
+// host:port at its first colon would leave "[2001" of an IPv6 address.
+func trunkDomain(t config.Trunk) string {
+	if u, err := sip.ParseURI("sip:" + trunkHost(t)); err == nil {
+		return u.Host
+	}
+	host, _, _ := strings.Cut(trunkHost(t), ";")
+	return host
+}
+
 func trunkURI(t config.Trunk, user string) string {
 	u := "sip:"
 	if user != "" {
@@ -153,7 +165,7 @@ func (tm *trunkManager) register(t config.Trunk, callID string, cseq *int, expir
 	s := tm.s
 	realm := t.Realm
 	if realm == "" {
-		realm = strings.Split(trunkHost(t), ":")[0]
+		realm = trunkDomain(t)
 	}
 	aor := "<sip:" + t.Username + "@" + realm + ">"
 	l := s.Node.DefaultListener()
@@ -180,7 +192,7 @@ func (tm *trunkManager) register(t config.Trunk, callID string, cseq *int, expir
 			req.Headers = append(req.Headers, sip.Header{Name: hdr, Value: val})
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		res, err := s.Node.SendRequest(ctx, req, "", 10*time.Second)
+		res, err := s.Node.SendRequestVetted(ctx, req, "", 10*time.Second) // the trunk's configured address
 		cancel()
 		if err != nil {
 			return 0, err
@@ -224,7 +236,7 @@ func (tm *trunkManager) ping(t config.Trunk) {
 	req := proxy.NewRequest(sip.MethodOptions, trunkURI(t, ""), from, "<"+trunkURI(t, "")+">", sip.NewCallID(""), 1)
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	res, err := s.Node.SendRequest(ctx, req, "", 5*time.Second)
+	res, err := s.Node.SendRequestVetted(ctx, req, "", 5*time.Second) // the trunk's configured address
 	cancel()
 	st.LastPing.Store(time.Now().Unix())
 	healthy := err == nil && res != nil && res.StatusCode != 503

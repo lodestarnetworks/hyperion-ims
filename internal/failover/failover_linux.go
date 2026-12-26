@@ -23,7 +23,10 @@ func freeBind(fd uintptr) error {
 	return nil
 }
 
-// Acquire adds a floating address to its interface and announces it.
+// Acquire adds a floating address to its interface, unless it is there
+// already, and announces it. It is also how a holder announces the address
+// again. An error wrapping ErrNotAnnounced means the interface has the
+// address, but the announcement failed.
 func Acquire(a Address) error {
 	link, err := netlink.LinkByName(a.Interface)
 	if err != nil {
@@ -36,7 +39,9 @@ func Acquire(a Address) error {
 	if err := netlink.AddrAdd(link, addr); err != nil && !errors.Is(err, unix.EEXIST) {
 		return fmt.Errorf("failover: adding %v to %s: %w", a.Prefix, a.Interface, err)
 	}
-	announce(a, link)
+	if err := announce(a, link); err != nil {
+		return fmt.Errorf("%w: %v on %s: %w", ErrNotAnnounced, a.Prefix, a.Interface, err)
+	}
 	return nil
 }
 
@@ -55,47 +60,71 @@ func Release(a Address) error {
 
 // Held reports whether the interface has the address now.
 func Held(a Address) bool {
+	ok, _ := Present(a)
+	return ok
+}
+
+// Present reports whether the interface has the address now; an interface
+// that does not exist (any more) has none. An error means it could not be
+// told.
+func Present(a Address) (bool, error) {
 	link, err := netlink.LinkByName(a.Interface)
 	if err != nil {
-		return false
+		var gone netlink.LinkNotFoundError
+		if errors.As(err, &gone) {
+			return false, nil
+		}
+		return false, err
 	}
 	addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, x := range addrs {
 		if ip, ok := netip.AddrFromSlice(x.IP); ok && ip.Unmap() == a.Prefix.Addr() {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // announce tells the link the address moved here: three gratuitous ARP
 // requests (IPv4) or unsolicited neighbour advertisements with the
 // override flag (IPv6), the first at once and the others half a second
 // apart. Interfaces without a link-layer address (tun devices, tunnels)
-// need none.
-func announce(a Address, link netlink.Link) {
+// need none. It reports the first one failing.
+func announce(a Address, link netlink.Link) error {
 	mac := link.Attrs().HardwareAddr
 	if len(mac) != 6 {
-		return
+		return nil
 	}
 	send := garp
 	if a.Prefix.Addr().Is6() {
 		send = unsolicitedNA
 	}
-	fd, err := send(-1, link.Attrs().Index, mac, a.Prefix.Addr())
+	return announceWith(send, link.Attrs().Index, mac, a.Prefix.Addr(), 500*time.Millisecond)
+}
+
+// sender sends one announcement on fd (a new socket when -1, returned for
+// the next ones, also when sending failed).
+type sender func(fd, ifindex int, mac net.HardwareAddr, ip netip.Addr) (int, error)
+
+func announceWith(send sender, ifindex int, mac net.HardwareAddr, ip netip.Addr, gap time.Duration) error {
+	fd, err := send(-1, ifindex, mac, ip)
 	if err != nil {
-		return
+		if fd >= 0 {
+			unix.Close(fd)
+		}
+		return err
 	}
 	go func() {
 		defer unix.Close(fd)
 		for i := 0; i < 2; i++ {
-			time.Sleep(500 * time.Millisecond)
-			_, _ = send(fd, link.Attrs().Index, mac, a.Prefix.Addr())
+			time.Sleep(gap)
+			_, _ = send(fd, ifindex, mac, ip)
 		}
 	}()
+	return nil
 }
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }

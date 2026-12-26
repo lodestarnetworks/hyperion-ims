@@ -23,6 +23,12 @@ const adminPassword = "console-test-password"
 // testServer runs a node with SIP accounts and its API.
 func testServer(t *testing.T) (*Server, *httptest.Server, string) {
 	t.Helper()
+	return testServerWith(t, nil)
+}
+
+// testServerWith is testServer with changes to its configuration.
+func testServerWith(t *testing.T, tweak func(*config.Config)) (*Server, *httptest.Server, string) {
+	t.Helper()
 	cfg := config.Default()
 	old := cfg.IMS.Domain
 	cfg.IMS.Domain = "ims.test"
@@ -36,6 +42,9 @@ func testServer(t *testing.T) (*Server, *httptest.Server, string) {
 	cfg.Data.Dir = dir
 	cfg.HTTP.Listen = "127.0.0.1:0"
 	cfg.Security.AdminPassword = adminPassword
+	if tweak != nil {
+		tweak(cfg)
+	}
 	cfg.ApplyDefaults()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	a, err := app.New(cfg, log)

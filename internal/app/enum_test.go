@@ -110,6 +110,7 @@ func TestENUMAndNumberPortability(t *testing.T) {
 	dns, asked := enumServer(t, map[string][2]string{
 		"442079460001": {"E2U+sip", fmt.Sprintf(`!^(.*)$!sip:\1@%s;user=phone!`, other.Local().String())},
 		"442079460002": {"E2U+pstn:tel", `!^(.*)$!tel:\1;npdi;rn=+447999000111!`},
+		"442079460006": {"E2U+pstn:tel", `!^(.*)$!tel:\1;npdi;rn=+447888000222!`},
 	})
 	_, newUE := startIMS(t, hss, func(cfg *config.Config) {
 		trunk := func(id, np string) config.Trunk {
@@ -186,19 +187,25 @@ func TestENUMAndNumberPortability(t *testing.T) {
 		t.Fatalf("an ordinary number at the carrier: %s", ru)
 	}
 
-	// 4. Already looked up (npdi, not ported): no question to ENUM, and
-	// the carrier is told so.
+	// 4. A handset that says the number has been looked up (npdi) is not
+	// believed: ENUM is asked, and the carrier is not told so.
 	before := asked.Load()
-	call("a number already looked up", "tel:+442079460004;npdi")
-	if ru := atCarrier("a number already looked up"); !strings.HasPrefix(ru, "sip:442079460004;npdi@") || strings.Contains(ru, "rn=") {
-		t.Fatalf("a number already looked up, at the carrier: %s", ru)
+	call("a number the handset says is looked up", "tel:+442079460004;npdi")
+	if ru := atCarrier("a number the handset says is looked up"); !strings.HasPrefix(ru, "sip:442079460004@") || strings.Contains(ru, "npdi") {
+		t.Fatalf("a handset's npdi, at the carrier: %s", ru)
 	}
-	if asked.Load() != before {
-		t.Fatal("ENUM was asked about a number whose request says it has been looked up")
+	if asked.Load() == before {
+		t.Fatal("ENUM was not asked about a number only the handset says has been looked up")
 	}
-	// 5. Already looked up and ported, to a carrier that dials the
-	// routing number itself.
-	call("a ported number for a carrier that dials routing numbers", "tel:+442079460005;npdi;rn=+447888000222")
+	// 5. Nor is a routing number from the handset: the number it dialled
+	// is what the rules and the carrier see.
+	call("a routing number from the handset", "tel:+442079460005;npdi;rn=+447888000222")
+	if ru := atCarrier("a routing number from the handset"); !strings.HasPrefix(ru, "sip:442079460005@") || strings.Contains(ru, "447888000222") {
+		t.Fatalf("a handset's routing number, at the carrier: %s", ru)
+	}
+	// 6. A number ENUM says is ported, to a carrier that dials the routing
+	// number itself.
+	call("a ported number for a carrier that dials routing numbers", "tel:+442079460006")
 	if ru := atCarrier("a carrier that dials routing numbers"); !strings.HasPrefix(ru, "sip:447888000222@") {
 		t.Fatalf("at a carrier that dials routing numbers: %s", ru)
 	}

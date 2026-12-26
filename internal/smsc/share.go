@@ -81,18 +81,7 @@ func (s *SMSC) ShareQueue(sh Share, key []byte) error {
 	// What this node held when it stopped may have been delivered by
 	// another node since: nothing goes out until the cluster has been
 	// heard (reconcile).
-	hold := time.Now().Add(ShareHoldoff)
-	s.q.mu.Lock()
-	found := make([]string, 0, len(s.q.msgs))
-	for id, m := range s.q.msgs {
-		found = append(found, id)
-		m.startupUntil = hold
-		m.reconciling = true
-		if m.Next.Before(hold) {
-			m.Next = hold
-		}
-	}
-	s.q.mu.Unlock()
+	found := s.q.hold(time.Now().Add(ShareHoldoff), true)
 	time.AfterFunc(ShareHoldoff-ShareHoldoff/10, func() { s.reconcile(found) })
 	return nil
 }
@@ -123,11 +112,7 @@ func (s *SMSC) reconcile(found []string) {
 		case !known:
 			_ = s.q.save(m)
 		}
-		s.q.mu.Lock()
-		if s.q.msgs[m.ID] == m {
-			m.reconciling = false
-		}
-		s.q.mu.Unlock()
+		s.q.settle(m)
 	}
 	if len(held) > 0 {
 		s.q.kick()
@@ -137,10 +122,7 @@ func (s *SMSC) reconcile(found []string) {
 // Release drops a message this node holds without finishing it: another
 // node delivered it or took it over. It reports whether one was held.
 func (s *SMSC) Release(id string) bool {
-	s.q.mu.Lock()
-	_, ok := s.q.msgs[id]
-	delete(s.q.msgs, id)
-	s.q.mu.Unlock()
+	ok := s.q.drop(id)
 	if ok {
 		_ = os.Remove(s.q.path(id))
 		s.count("mt", "released")
@@ -170,6 +152,8 @@ func (s *SMSC) Adopt(sealed []byte) error {
 		return nil
 	}
 	m.Next = time.Now()
+	s.q.normalise(&m)
+	s.q.capValidity(&m)
 	if err := s.q.add(&m); err != nil {
 		return err
 	}

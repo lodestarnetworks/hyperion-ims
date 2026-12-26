@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // Only explicitly configured radio stations reach the decoder. Script output
@@ -64,26 +65,7 @@ func openRadio(parent context.Context, rate int, input []string) (*radioSource, 
 		return nil, err
 	}
 	s := &radioSource{frames: make(chan []int16, 10), stopped: make(chan struct{}), cancel: cancel, rate: rate}
-	go func() {
-		defer close(s.stopped)
-		defer close(s.frames)
-		defer cmd.Wait()
-		b := make([]byte, 2*(rate/50))
-		for {
-			if _, err := io.ReadFull(output, b); err != nil {
-				return
-			}
-			samples := make([]int16, len(b)/2)
-			for i := range samples {
-				samples[i] = int16(binary.LittleEndian.Uint16(b[i*2:]))
-			}
-			select {
-			case s.frames <- samples:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	safe.Go(nil, "tas radio decoder", func() { s.decode(ctx, output, cmd.Wait) })
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 	select {
@@ -100,6 +82,33 @@ func openRadio(parent context.Context, rate int, input []string) (*radioSource, 
 	case <-ctx.Done():
 		s.close()
 		return nil, ctx.Err()
+	}
+}
+
+// decode reads the decoder's output into 20 ms frames until it ends or ctx
+// does, then reaps the decoder (wait). A panic here ends this stream only,
+// as a decoder that fails does, logged and counted: the decoder is stopped
+// at once, so the player sees the stream end rather than wait for frames
+// that never come, and is reaped.
+func (s *radioSource) decode(ctx context.Context, output io.Reader, wait func() error) {
+	defer close(s.stopped)
+	defer close(s.frames)
+	defer wait()
+	defer safe.Handle(nil, "tas radio decoder", func(any) { s.cancel() })
+	b := make([]byte, 2*(s.rate/50))
+	for {
+		if _, err := io.ReadFull(output, b); err != nil {
+			return
+		}
+		samples := make([]int16, len(b)/2)
+		for i := range samples {
+			samples[i] = int16(binary.LittleEndian.Uint16(b[i*2:]))
+		}
+		select {
+		case s.frames <- samples:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

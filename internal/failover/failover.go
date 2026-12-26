@@ -18,11 +18,17 @@
 package failover
 
 import (
+	"errors"
 	"net/netip"
 	"sort"
 	"sync"
 	"syscall"
 )
+
+// ErrNotAnnounced is wrapped in the error of Acquire when the interface
+// has the address but the network was not told: the node holds it, and
+// the network learns of it only from a later announcement.
+var ErrNotAnnounced = errors.New("failover: address not announced")
 
 // Address is a floating address as configured on one node.
 type Address struct {

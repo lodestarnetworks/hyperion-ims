@@ -50,7 +50,7 @@ func (t *TAS) revokeRatedCall(rc *ratedCall) {
 	// Acknowledge receipt immediately, as the event socket client has a
 	// shorter timeout than a SIP BYE. Failed releases remain visible to its
 	// next reconciliation pass. A crossed 2xx after CANCEL uses this path too.
-	go func() {
+	t.revoking(rc, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		caller, callee := t.Node.Terminate(ctx, d, `SIP;cause=200;text="Rating authorization revoked"`, 4*time.Second)
@@ -63,5 +63,5 @@ func (t *TAS) revokeRatedCall(rc *ratedCall) {
 		rc.mu.Lock()
 		rc.releasing = false
 		rc.mu.Unlock()
-	}()
+	})
 }

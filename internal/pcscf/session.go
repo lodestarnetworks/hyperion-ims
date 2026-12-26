@@ -138,8 +138,12 @@ func (p *PCSCF) originating(r *proxy.Request) {
 		r.Reply(400, "Bad Request-URI", nil)
 		return
 	}
-	if cfg.PCSCF.Emergency.Enabled && isEmergency(&ru, cfg.PCSCF.Emergency.Numbers) {
-		p.emergency(r, u)
+	// Emergency calls are recognised whatever the configuration: one from
+	// a handset with no registration here is answered as one (TS 24.229
+	// §5.2.10), never refused for want of a registration. A registered
+	// handset's goes to the S-CSCF unless emergency calls are routed here.
+	if isEmergency(&ru, cfg.PCSCF.Emergency.Numbers) && (cfg.PCSCF.Emergency.Enabled || u == nil && m.Method == sip.MethodInvite) {
+		p.emergency(r, u, &ru)
 		return
 	}
 	if u == nil {
@@ -158,12 +162,11 @@ func (p *PCSCF) originating(r *proxy.Request) {
 		return
 	}
 	out := r.Out
-	for _, h := range cfg.PCSCF.Headers.StripFromUE {
-		out.Del(sip.CanonicalName(h))
-	}
+	// Nothing of the trust domain's is taken from a handset (zone.go).
 	// Only the S-CSCF asserts a service (RFC 6050, TS 24.229 §5.4.3.2);
-	// the UE may ask for one in P-Preferred-Service.
-	out.Del(sip.HdrPAssertedService)
+	// the UE may ask for one in P-Preferred-Service. Its own
+	// P-Access-Network-Info goes on to the core.
+	stripTrust(out, cfg.PCSCF.Headers.StripFromUE)
 	dropSecAgree(out)
 	// Assert the identity: the preferred one when it belongs to the UE.
 	asserted := u.assertedIdentity(out.First(sip.HdrPPreferredIdentity))
@@ -185,8 +188,13 @@ func (p *PCSCF) originating(r *proxy.Request) {
 	// Both Record-Route entries carry the leg (";orig", ";term") so that
 	// subsequent requests find the right leg when caller and callee use
 	// this P-CSCF (same Call-ID on both legs).
-	t := proxy.Target{Routes: u.ServiceRoute, RecordRoute: true, Listener: core, RRParams: ";orig",
-		RRUpstream: p.ueFacingRR(u, in, m.Recv.Proto) + ";orig"}
+	up := p.ueFacingRR(u, in, m.Recv.Proto) + ";orig"
+	// The Service-Route is the S-CSCF's, from the handset's registration:
+	// the next hop is one the core named, not the handset
+	// (proxy.Target.Vetted). Without one the request would go by the
+	// Request-URI the handset wrote, which is no server of the core's.
+	t := proxy.Target{Routes: u.ServiceRoute, RecordRoute: true, Listener: core, RRParams: ";orig", RRUpstream: up,
+		Vetted: len(u.ServiceRoute) > 0}
 	key := calls.Key("pcscf", m.CallID(), "orig")
 	if m.Method == sip.MethodInvite {
 		callee := out.RequestURI
@@ -196,25 +204,37 @@ func (p *PCSCF) originating(r *proxy.Request) {
 		p.Calls.Start(&calls.Call{Key: key, CallID: m.CallID(), Function: "pcscf", Leg: "orig", Caller: asserted,
 			Callee: callee, FromTag: m.FromTag(), UE: u.Src.Addr().String()})
 		p.mediaHooks(r, u, key, true)
+		if r.Replied() >= 200 {
+			// The offer was refused (488): nothing goes on to the core.
+			return
+		}
 	}
+	p.signReplies(r, up)
+	toHandsetReplies(r)
 	if !r.ForwardOrFail(t) && m.Method == sip.MethodInvite {
 		p.Calls.End(key, r.Replied(), "", "network")
 	}
 }
 
-// emergency routes to an E-CSCF when one is configured. Otherwise
-// emergency calls are not offered on this network: a 380 (Alternative
-// Service) tells the handset to place the call on another network, as
-// phones do on a network without IMS emergency support (TS 24.229
-// §5.2.10).
-func (p *PCSCF) emergency(r *proxy.Request, u *UE) {
+// emergency handles an emergency request (TS 24.229 §5.2.10). Where the
+// operator offers emergency calls (pcscf.emergency: enabled, with an
+// E-CSCF) it goes there policed like any request from a handset: nothing
+// of the trust domain's is taken from it, the identity asserted is the
+// one the handset registered (none for a handset without a registration),
+// and the call is tracked, its media anchored and its QoS requested as an
+// emergency session. Otherwise emergency calls are not offered on this
+// network: a 380 (Alternative Service) tells the handset to place the call
+// on another network, as phones do on a network without IMS emergency
+// support.
+func (p *PCSCF) emergency(r *proxy.Request, u *UE, ru *sip.URI) {
 	cfg := p.Cfg()
+	m := r.In
 	who := "unregistered UE"
 	if u != nil {
 		who = u.Default()
 	}
-	if cfg.PCSCF.Emergency.ECSCF == "" {
-		p.Emit("call.emergency", "pcscf", who, "Emergency call: the handset is told to use another network (380)", map[string]any{"ruri": r.In.RequestURI})
+	if !cfg.PCSCF.Emergency.Enabled || cfg.PCSCF.Emergency.ECSCF == "" {
+		p.Emit("call.emergency", "pcscf", who, "Emergency call: the handset is told to use another network (380)", map[string]any{"ruri": m.RequestURI})
 		resp := r.Response(380, "Alternative Service")
 		if path := p.pathURI(); path != "" {
 			// A phone takes a 380's alternative service only from its own
@@ -225,14 +245,55 @@ func (p *PCSCF) emergency(r *proxy.Request, u *UE) {
 		r.Send(resp)
 		return
 	}
-	p.Emit("call.emergency", "pcscf", who, "Emergency call routed to the E-CSCF", map[string]any{"ruri": r.In.RequestURI})
+	p.Emit("call.emergency", "pcscf", who, "Emergency call routed to the E-CSCF", map[string]any{"ruri": m.RequestURI})
 	out := r.Out
-	out.Del(sip.HdrRoute)
+	// Its own P-Access-Network-Info goes on: it locates the caller.
+	stripTrust(out, cfg.PCSCF.Headers.StripFromUE)
+	dropSecAgree(out)
+	asserted := ""
 	if u != nil {
-		out.Set(sip.HdrPAssertedIdentity, "<"+sip.PhoneURI(u.Default())+">")
+		asserted = u.assertedIdentity(out.First(sip.HdrPPreferredIdentity))
+		out.Set(sip.HdrPAssertedIdentity, "<"+sip.PhoneURI(asserted)+">")
 	}
-	r.ForwardOrFail(proxy.Target{NextHop: cfg.PCSCF.Emergency.ECSCF, RecordRoute: true, Listener: p.coreListener("", netip.Addr{}),
-		RRUpstream: p.ueFacingRR(u, sockOf(r.In), r.In.Recv.Proto)})
+	out.Del(sip.HdrPPreferredIdentity)
+	out.Set(sip.HdrPChargingVector, p.chargingVector(m))
+	out.Del(sip.HdrRoute)
+	up := p.ueFacingRR(u, sockOf(m), m.Recv.Proto) + ";orig"
+	t := proxy.Target{NextHop: cfg.PCSCF.Emergency.ECSCF, RecordRoute: true, Listener: p.coreListener("", netip.Addr{}),
+		RRParams: ";orig", RRUpstream: up, Vetted: true}
+	key := calls.Key("pcscf", m.CallID(), "orig")
+	if m.Method == sip.MethodInvite {
+		ue := m.Recv.Src.Addr().String()
+		if u != nil {
+			ue = u.Src.Addr().String()
+		}
+		p.Calls.Start(&calls.Call{Key: key, CallID: m.CallID(), Function: "pcscf", Leg: "orig", Caller: asserted,
+			Callee: out.RequestURI, FromTag: m.FromTag(), UE: ue, Emergency: true})
+		p.Calls.Update(key, func(c *calls.Call) { c.Data[dataServiceURN] = serviceURN(ru) })
+		p.mediaHooks(r, u, key, true)
+		if r.Replied() >= 200 {
+			return
+		}
+	}
+	p.signReplies(r, up)
+	toHandsetReplies(r)
+	if !r.ForwardOrFail(t) && m.Method == sip.MethodInvite {
+		p.Calls.End(key, r.Replied(), "", "network")
+	}
+}
+
+// dataServiceURN keeps the emergency service of an emergency call, for its
+// QoS requests.
+const dataServiceURN = "service_urn"
+
+// serviceURN is the emergency service a request asks for, as the PCRF is
+// told it (Service-URN, TS 29.214): the service URN without
+// "urn:service:" ("sos", "sos.police"), and "sos" for an emergency number.
+func serviceURN(ru *sip.URI) string {
+	if s := strings.ToLower(ru.Opaque); ru.Scheme == "urn" && strings.HasPrefix(s, "service:sos") {
+		return strings.TrimPrefix(s, "service:")
+	}
+	return "sos"
 }
 
 // ---------------------------------------------------------------- terminating
@@ -246,10 +307,10 @@ func (p *PCSCF) terminating(r *proxy.Request) {
 		return
 	}
 	out := r.Out
-	out.Del(sip.HdrPChargingFunctionAddresses)
-	out.Del(sip.HdrPChargingVector)
-	out.Del(sip.HdrPServedUser)
-	out.Del(sip.HdrPAssertedService) // the trust domain's, not the handset's (RFC 6050)
+	// The trust domain's headers stop here (toHandset). An identity the
+	// caller withholds is removed by presentCaller, once the call record
+	// has it.
+	dropNamed(out, handsetHidden)
 	dst, sock := p.ueTarget(u)
 	core := sockOf(m)
 	t := proxy.Target{Dst: &dst, Listener: sock, RecordRoute: true, RRParams: ";term", RRDownstream: p.ueFacingRR(u, nil, dst.Proto) + ";term"}
@@ -266,7 +327,12 @@ func (p *PCSCF) terminating(r *proxy.Request) {
 			}
 		}
 		leg := &calls.Call{Key: key, CallID: m.CallID(), Function: "pcscf", Leg: "term", Caller: caller, Callee: u.Default(),
-			FromTag: m.FromTag(), UE: u.Src.Addr().String()}
+			FromTag: m.FromTag(), UE: u.Src.Addr().String(), Data: map[string]any{}}
+		if id := u.calledIdentity(m); id != "" {
+			// A transfer the handset makes in the call is made as the
+			// identity it was called at (transferIdentity).
+			leg.Data[dataCalled] = id
+		}
 		// Two devices behind this P-CSCF can ring for one Call-ID. Each
 		// owns its own relay, dialog and Rx cleanup. The S-CSCF marks
 		// serial attempts too: a prior branch can still be releasing
@@ -303,6 +369,13 @@ func (p *PCSCF) terminating(r *proxy.Request) {
 		}
 	}
 	p.presentCaller(r, key)
+	// The handset's entry is signed with the route set it will send behind
+	// it: the network's Record-Route as it reached us (dialog_route.go).
+	target := ""
+	if c, err := sip.ParseAddr(r.Out.First(sip.HdrContact)); err == nil {
+		target = c.URI.String()
+	}
+	t.RRDownstream = p.signedEntry(t.RRDownstream, m.CallID(), r.Out.Values(sip.HdrRecordRoute), target)
 	if !r.ForwardOrFail(t) && m.Method == sip.MethodInvite {
 		p.Calls.End(key, r.Replied(), "", "network")
 	}
@@ -392,32 +465,50 @@ func (p *PCSCF) presentInDialog(r *proxy.Request, key string, fromUE bool) {
 
 // ---------------------------------------------------------------- in-dialog
 
-// fromUESide reports whether a subsequent request came from the UE (our
-// UE-facing Record-Route was its first route).
-func fromUESide(popped []sip.Addr) (bool, bool) {
-	if len(popped) == 0 {
-		return false, false
-	}
-	return popped[0].URI.HasParam("ue"), true
-}
-
 func (p *PCSCF) inDialog(r *proxy.Request) {
 	m := r.In
-	fromUE, known := fromUESide(r.PoppedRoutes)
-	if !known {
-		// No route of ours: treat as coming from a registered UE if we know it.
-		fromUE = p.ueFrom(m) != nil
+	fromUE := p.handsetSide(m, r.PoppedRoutes)
+	var key string
+	if fromUE {
+		// A handset's requests inside a dialog are held to its security
+		// association as its first request was. A BYE is the exception: a
+		// call, its bearer and its charging must never outlive a lost
+		// association.
+		if m.Method != sip.MethodBye && p.refuseUnprotected(m, p.ueFrom(m)) {
+			p.M.Sessions.With("pcscf", "dialog", "unprotected").Inc()
+			r.Reply(403, "Forbidden (use the protected port)", nil)
+			return
+		}
+		entry, code := p.handsetRoute(r.PoppedRoutes, r.Out)
+		refused := "unknown_dialog"
+		if code == 481 {
+			switch pass, offCore := p.legacyRoute(m, r.PoppedRoutes, r.Out); {
+			case pass:
+				// A dialog begun before route signing (legacy_route.go):
+				// the unsigned entry names the leg.
+				p.countUnsigned(m.Method)
+				entry, code = r.PoppedRoutes[0], 0
+			case offCore:
+				// One the window covers, on its way out of the core.
+				refused = "legacy_refused_hop"
+			}
+		}
+		switch code {
+		case 481:
+			p.M.Sessions.With("pcscf", "dialog", refused).Inc()
+			r.Reply(481, "Call/Transaction Does Not Exist", nil)
+			return
+		case 403:
+			p.M.Sessions.With("pcscf", "dialog", "route_mismatch").Inc()
+			r.Reply(403, "Forbidden (not the dialog's route set)", nil)
+			return
+		}
+		// The leg is the one the signed entry names, whatever else the
+		// request carries.
+		key = p.legKeyOf([]sip.Addr{entry}, m.CallID())
+	} else {
+		key = p.legKey(r)
 	}
-	// A handset's requests inside a dialog are held to its security
-	// association as its first request was. A BYE is the exception: a
-	// call, its bearer and its charging must never outlive a lost
-	// association.
-	if fromUE && m.Method != sip.MethodBye && p.refuseUnprotected(m, p.ueFrom(m)) {
-		p.M.Sessions.With("pcscf", "dialog", "unprotected").Inc()
-		r.Reply(403, "Forbidden (use the protected port)", nil)
-		return
-	}
-	key := p.legKey(r)
 	if key == "" {
 		r.Reply(481, "Unknown call leg", nil)
 		return
@@ -430,11 +521,17 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 	var t proxy.Target
 	if fromUE {
 		t = proxy.Target{Listener: p.coreListener("", netip.Addr{})}
-		r.Out.Del(sip.HdrPAssertedIdentity)
-		r.Out.Del(sip.HdrPAssertedService)
+		stripTrust(r.Out, p.Cfg().PCSCF.Headers.StripFromUE)
+		p.vouchTransfer(r, key)
 		dropSecAgree(r.Out)
-	} else if !r.Out.Has(sip.HdrRoute) {
+		toHandsetReplies(r)
+	} else if r.Out.First(sip.HdrRoute) == "" || towardsHandset(r.PoppedRoutes) {
 		// Towards the UE: its registration decides address and port.
+		// That is so whenever forwarding would go by the Request-URI, and
+		// when Route values are left behind the entry this P-CSCF gave the
+		// handset: only the handset put them there, as Record-Route
+		// entries in its own request or response, which the far end's
+		// route set carries beyond ours (RFC 3261 §12.1).
 		u := p.dialogUE(key, m, r.Out.RequestURI)
 		if u == nil {
 			r.Reply(481, "UE dialog target unavailable", nil)
@@ -443,6 +540,7 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 		dst, sock := p.ueTarget(u)
 		t = proxy.Target{Dst: &dst, Listener: sock}
 		t.Large, t.LargeListener = p.ueStream(u, dst)
+		toHandset(r.Out)
 	}
 	p.DialogSeen([]string{key}, m, r.Out)
 	ok := r.ForwardOrFail(t)
@@ -454,6 +552,13 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 		_ = ok
 		p.Calls.End(key, 200, sip.ByeReason(m), by)
 	}
+}
+
+// towardsHandset reports whether a request from the network came through
+// this P-CSCF's entries to the one it gave a handset (the ue marker),
+// with nothing of this P-CSCF's after it: what follows is the handset's.
+func towardsHandset(popped []sip.Addr) bool {
+	return len(popped) > 0 && popped[len(popped)-1].URI.HasParam("ue")
 }
 
 // legKey finds the call leg a subsequent request belongs to from the
@@ -485,11 +590,21 @@ func (p *PCSCF) legKeyOf(popped []sip.Addr, callID string) string {
 // OnAck relays end-to-end ACKs with the same direction rules. An ACK can
 // carry the answer to an offer made in a 2xx (late offer).
 func (p *PCSCF) OnAck(a *proxy.Ack) {
-	fromUE, known := fromUESide(a.PoppedRoutes)
-	if !known {
-		fromUE = p.ueFrom(a.In) != nil
+	fromUE := p.handsetSide(a.In, a.PoppedRoutes)
+	var key string
+	if fromUE {
+		// Held to the dialog's route set like any request of the handset
+		// (inDialog); an ACK has no answer, so a stray one is dropped.
+		entry, code := p.handsetRoute(a.PoppedRoutes, a.Out)
+		if code != 0 {
+			p.M.Sessions.With("pcscf", "dialog", "ack_refused").Inc()
+			return
+		}
+		key = p.legKeyOf([]sip.Addr{entry}, a.In.CallID())
+		stripTrust(a.Out, p.Cfg().PCSCF.Headers.StripFromUE)
+	} else {
+		key = p.legKeyOf(a.PoppedRoutes, a.In.CallID())
 	}
-	key := p.legKeyOf(a.PoppedRoutes, a.In.CallID())
 	if key == "" {
 		return
 	}
@@ -497,7 +612,10 @@ func (p *PCSCF) OnAck(a *proxy.Ack) {
 		if ml := p.MediaLegOf(key); ml != nil {
 			if c, ok := p.Calls.Get(key); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				b, _ := ml.Pass(ctx, core.SDPAuto, core.FromCaller(a.In, c.FromTag), a.In.FromTag(), a.Out.SDP())
+				b, err := ml.PassFrom(ctx, core.SDPAuto, core.FromCaller(a.In, c.FromTag), a.In.FromTag(), a.Out.SDP(), p.SignalOf(a.In))
+				if err != nil {
+					ml.Unanchored(err)
+				}
 				a.Out.SetSDP(b)
 				cancel()
 			}
@@ -513,13 +631,16 @@ func (p *PCSCF) OnAck(a *proxy.Ack) {
 	var t proxy.Target
 	if fromUE {
 		t = proxy.Target{Listener: p.coreListener("", netip.Addr{})}
-	} else if !a.Out.Has(sip.HdrRoute) {
+	} else if a.Out.First(sip.HdrRoute) == "" || towardsHandset(a.PoppedRoutes) {
+		// As inDialog: whenever forwarding would go by the Request-URI or
+		// by a Route value the handset wrote.
 		u := p.dialogUE(key, a.In, a.Out.RequestURI)
 		if u == nil {
 			return
 		}
 		dst, sock := p.ueTarget(u)
 		t = proxy.Target{Dst: &dst, Listener: sock}
+		toHandset(a.Out)
 	}
 	_ = a.Forward(t)
 }
@@ -580,16 +701,23 @@ func (p *PCSCF) mediaHooks(r *proxy.Request, u *UE, key string, ueOffers bool) {
 		ml = p.AnchorLeg(cfg.PCSCF.Media, key, callID, fromTag, o)
 	}
 	if ml != nil && !lateOffer {
+		// The offer is the caller's: the handset's own (from where it
+		// signals), or the network's.
 		ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
-		body, err := ml.Pass(ctx, core.SDPOffer, true, fromTag, offer)
+		body, err := ml.PassFrom(ctx, core.SDPOffer, true, fromTag, offer, p.SignalOf(r.In))
 		cancel()
 		if errors.Is(err, media.ErrNoCodec) {
 			r.Reply(488, "Not Acceptable Here (no codec in common)", nil)
 			p.Calls.End(key, 488, "No codec in common", "network")
 			return
 		}
+		if core.TooLarge(err) {
+			r.Reply(488, core.TooLargeReason, nil)
+			p.Calls.End(key, 488, "Session description too large", "network")
+			return
+		}
 		if err != nil {
-			p.Log.Warn("media anchor offer failed", "call", key, "err", err)
+			ml.Unanchored(err)
 		}
 		r.Out.SetSDP(body)
 	}
@@ -641,10 +769,10 @@ func (p *PCSCF) mediaHooks(r *proxy.Request, u *UE, key string, ueOffers bool) {
 					kind = core.SDPOffer
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				body, err := ml.Pass(ctx, kind, false, resp.ToTag(), resp.SDP())
+				body, err := ml.PassFrom(ctx, kind, false, resp.ToTag(), resp.SDP(), p.SignalOf(resp))
 				cancel()
 				if err != nil {
-					p.Log.Warn("media anchor answer failed", "call", key, "err", err)
+					ml.Unanchored(err)
 				}
 				resp.SetSDP(body)
 			}
@@ -762,6 +890,7 @@ func (p *PCSCF) aar(key string, u *UE, icid string, offer, answer []byte, ueOffe
 	if u != nil {
 		subscriber = u.Default()
 	}
+	urn, _ := p.Calls.Value(key, dataServiceURN).(string)
 	go func() {
 		ctx, cancel := p.Ctx(context.Background())
 		defer cancel()
@@ -773,7 +902,7 @@ func (p *PCSCF) aar(key string, u *UE, icid string, offer, answer []byte, ueOffe
 			icid = ""
 		}
 		newSID, res, err := p.Rx.AAR(ctx, &rx.AAR{SessionID: sid, UE: ue, Subscriber: subscriber, ICID: icid, Media: media,
-			Update: sid != "", Actions: actions})
+			Update: sid != "", Actions: actions, ServiceURN: urn})
 		switch {
 		case err != nil:
 			note("error")
@@ -836,13 +965,19 @@ func (p *PCSCF) inDialogMedia(r *proxy.Request, key string, fromUE bool) {
 	sent := r.Out.SDP() // as the sender wrote it
 	if ml != nil && core.HasSDP(r.Out) {
 		ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
-		body, err := ml.Pass(ctx, core.SDPAuto, fromCaller, m.FromTag(), r.Out.SDP())
+		body, err := ml.PassFrom(ctx, core.SDPAuto, fromCaller, m.FromTag(), r.Out.SDP(), p.SignalOf(m))
 		cancel()
 		if err != nil {
-			p.Log.Warn("media anchor failed", "call", key, "method", m.Method, "err", err)
 			if ml.RefuseFailedChange(r, m) {
+				p.Log.Warn("media anchor failed", "call", key, "method", m.Method, "err", err)
 				return
 			}
+			if core.TooLarge(err) {
+				// An offer in a PRACK, refused as at the start of the call.
+				r.Reply(488, core.TooLargeReason, nil)
+				return
+			}
+			ml.Unanchored(err)
 		}
 		r.Out.SetSDP(body)
 	}
@@ -861,13 +996,14 @@ func (p *PCSCF) inDialogMedia(r *proxy.Request, key string, fromUE bool) {
 			received := resp.SDP()
 			if ml != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				body, err := ml.Pass(ctx, core.KindOf(core.SDPAuto, resp), !fromCaller, resp.ToTag(), resp.SDP())
+				body, err := ml.PassFrom(ctx, core.KindOf(core.SDPAuto, resp), !fromCaller, resp.ToTag(), resp.SDP(), p.SignalOf(resp))
 				cancel()
 				if err != nil {
-					p.Log.Warn("media anchor failed", "call", key, "status", resp.StatusCode, "err", err)
 					if ml.RefuseFailedChange(r, resp) {
+						p.Log.Warn("media anchor failed", "call", key, "status", resp.StatusCode, "err", err)
 						return false
 					}
+					ml.Unanchored(err)
 				}
 				resp.SetSDP(body)
 			}

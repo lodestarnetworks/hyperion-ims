@@ -67,7 +67,7 @@ wait_log sgwu 'SGW-U ready'
 wait_log sgwc 'PFCP association established'
 wait_log smf 'PFCP: association established'
 wait_log mme "s1ap: SCTP listening"
-wait_http http://127.0.0.1:19080/readyz
+wait_http "http://127.0.0.1:19080/readyz?diameter=1"
 sleep 3
 
 export MIXED_EPC_ECHO=/lab/bearer.py IMS_PROBE=/lab/hyperion-ims-probe

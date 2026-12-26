@@ -29,7 +29,9 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +41,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // Frame is one message on a cluster link.
@@ -59,7 +62,15 @@ type Frame struct {
 	Err       string              `json:"e,omitempty"`
 }
 
-const maxFrame = 64 << 20
+// maxFrame bounds a frame from a node that proved its identity (a request
+// forwarded from the console carries up to 48 MiB). maxJoinFrame bounds
+// one from a client without a certificate, which has proved nothing yet:
+// a join request is a name, a token's secret and a certificate request,
+// well under 4 KiB.
+const (
+	maxFrame     = 64 << 20
+	maxJoinFrame = 64 << 10
+)
 
 var errFrameTooBig = errors.New("cluster: frame too large")
 
@@ -71,28 +82,57 @@ func writeFrame(w io.Writer, f *Frame) error {
 	if len(b) > maxFrame {
 		return errFrameTooBig
 	}
-	buf := make([]byte, 4+len(b))
-	binary.BigEndian.PutUint32(buf, uint32(len(b)))
-	copy(buf[4:], b)
-	_, err = w.Write(buf)
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(b)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err = w.Write(b)
 	return err
 }
 
 func readFrame(r io.Reader) (*Frame, error) {
+	f, _, err := readFrameLimit(r, maxFrame)
+	return f, err
+}
+
+// readFrameLimit reads a frame of at most limit bytes and returns its
+// size. A length over the limit is refused before anything is allocated.
+func readFrameLimit(r io.Reader, limit uint32) (*Frame, int, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n > maxFrame {
-		return nil, errFrameTooBig
+	if n > limit {
+		return nil, 0, errFrameTooBig
 	}
-	b := make([]byte, n)
-	if _, err := io.ReadFull(r, b); err != nil {
-		return nil, err
+	b, err := readBody(r, int(n))
+	if err != nil {
+		return nil, 0, err
 	}
 	f := &Frame{}
-	return f, json.Unmarshal(b, f)
+	return f, int(n), json.Unmarshal(b, f)
+}
+
+// readBody reads n bytes into memory that grows as they arrive, so a peer
+// that announces a large frame holds only as much as it has really sent.
+func readBody(r io.Reader, n int) ([]byte, error) {
+	const step = 1 << 20
+	b := make([]byte, 0, min(n, step))
+	for len(b) < n {
+		if len(b) == cap(b) {
+			grown := make([]byte, len(b), min(n, 2*cap(b)))
+			copy(grown, b)
+			b = grown
+		}
+		m, err := io.ReadFull(r, b[len(b):cap(b)])
+		b = b[:len(b)+m]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return b, nil
 }
 
 type tlsDialer struct{ timeout time.Duration }
@@ -100,7 +140,7 @@ type tlsDialer struct{ timeout time.Duration }
 func (d *tlsDialer) dial(addr string, cfg *tls.Config) (*tls.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
 	defer cancel()
-	td := &tls.Dialer{NetDialer: &net.Dialer{Timeout: d.timeout, KeepAlive: 15 * time.Second}, Config: cfg}
+	td := &tls.Dialer{NetDialer: &net.Dialer{Timeout: d.timeout, KeepAlive: 15 * time.Second, Control: dialControl}, Config: cfg}
 	c, err := td.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -127,6 +167,11 @@ type Member struct {
 	// Floating are the node's claims on floating addresses (package
 	// failover).
 	Floating []failover.Claim `json:"floating,omitempty"`
+	// TransferProof: the node's P-CSCF gives the proof that a handset's
+	// own REFER came from it (core.Env.SignTransfer), which a TAS needs
+	// to carry out a subscriber's transfer. Nodes built before the proof
+	// never send it.
+	TransferProof bool `json:"transfer_proof,omitempty"`
 
 	State string    `json:"state"` // alive, dead, left, joining
 	Seen  time.Time `json:"seen"`
@@ -190,12 +235,21 @@ type Cluster struct {
 
 	hmu      sync.RWMutex
 	handlers map[string]func(Item)
+	batches  map[string]func([]Item)
 	rpcs     map[string]RPCHandler
-	applyMu  sync.Mutex
+
+	// An item from another node is stored and applied under its
+	// namespace's lock, and local changes are made under it, so that a
+	// slow namespace holds up only itself.
+	nsMu    sync.Mutex
+	nsLocks map[string]*sync.Mutex
 
 	pmu     sync.Mutex
-	pending map[uint64]chan *Frame
-	nextID  atomic.Uint64
+	pending map[uint64]pendingCall
+
+	// pkiMu serialises changes to the node's certificates and trust
+	// bundle.
+	pkiMu sync.Mutex
 
 	peerSaveMu sync.Mutex
 	flushMu    sync.Mutex
@@ -210,7 +264,29 @@ type Cluster struct {
 	sent, recv, applied atomic.Int64
 	lastAE              atomic.Int64
 
+	// joinSlots admits the connections without a certificate (nodes
+	// joining) served at once; joinsRefused counts those turned away.
+	joinSlots    chan struct{}
+	joinsRefused atomic.Int64
+	joinWarned   atomic.Int64
+	// unverified admits the connections whose peer has not shown who it
+	// is yet; handshakesRefused counts those turned away.
+	unverified        preauth
+	handshakesRefused atomic.Int64
+	handshakeWarned   atomic.Int64
+	// backlogs holds each peer's frames waiting for this node's workers,
+	// over all the links to it (guarded by mu). applyDrops counts the
+	// frames left out while a peer's backlog was full.
+	backlogs   map[string]*backlog
+	applyDrops atomic.Int64
+	// applying counts the links' workers, which Stop waits for.
+	applying sync.WaitGroup
+	// Tests shrink these (0: applyBudget and maxQueued).
+	budgetBytes  int64
+	budgetFrames int64
+
 	ln        net.Listener
+	srvTLS    *tls.Config
 	stop      chan struct{}
 	stopped   atomic.Bool
 	wg        sync.WaitGroup
@@ -251,8 +327,9 @@ func New(opt Options) (*Cluster, error) {
 	}
 	c := &Cluster{opt: opt, log: opt.Log.With("component", "cluster"), st: newStore(),
 		members: map[string]*Member{}, links: map[string]*link{}, dialing: map[string]bool{}, addrName: map[string]string{},
-		handlers: map[string]func(Item){}, rpcs: map[string]RPCHandler{}, pending: map[uint64]chan *Frame{},
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), renewKick: make(chan struct{}, 1)}
+		handlers: map[string]func(Item){}, batches: map[string]func([]Item){}, rpcs: map[string]RPCHandler{}, pending: map[uint64]pendingCall{},
+		kick: make(chan struct{}, 1), stop: make(chan struct{}), renewKick: make(chan struct{}, 1),
+		joinSlots: make(chan struct{}, maxJoining)}
 	c.idp.Store(id)
 	c.info, _ = ReadInfo(opt.Dir)
 	// A revocation closes any link to the node at once.
@@ -264,14 +341,15 @@ func New(opt Options) (*Cluster, error) {
 	c.self = Member{Name: opt.Node, Site: opt.Site, Addr: opt.Advertise, Version: opt.Version, Started: time.Now().UTC(),
 		State: "alive", Self: true, CA: id.issuerFP}
 	c.handlers[nsCA] = c.applyBundle
+	c.nsLock(nsCA, true)
+	c.nsLock(nsRevoked, true)
 	c.rpcs["cluster.renew"] = c.handleRenew
-	if n, maxRev, err := c.st.load(c.replicaPath(), time.Now()); err != nil {
-		c.log.Warn("replicated state not loaded", "err", err)
-	} else {
-		c.clk.observe(maxRev)
-		if n > 0 {
-			c.log.Info("replicated state loaded", "items", n)
-		}
+	n, maxRev, err := c.st.load(c.replicaPath(), time.Now())
+	c.clk.observe(maxRev)
+	if err != nil {
+		c.log.Warn("replicated state not all loaded: what is missing comes back from the other nodes", "items", n, "err", err)
+	} else if n > 0 {
+		c.log.Info("replicated state loaded", "items", n)
 	}
 	for _, p := range c.loadPeers() {
 		if p.Name != c.self.Name && ValidName(p.Name) {
@@ -356,6 +434,15 @@ func (c *Cluster) SetLocal(roles []string, sip map[string][]string, wants []stri
 	c.mu.Unlock()
 }
 
+// SetTransferProof publishes whether this node's P-CSCF gives the proof
+// of its handsets' transfers (Member.TransferProof; sent with its next
+// heartbeat).
+func (c *Cluster) SetTransferProof(on bool) {
+	c.mu.Lock()
+	c.self.TransferProof = on
+	c.mu.Unlock()
+}
+
 // SetFloating publishes this node's claims on floating addresses (sent
 // with its next heartbeat).
 func (c *Cluster) SetFloating(claims []failover.Claim) {
@@ -370,9 +457,43 @@ func (c *Cluster) SetStats(f func() map[string]int64) { c.statsFn.Store(&f) }
 // Handle installs the function that applies other nodes' items of a
 // namespace to this node. It runs one item at a time.
 func (c *Cluster) Handle(ns string, f func(Item)) {
+	c.nsLock(ns, true)
 	c.hmu.Lock()
 	c.handlers[ns] = f
 	c.hmu.Unlock()
+}
+
+// HandleBatch installs the function that applies other nodes' items of a
+// namespace a batch at a time, for namespaces whose items cost much to
+// apply one by one: it gets the items of a received batch (of up to
+// repairBatch items) that changed something, the newest of each key, in
+// order, after the batch's other items. It takes the place of Handle for
+// the namespace.
+func (c *Cluster) HandleBatch(ns string, f func([]Item)) {
+	c.nsLock(ns, true)
+	c.hmu.Lock()
+	if c.batches == nil {
+		c.batches = map[string]func([]Item){}
+	}
+	c.batches[ns] = f
+	c.hmu.Unlock()
+}
+
+// nsLock is a namespace's lock. It is made (create) for the namespaces
+// this node writes or applies, all named in its code; a namespace that
+// only passes through this node has none, and needs none.
+func (c *Cluster) nsLock(ns string, create bool) *sync.Mutex {
+	c.nsMu.Lock()
+	defer c.nsMu.Unlock()
+	mu := c.nsLocks[ns]
+	if mu == nil && create {
+		if c.nsLocks == nil {
+			c.nsLocks = map[string]*sync.Mutex{}
+		}
+		mu = &sync.Mutex{}
+		c.nsLocks[ns] = mu
+	}
+	return mu
 }
 
 // HandleRPC installs a method other nodes can call.
@@ -384,11 +505,12 @@ func (c *Cluster) HandleRPC(method string, h RPCHandler) {
 
 // Start listens and connects to the other nodes.
 func (c *Cluster) Start() error {
-	ln, err := tls.Listen("tcp", c.opt.Listen, c.serverTLS())
+	ln, err := net.Listen("tcp", c.opt.Listen)
 	if err != nil {
 		return fmt.Errorf("cluster listener %s: %w", c.opt.Listen, err)
 	}
 	c.ln = ln
+	c.srvTLS = c.serverTLS()
 	if c.opt.Advertise == "" || c.opt.Advertise == c.opt.Listen {
 		// A port chosen by the system (tests) is learnt from the socket.
 		if _, port, _ := net.SplitHostPort(c.opt.Listen); port == "0" {
@@ -463,8 +585,25 @@ wait:
 		l.close("stopping")
 	}
 	c.wg.Wait()
-	if err := c.st.save(c.replicaPath(), true); err != nil {
-		c.log.Warn("replicated state not saved", "err", err)
+	// What the links' workers are applying is applied before the last
+	// checkpoint (what they still had queued is dropped, and comes again
+	// from the peers).
+	applied := make(chan struct{})
+	go func() { c.applying.Wait(); close(applied) }()
+	select {
+	case <-applied:
+	case <-time.After(stopApplyWait):
+		c.log.Warn("cluster stopped while replicated items were still being applied")
+	}
+	// Nodes of earlier versions read only the checkpoint: one holding
+	// every item lets this node go back to such a version.
+	switch sv, err := c.st.checkpoint(c.replicaPath(), true); {
+	case !sv.complete:
+		c.log.Warn("replicated state not saved in full: before starting an earlier version of hyperion-ims here, run 'hyperion-ims cluster checkpoint -config FILE'", "err", err)
+	case err != nil:
+		c.log.Warn("replicated state saved in full, but the large items' own files not updated", "items", sv.items, "large", sv.large, "err", err)
+	default:
+		c.log.Info("replicated state saved in full", "items", sv.items, "large", sv.large)
 	}
 	c.savePeers()
 }
@@ -480,6 +619,83 @@ type link struct {
 	out       chan *Frame
 	quit      chan struct{}
 	once      sync.Once
+	// work holds the frames the link's worker applies in the order they
+	// came (replicated items and repair): the reader goes on reading,
+	// heartbeats included, while they are applied. backlog counts them,
+	// with those of the other links to the same peer.
+	work    chan queuedFrame
+	backlog *backlog
+	// heard is when the last bytes came from the peer (unix ns), or when
+	// the peer's goodbye last waited for the frames before it (settle).
+	heard atomic.Int64
+}
+
+type queuedFrame struct {
+	f *Frame
+	n int
+}
+
+// backlog counts a peer's frames waiting for this node's workers, over all
+// the links to the peer: a link that replaces another one shares the
+// budget with its predecessor's frames, still being applied, rather than
+// getting one of its own.
+type backlog struct {
+	bytes, frames atomic.Int64
+	// dropped counts the frames left out since the last anti-entropy pass
+	// that was to bring them back, and warned is when that was last
+	// logged (unix ns).
+	dropped, warned atomic.Int64
+}
+
+// applyBudget and maxQueued bound a peer's frames waiting for this node's
+// workers. Past them its frames are left out until the workers catch up,
+// and an anti-entropy pass then brings them back.
+const (
+	applyBudget = 64 << 20
+	maxQueued   = 1024
+)
+
+// writeWait is how long a link may take to send each piece of a frame.
+const writeWait = 15 * time.Second
+
+// stopApplyWait bounds how long Stop waits for the links' workers, and
+// settleWait how long a goodbye waits for the frames that came before it.
+const (
+	stopApplyWait = 5 * time.Second
+	settleWait    = 5 * time.Second
+)
+
+// limits are the bounds of a peer's backlog.
+func (c *Cluster) limits() (bytes, frames int64) {
+	bytes, frames = c.budgetBytes, c.budgetFrames
+	if bytes <= 0 {
+		bytes = applyBudget
+	}
+	if frames <= 0 {
+		frames = maxQueued
+	}
+	return bytes, frames
+}
+
+// backlogOf is the backlog of a peer's frames, shared by its links.
+func (c *Cluster) backlogOf(name string) *backlog {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := c.backlogs[name]
+	if b == nil {
+		if c.backlogs == nil {
+			c.backlogs = map[string]*backlog{}
+		}
+		b = &backlog{}
+		c.backlogs[name] = b
+	}
+	return b
+}
+
+// newLink makes the link to a peer over nc.
+func (c *Cluster) newLink(name string, nc net.Conn, outbound, selective bool) *link {
+	return &link{c: c, name: name, nc: nc, outbound: outbound, selective: selective, out: make(chan *Frame, 4096),
+		quit: make(chan struct{}), work: make(chan queuedFrame, maxQueued), backlog: c.backlogOf(name)}
 }
 
 func (l *link) send(f *Frame) bool {
@@ -500,11 +716,10 @@ func (l *link) send(f *Frame) bool {
 }
 
 func (l *link) writer() {
-	bw := bufio.NewWriterSize(l.nc, 64<<10)
+	bw := bufio.NewWriterSize(deadlineWriter{nc: l.nc, wait: writeWait}, 64<<10)
 	for {
 		select {
 		case f := <-l.out:
-			_ = l.nc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if err := writeFrame(bw, f); err != nil {
 				if errors.Is(err, errFrameTooBig) {
 					l.c.log.Warn("frame too large, dropped", "peer", l.name, "type", f.T)
@@ -526,17 +741,201 @@ func (l *link) writer() {
 	}
 }
 
+// deadlineWriter writes in pieces, each with its own deadline: a large
+// frame on a slow link fails only when the link stops moving.
+type deadlineWriter struct {
+	nc   net.Conn
+	wait time.Duration
+}
+
+func (w deadlineWriter) Write(p []byte) (int, error) {
+	const piece = 256 << 10
+	done := 0
+	for done < len(p) {
+		end := min(len(p), done+piece)
+		_ = w.nc.SetWriteDeadline(time.Now().Add(w.wait))
+		n, err := w.nc.Write(p[done:end])
+		done += n
+		if err != nil {
+			return done, err
+		}
+	}
+	return done, nil
+}
+
+// progressReader reads a link's connection. Whatever arrives shows the peer
+// alive, and the link is given up after idle without anything arriving
+// (not idle per frame): a large frame on a slow link takes as long as it
+// needs while it moves.
+type progressReader struct {
+	l     *link
+	idle  time.Duration
+	armed time.Time
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	if now := time.Now(); now.Sub(r.armed) > r.idle/4 {
+		_ = r.l.nc.SetReadDeadline(now.Add(r.idle))
+		r.armed = now
+	}
+	n, err := r.l.nc.Read(p)
+	if n > 0 {
+		r.l.heard.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// reader reads the link's frames. Heartbeats, membership and calls are
+// handled at once; the rest goes to the link's worker (applier), so that
+// neither a slow handler nor a large frame delays the heartbeats behind.
+// It never waits for the worker: what the peer sends is read as it comes,
+// so its heartbeats show at any time whether it is still there.
 func (l *link) reader() {
-	br := bufio.NewReaderSize(l.nc, 64<<10)
+	defer close(l.work)
+	where := "cluster link " + l.name
+	defer safe.Handle(l.c.log, where, func(any) { l.close("reader failed") })
+	br := bufio.NewReaderSize(&progressReader{l: l, idle: 3 * l.c.opt.DeadAfter}, 64<<10)
 	for {
-		_ = l.nc.SetReadDeadline(time.Now().Add(3 * l.c.opt.DeadAfter))
-		f, err := readFrame(br)
+		f, n, err := readFrameLimit(br, maxFrame)
 		if err != nil {
 			l.close("read: " + err.Error())
 			return
 		}
 		l.c.recv.Add(1)
-		l.c.dispatch(l, f)
+		if !l.c.received(l, f) {
+			continue
+		}
+		switch {
+		case ordered(f.T):
+			l.enqueue(f, n)
+		case f.T == "bye":
+			// What came before the goodbye is applied first, and the peer
+			// has left before its connection closes.
+			if !l.settle() {
+				return
+			}
+			safe.Run(l.c.log, where, func() { l.c.handle(l, f) })
+		default:
+			safe.Run(l.c.log, where, func() { l.c.handle(l, f) })
+		}
+	}
+}
+
+// ordered reports whether a frame goes to the link's worker: replicated
+// items and repair do; heartbeats, membership and calls do not.
+func ordered(t string) bool {
+	switch t {
+	case "items", "root1", "leaves1", "vers1", "digest", "vers", "want":
+		return true
+	}
+	return false
+}
+
+// enqueue hands an ordered frame of n bytes to the link's worker. While
+// the peer's frames already waiting are over its budget, the frame is left
+// out instead: the reader goes on, so the peer is never held up by this
+// node's backlog (its writes would time out), and once the backlog is
+// applied an anti-entropy pass with the peer fetches what was left out.
+// Items are last-writer-wins, so one that comes late or twice does no
+// harm. A frame finds room whatever its size when nothing waits.
+func (l *link) enqueue(f *Frame, n int) {
+	b := l.backlog
+	budget, frames := l.c.limits()
+	if q := b.bytes.Load(); q > 0 && (q+int64(n) > budget || b.frames.Load() >= frames) {
+		l.drop()
+		return
+	}
+	b.frames.Add(1)
+	b.bytes.Add(int64(n))
+	select {
+	case l.work <- queuedFrame{f: f, n: n}:
+	default:
+		// The worker's own queue is full (a link racing its successor).
+		b.frames.Add(-1)
+		b.bytes.Add(-int64(n))
+		l.drop()
+	}
+}
+
+// drop counts an ordered frame left out while the peer's backlog was full.
+// The warning is repeated, at most once a minute for each peer, for as
+// long as its frames are left out: a worker that does not catch up (a
+// handler that never returns keeps its frame in the backlog) leaves out
+// everything the peer replicates while both nodes still answer each
+// other's heartbeats, and only this shows it.
+func (l *link) drop() {
+	c, b := l.c, l.backlog
+	c.applyDrops.Add(1)
+	n := b.dropped.Add(1)
+	now := time.Now().UnixNano()
+	// The clock set back ends the minute, rather than silencing the
+	// warning until the clock is past the last one again.
+	if last := b.warned.Load(); now-last > int64(time.Minute) || now < last {
+		b.warned.Store(now)
+		c.log.Warn("this node is behind applying another node's replicated items: the next ones are left out, and fetched again once it catches up",
+			"peer", l.name, "left_out", n, "backlog_bytes", b.bytes.Load(), "backlog_frames", b.frames.Load())
+	}
+	// The worker may have caught up meanwhile.
+	c.repairAfterDrops(b, l.name)
+}
+
+// repairAfterDrops runs an anti-entropy pass with a peer some of whose
+// frames were left out, once its backlog is applied: the pass fetches
+// them. Either side may start a pass, whatever the repair version.
+func (c *Cluster) repairAfterDrops(b *backlog, name string) {
+	if b.bytes.Load() != 0 || b.dropped.Load() == 0 {
+		return
+	}
+	c.mu.RLock()
+	l := c.links[name]
+	c.mu.RUnlock()
+	if l == nil || l.backlog != b {
+		return
+	}
+	if n := b.dropped.Swap(0); n > 0 {
+		c.log.Info("caught up with another node's replicated items: fetching those left out", "peer", name, "left_out", n)
+		c.sendDigest(l)
+	}
+}
+
+// settle waits, before the peer's goodbye is acted on, until the frames
+// that came before it are applied, for at most settleWait: the peer then
+// leaves with everything it said known here. Meanwhile it is taken for
+// alive, as it said it is leaving, not that it failed.
+func (l *link) settle() bool {
+	b := l.backlog
+	if b.bytes.Load() == 0 {
+		return true
+	}
+	deadline := time.Now().Add(settleWait)
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for b.bytes.Load() > 0 && time.Now().Before(deadline) {
+		l.heard.Store(time.Now().UnixNano())
+		select {
+		case <-t.C:
+		case <-l.quit:
+			return false
+		}
+	}
+	return true
+}
+
+// applier applies the link's ordered frames one at a time, in the order
+// they came, those of a link already closed included. Once the node stops,
+// what is left is dropped (another anti-entropy pass brings it back).
+func (l *link) applier() {
+	defer l.c.applying.Done()
+	where := "cluster link " + l.name
+	b := l.backlog
+	for q := range l.work {
+		if !l.c.stopped.Load() {
+			safe.Run(l.c.log, where, func() { l.c.handle(l, q.f) })
+		}
+		b.frames.Add(-1)
+		if b.bytes.Add(-int64(q.n)) == 0 {
+			l.c.repairAfterDrops(b, l.name)
+		}
 	}
 }
 
@@ -566,6 +965,9 @@ func (c *Cluster) addLink(l *link, m *Member) bool {
 		defer old.close("replaced")
 	}
 	c.links[l.name] = l
+	// The link's worker, started next, is counted while c.mu is held, so
+	// before Stop (which sets c.stopped, then takes c.mu) waits for it.
+	c.applying.Add(1)
 	prev := ""
 	cur := c.members[l.name]
 	if cur != nil {
@@ -626,25 +1028,124 @@ func (c *Cluster) acceptLoop() {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go c.serveConn(nc.(*tls.Conn))
+		// Anyone who reaches the port can start a TLS handshake, and each
+		// one holds what its peer sent so far: only so many are served at
+		// once, and fewer from one address.
+		from := remoteIP(nc)
+		if !c.unverified.take(from) {
+			c.handshakesRefused.Add(1)
+			if now := time.Now().UnixNano(); now-c.handshakeWarned.Load() > int64(time.Minute) {
+				c.handshakeWarned.Store(now)
+				c.log.Warn("cluster connections refused before their handshake: too many at once", "from", from.String(), "refused", c.handshakesRefused.Load())
+			}
+			nc.Close()
+			continue
+		}
+		setUserTimeout(nc)
+		go c.serveConn(tls.Server(nc, c.srvTLS), from)
 	}
 }
 
-func (c *Cluster) serveConn(nc *tls.Conn) {
-	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
+// remoteIP is the address a connection came from.
+func remoteIP(nc net.Conn) netip.Addr {
+	if ta, ok := nc.RemoteAddr().(*net.TCPAddr); ok {
+		return ta.AddrPort().Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
+// maxUnverified is how many connections are served at once whose peer has
+// not shown who it is yet (its TLS handshake not done), and
+// maxUnverifiedFrom how many of them from one address; handshakeWait is
+// how long a peer has for its handshake.
+const (
+	maxUnverified     = 64
+	maxUnverifiedFrom = 8
+	handshakeWait     = 5 * time.Second
+)
+
+// preauth counts the connections whose peer has not shown who it is yet,
+// in all and by address.
+type preauth struct {
+	mu    sync.Mutex
+	total int
+	from  map[netip.Addr]int
+}
+
+func (p *preauth) take(ip netip.Addr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.total >= maxUnverified || p.from[ip] >= maxUnverifiedFrom {
+		return false
+	}
+	if p.from == nil {
+		p.from = map[netip.Addr]int{}
+	}
+	p.total++
+	p.from[ip]++
+	return true
+}
+
+func (p *preauth) give(ip netip.Addr) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.total--
+	if p.from[ip]--; p.from[ip] <= 0 {
+		delete(p.from, ip)
+	}
+}
+
+func (c *Cluster) serveConn(nc *tls.Conn, from netip.Addr) {
+	unverified := true
+	verified := func() {
+		if unverified {
+			unverified = false
+			c.unverified.give(from)
+		}
+	}
+	defer verified()
+	defer safe.Handle(c.log, "cluster connection", func(any) { nc.Close() })
+	_ = nc.SetDeadline(time.Now().Add(handshakeWait))
 	if err := nc.Handshake(); err != nil {
 		nc.Close()
 		return
 	}
+	// The peer showed a certificate from the cluster's authorities (the
+	// handshake checks it), or none: a node joining, which the join slots
+	// bound from here.
+	verified()
 	if len(nc.ConnectionState().PeerCertificates) == 0 {
+		// Anyone who reaches the port gets this far: only a few such
+		// connections are served at once, the others are closed.
+		select {
+		case c.joinSlots <- struct{}{}:
+		default:
+			c.joinsRefused.Add(1)
+			if now := time.Now().UnixNano(); now-c.joinWarned.Load() > int64(time.Minute) {
+				c.joinWarned.Store(now)
+				c.log.Warn("cluster connections without a certificate refused: too many at once", "from", nc.RemoteAddr().String(), "refused", c.joinsRefused.Load())
+			}
+			nc.Close()
+			return
+		}
+		defer func() { <-c.joinSlots }()
 		c.serveJoin(nc)
 		return
 	}
 	c.runLink(nc, false)
 }
 
+// maxJoining is how many connections without a certificate are served at
+// once, and joinRequestWait how long one may take to send its request (a
+// joining node sends it as soon as the connection is up).
+const (
+	maxJoining      = 4
+	joinRequestWait = 5 * time.Second
+)
+
 // runLink exchanges greetings and serves the link until it closes.
 func (c *Cluster) runLink(nc *tls.Conn, outbound bool) {
+	defer safe.Handle(c.log, "cluster link", func(any) { nc.Close() })
 	name, err := c.ident().verifyPeer(nc.ConnectionState().PeerCertificates)
 	if err != nil || name == c.self.Name {
 		nc.Close()
@@ -667,18 +1168,25 @@ func (c *Cluster) runLink(nc *tls.Conn, outbound bool) {
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
-	l := &link{c: c, name: name, nc: nc, outbound: outbound, selective: f.Selective, out: make(chan *Frame, 4096), quit: make(chan struct{})}
+	l := c.newLink(name, nc, outbound, f.Selective)
 	if !c.addLink(l, f.Member) {
 		nc.Close()
 		return
 	}
 	go l.writer()
-	c.linkUp(l)
+	go l.applier()
+	safe.Run(c.log, "cluster link "+name, func() { c.linkUp(l) })
 	l.reader()
 }
 
 func (c *Cluster) linkUp(l *link) {
 	l.send(&Frame{T: "members", Members: c.peerList()})
+	if b := l.backlog; b != nil && b.dropped.Load() > 0 && b.bytes.Load() == 0 {
+		// Frames that came over an earlier link were left out: this node
+		// fetches them, whichever node starts repairs.
+		c.repairAfterDrops(b, l.name)
+		return
+	}
 	c.startRepair(l)
 }
 
@@ -793,13 +1301,22 @@ func (c *Cluster) sleep(d time.Duration) bool {
 
 // ---------------------------------------------------------------- messages
 
+// dispatch handles a frame from a link at once, whatever its kind.
 func (c *Cluster) dispatch(l *link, f *Frame) {
+	if c.received(l, f) {
+		c.handle(l, f)
+	}
+}
+
+// received notes a frame from a link: the peer is alive, and a heartbeat
+// brings what it says of itself. It is false for a frame buffered on a
+// link replaced since, which must not mark its successor as departed or
+// overwrite the new member's heartbeat, and is ignored.
+func (c *Cluster) received(l *link, f *Frame) bool {
 	c.mu.Lock()
-	// A frame already buffered on a replaced link must not mark its
-	// successor as departed or overwrite the new member's heartbeat.
+	defer c.mu.Unlock()
 	if c.links[l.name] != l {
-		c.mu.Unlock()
-		return
+		return false
 	}
 	if m := c.members[l.name]; m != nil {
 		m.Seen = time.Now()
@@ -810,7 +1327,11 @@ func (c *Cluster) dispatch(l *link, f *Frame) {
 			*m = nm
 		}
 	}
-	c.mu.Unlock()
+	return true
+}
+
+// handle acts on a frame.
+func (c *Cluster) handle(l *link, f *Frame) {
 	switch f.T {
 	case "ping":
 		l.send(&Frame{T: "pong", Sent: f.Sent})
@@ -854,12 +1375,15 @@ func (c *Cluster) dispatch(l *link, f *Frame) {
 	case "rpc":
 		go c.onRPC(l, f)
 	case "rpcr":
+		// Only the node a call went to answers it, on the link it went on.
 		c.pmu.Lock()
-		ch := c.pending[f.ID]
-		delete(c.pending, f.ID)
+		p, ok := c.pending[f.ID]
+		if ok && p.l == l {
+			delete(c.pending, f.ID)
+		}
 		c.pmu.Unlock()
-		if ch != nil {
-			ch <- f
+		if ok && p.l == l {
+			p.ch <- f
 		}
 	case "bye":
 		c.mu.Lock()
@@ -949,7 +1473,17 @@ func (c *Cluster) checkDead(now time.Time) {
 	var changed []Member
 	c.mu.Lock()
 	for name, m := range c.members {
-		if m.State == "alive" && now.Sub(m.Seen) > c.opt.DeadAfter {
+		if m.State != "alive" {
+			continue
+		}
+		// Anything from the peer, a heartbeat or part of a large frame,
+		// shows it alive.
+		if l := c.links[name]; l != nil {
+			if h := l.heard.Load(); h > 0 && time.Unix(0, h).After(m.Seen) {
+				m.Seen = time.Unix(0, h)
+			}
+		}
+		if now.Sub(m.Seen) > c.opt.DeadAfter {
 			m.State = "dead"
 			changed = append(changed, *m)
 			if l := c.links[name]; l != nil {
@@ -987,8 +1521,9 @@ func (c *Cluster) persister() {
 // Put records a local change and sends it to the other nodes. exp, when
 // set, is when the value stops mattering (a registration's expiry).
 func (c *Cluster) Put(ns, key string, data any, exp time.Time) (Item, error) {
-	c.applyMu.Lock()
-	defer c.applyMu.Unlock()
+	mu := c.nsLock(ns, true)
+	mu.Lock()
+	defer mu.Unlock()
 	return c.putLocked(ns, key, data, exp)
 }
 
@@ -1012,8 +1547,9 @@ func (c *Cluster) putRawLocked(ns, key string, raw json.RawMessage, exp time.Tim
 
 // Delete records a local deletion.
 func (c *Cluster) Delete(ns, key string) {
-	c.applyMu.Lock()
-	defer c.applyMu.Unlock()
+	mu := c.nsLock(ns, true)
+	mu.Lock()
+	defer mu.Unlock()
 	c.deleteLocked(ns, key)
 }
 
@@ -1031,8 +1567,9 @@ func (c *Cluster) deleteLocked(ns, key string) {
 // returns: the value (put), or ok=false for a deletion. Exporting inside
 // keeps a local change from overwriting a newer one just applied.
 func (c *Cluster) Update(ns, key string, export func() (data any, exp time.Time, ok bool)) {
-	c.applyMu.Lock()
-	defer c.applyMu.Unlock()
+	mu := c.nsLock(ns, true)
+	mu.Lock()
+	defer mu.Unlock()
 	data, exp, ok := export()
 	if !ok {
 		if cur, found := c.st.get(ns, key); found && !cur.Del {
@@ -1150,8 +1687,23 @@ func (c *Cluster) applyBatch(items []Item) {
 	c.mu.RLock()
 	self := c.self
 	c.mu.RUnlock()
-	c.applyMu.Lock()
-	defer c.applyMu.Unlock()
+	// Namespaces applied a batch at a time stay locked until their batch
+	// is applied; they are locked in a fixed order.
+	var batched []string
+	c.hmu.RLock()
+	for _, it := range items {
+		if c.batches[it.NS] != nil && !slices.Contains(batched, it.NS) {
+			batched = append(batched, it.NS)
+		}
+	}
+	c.hmu.RUnlock()
+	sort.Strings(batched)
+	for _, ns := range batched {
+		mu := c.nsLock(ns, true)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	var stored map[string][]Item
 	for _, it := range items {
 		if !self.WantsNS(it.NS) || it.Expired(now) {
 			continue
@@ -1160,25 +1712,72 @@ func (c *Cluster) applyBatch(items []Item) {
 			c.log.Warn("item from the future ignored (check the clocks)", "ns", it.NS, "key", it.Key, "node", it.Node)
 			continue
 		}
-		if !c.st.setIfNewer(it) {
+		if slices.Contains(batched, it.NS) {
+			if c.storeNewer(it) {
+				if stored == nil {
+					stored = map[string][]Item{}
+				}
+				stored[it.NS] = append(stored[it.NS], it)
+			}
 			continue
 		}
-		c.clk.observe(it.Rev)
-		c.applied.Add(1)
+		c.applyOne(it)
+	}
+	for _, ns := range batched {
+		if len(stored[ns]) == 0 {
+			continue
+		}
 		c.hmu.RLock()
-		h := c.handlers[it.NS]
+		h := c.batches[ns]
 		c.hmu.RUnlock()
-		if h != nil {
-			func() {
-				defer func() {
-					if p := recover(); p != nil {
-						c.log.Error("cluster item handler panic", "ns", it.NS, "key", it.Key, "panic", p)
-					}
-				}()
-				h(it)
-			}()
+		its := newestPerKey(stored[ns])
+		safe.Run(c.log, "cluster batch handler "+ns, func() { h(its) })
+	}
+}
+
+// applyOne stores an item from another node and applies it, under its
+// namespace's lock.
+func (c *Cluster) applyOne(it Item) {
+	if mu := c.nsLock(it.NS, false); mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if !c.storeNewer(it) {
+		return
+	}
+	c.hmu.RLock()
+	h := c.handlers[it.NS]
+	c.hmu.RUnlock()
+	if h != nil {
+		safe.Run(c.log, "cluster item handler "+it.NS, func() { h(it) })
+	}
+}
+
+// storeNewer stores an item from another node when it supersedes what is
+// held.
+func (c *Cluster) storeNewer(it Item) bool {
+	if !c.st.setIfNewer(it) {
+		return false
+	}
+	c.clk.observe(it.Rev)
+	c.applied.Add(1)
+	return true
+}
+
+// newestPerKey keeps the last of each key's items (stored in turn, so the
+// newest), in order.
+func newestPerKey(items []Item) []Item {
+	last := make(map[string]int, len(items))
+	for i, it := range items {
+		last[it.Key] = i
+	}
+	out := make([]Item, 0, len(last))
+	for i, it := range items {
+		if last[it.Key] == i {
+			out = append(out, it)
 		}
 	}
+	return out
 }
 
 func (c *Cluster) repairMembers(l *link) (Member, Member) {
@@ -1372,6 +1971,13 @@ func (c *Cluster) onRPC(l *link, f *Frame) {
 	l.send(rep)
 }
 
+// pendingCall is a call waiting for its answer, from the link it was sent
+// on.
+type pendingCall struct {
+	ch chan *Frame
+	l  *link
+}
+
 // Call runs a method on another node and decodes its answer into out.
 func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) error {
 	c.mu.RLock()
@@ -1384,10 +1990,20 @@ func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) er
 	if err != nil {
 		return err
 	}
-	id := c.nextID.Add(1)
 	ch := make(chan *Frame, 1)
 	c.pmu.Lock()
-	c.pending[id] = ch
+	if c.pending == nil {
+		c.pending = map[uint64]pendingCall{}
+	}
+	// Unpredictable, so a call's answer cannot be guessed ahead.
+	id := rand.Uint64()
+	for {
+		if _, taken := c.pending[id]; id != 0 && !taken {
+			break
+		}
+		id = rand.Uint64()
+	}
+	c.pending[id] = pendingCall{ch: ch, l: l}
 	c.pmu.Unlock()
 	defer func() {
 		c.pmu.Lock()
@@ -1534,6 +2150,9 @@ func (c *Cluster) ForgetNode(name string) bool {
 	c.mu.Lock()
 	_, ok := c.members[name]
 	l := c.links[name]
+	if b := c.backlogs[name]; b != nil && b.frames.Load() == 0 {
+		delete(c.backlogs, name)
+	}
 	if ok {
 		delete(c.members, name)
 		for a, n := range c.addrName {
@@ -1575,11 +2194,12 @@ func (c *Cluster) revoked(name string) bool {
 
 func (c *Cluster) serveJoin(nc *tls.Conn) {
 	defer nc.Close()
-	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
-	f, err := readFrame(nc)
+	_ = nc.SetDeadline(time.Now().Add(joinRequestWait))
+	f, _, err := readFrameLimit(nc, maxJoinFrame)
 	if err != nil || f.T != "join" {
 		return
 	}
+	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
 	var req joinRequest
 	reply := func(rep *joinReply, err error) {
 		out := &Frame{T: "joined"}
@@ -1654,6 +2274,20 @@ type Status struct {
 	Received    int64          `json:"frames_received"`
 	Applied     int64          `json:"items_applied"`
 	LastSync    time.Time      `json:"last_sync"`
+	// JoinsRefused counts connections without a certificate closed
+	// because too many were open at once, HandshakesRefused connections
+	// closed before their handshake for the same reason.
+	JoinsRefused      int64 `json:"joins_refused,omitempty"`
+	HandshakesRefused int64 `json:"handshakes_refused,omitempty"`
+	// ApplyDrops counts the frames of replicated items and repair from
+	// other nodes left out because this node was behind applying those
+	// before (fetched again by anti-entropy once it caught up).
+	ApplyDrops int64 `json:"apply_drops,omitempty"`
+	// What the last checkpoint of the replicated state wrote and took,
+	// and how many large items are kept in files of their own.
+	CheckpointBytes  int64 `json:"checkpoint_bytes,omitempty"`
+	CheckpointMillis int64 `json:"checkpoint_ms,omitempty"`
+	LargeItemFiles   int64 `json:"large_item_files,omitempty"`
 }
 
 // Status reports this node's view of the cluster.
@@ -1661,7 +2295,10 @@ func (c *Cluster) Status() Status {
 	id := c.ident()
 	st := Status{Cluster: c.info.Name, Node: c.self.Name, Site: c.self.Site, Addr: c.Addr(), CanAdmit: c.CanAdmit(),
 		CertExpiry: id.expiry, CertIssuer: id.issuerFP, Authorities: id.caFPs(), Members: c.Members(), Items: c.st.counts(),
-		Sent: c.sent.Load(), Received: c.recv.Load(), Applied: c.applied.Load()}
+		Sent: c.sent.Load(), Received: c.recv.Load(), Applied: c.applied.Load(), JoinsRefused: c.joinsRefused.Load(),
+		HandshakesRefused: c.handshakesRefused.Load(), ApplyDrops: c.applyDrops.Load(),
+		CheckpointBytes: c.st.savedBytes.Load(), CheckpointMillis: c.st.savedMillis.Load(),
+		LargeItemFiles: c.st.largeFiles.Load()}
 	if t := c.lastAE.Load(); t > 0 {
 		st.LastSync = time.Unix(0, t).UTC()
 	}

@@ -21,6 +21,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -113,13 +114,36 @@ type scriptRun struct {
 	name     string
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
+	output   []io.Closer   // its stdout and stderr
 	lines    chan []string // its commands; closed when it ends
+	quit     chan struct{} // closed by stop: nobody reads lines any more
 	done     chan struct{} // the process has exited
 	mu       sync.Mutex
 	limit    *time.Timer
 	limited  bool
 	transfer string
 	stopOnce sync.Once
+}
+
+var errScriptsBusy = errors.New("too many scripts running")
+
+// ScriptsRunning is how many call script processes are running.
+func (t *TAS) ScriptsRunning() int { return t.scripts.count() }
+
+// scriptSlot takes a place for a running script of line (script_places.go),
+// nil when it gets none. Each process holds its place until it is reaped,
+// so calls arriving faster than their scripts end cannot start processes
+// without bound.
+func (t *TAS) scriptSlot(line scriptLine) *scriptPlace {
+	total, reserve := t.Cfg().TAS.Scripts.Places()
+	place, limit := t.scripts.take(line, total, reserve, time.Now())
+	if place == nil {
+		now := time.Now().UnixNano()
+		if last := t.scriptsBusyLog.Load(); now-last > int64(10*time.Second) && t.scriptsBusyLog.CompareAndSwap(last, now) {
+			t.Log.Warn("call script refused: too many running", "limit", limit, "number", line.key, "running", t.scripts.count(), "max_running", total)
+		}
+	}
+	return place
 }
 
 var templateRe = regexp.MustCompile(`\{([a-z_0-9]+)(?::([^{}]*))?\}`)
@@ -241,8 +265,9 @@ func (t *TAS) scriptVars(m *sip.Message, s served, facts map[string]string, extr
 	return v
 }
 
-// startScript starts the program and hands it its variables.
-func (t *TAS) startScript(name string, command []string, vars map[string]string) (*scriptRun, error) {
+// startScript starts the program for a number (line) and hands it its
+// variables.
+func (t *TAS) startScript(name string, line scriptLine, command []string, vars map[string]string) (*scriptRun, error) {
 	if len(command) == 0 {
 		return nil, errors.New("no command")
 	}
@@ -255,6 +280,16 @@ func (t *TAS) startScript(name string, command []string, vars map[string]string)
 		}
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	place := t.scriptSlot(line)
+	if place == nil {
+		return nil, errScriptsBusy
+	}
+	started := false
+	defer func() {
+		if !started {
+			t.scripts.release(place)
+		}
+	}()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -270,24 +305,31 @@ func (t *TAS) startScript(name string, command []string, vars map[string]string)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	sc := &scriptRun{t: t, name: name, cmd: cmd, stdin: stdin, lines: make(chan []string, 4), done: make(chan struct{})}
+	started = true
+	sc := &scriptRun{t: t, name: name, cmd: cmd, stdin: stdin, output: []io.Closer{stdout, stderr},
+		lines: make(chan []string, 4), quit: make(chan struct{}), done: make(chan struct{})}
 	var readers sync.WaitGroup
 	readers.Add(2)
-	go func() {
+	safe.Go(t.Log, "tas script output", func() {
 		defer readers.Done()
 		defer close(sc.lines)
 		rd := bufio.NewReaderSize(stdout, 64<<10)
 		for {
 			line, err := rd.ReadString('\n')
 			if line = strings.TrimRight(line, "\r\n"); line != "" {
-				sc.lines <- scriptFields(line)
+				select {
+				case sc.lines <- scriptFields(line):
+				case <-sc.quit:
+					// Stopped, so nobody reads its commands: reading on to
+					// the end lets the process exit and be reaped.
+				}
 			}
 			if err != nil {
 				return
 			}
 		}
-	}()
-	go func() {
+	})
+	safe.Go(t.Log, "tas script errors", func() {
 		defer readers.Done()
 		rd := bufio.NewScanner(stderr)
 		rd.Buffer(make([]byte, 0, 4096), 64<<10)
@@ -301,12 +343,13 @@ func (t *TAS) startScript(name string, command []string, vars map[string]string)
 				t.Log.Debug("call script", "script", name, "says", line)
 			}
 		}
-	}()
-	go func() {
+	})
+	safe.Go(t.Log, "tas script reaper", func() {
 		readers.Wait()
 		_ = cmd.Wait()
+		t.scripts.release(place)
 		close(sc.done)
-	}()
+	})
 	var b strings.Builder
 	b.WriteString("hyperion-script 1\n")
 	keys := make([]string, 0, len(vars))
@@ -343,13 +386,14 @@ func (sc *scriptRun) reply(status string, kv ...string) {
 // it is killed.
 func (sc *scriptRun) stop() {
 	sc.stopOnce.Do(func() {
+		close(sc.quit)
 		sc.mu.Lock()
 		if sc.limit != nil {
 			sc.limit.Stop()
 		}
 		sc.mu.Unlock()
 		_ = sc.stdin.Close()
-		go func() {
+		safe.Go(sc.t.Log, "tas script stop", func() {
 			select {
 			case <-sc.done:
 				return
@@ -360,11 +404,22 @@ func (sc *scriptRun) stop() {
 			_ = sc.cmd.Process.Signal(syscall.SIGTERM)
 			select {
 			case <-sc.done:
+				return
 			case <-time.After(3 * time.Second):
 				_ = syscall.Kill(-sc.cmd.Process.Pid, syscall.SIGKILL)
 				_ = sc.cmd.Process.Kill()
 			}
-		}()
+			select {
+			case <-sc.done:
+			case <-time.After(2 * time.Second):
+				// Something that left its process group still holds the
+				// output open: closing it ends the readers, so the
+				// process is reaped.
+				for _, c := range sc.output {
+					_ = c.Close()
+				}
+			}
+		})
 	})
 }
 
@@ -424,7 +479,7 @@ func (t *TAS) scriptCall(r *proxy.Request, s served, n config.ServiceNumber, dia
 	if name == "" {
 		name = "script " + dialled
 	}
-	sc, err := t.startScript(name, scriptCommand(n.Command, facts), t.scriptVars(r.In, s, facts, n.Vars))
+	sc, err := t.startScript(name, lineOf(n), scriptCommand(n.Command, facts), t.scriptVars(r.In, s, facts, n.Vars))
 	if err != nil {
 		t.Log.Warn("call script did not start", "script", name, "err", err)
 		t.Emit("tas.script", "tas", s.key, "Script for "+dialled+" did not start: "+err.Error(), nil)
@@ -460,10 +515,23 @@ func (t *TAS) scriptCall(r *proxy.Request, s served, n config.ServiceNumber, dia
 			sc.reply("ok")
 		default:
 			first := f
-			t.startApp(r, s, name, func(c *Call) { sc.serve(c, first) })
+			// The process ends with the call, and also when the call is
+			// never answered (startAppOr's abort).
+			t.startAppOr(r, s, name, nil, func(c *Call) { sc.serve(c, first) }, sc.stop)
 			return
 		}
 	}
+}
+
+// hangUpAfter hangs c up once d has passed, as time.AfterFunc(d, c.Hangup)
+// does: a script's time limits. A panic in the hang-up (in an end hook,
+// say) ends this callback only, logged and counted, not the process; the
+// call's application sees the call end all the same (Hangup).
+func (t *TAS) hangUpAfter(d time.Duration, c *Call) *time.Timer {
+	return time.AfterFunc(d, func() {
+		defer safe.Recover(t.Log, "tas script time limit")
+		c.Hangup()
+	})
 }
 
 // serve carries out the script's commands on an answered call, then (when
@@ -471,7 +539,7 @@ func (t *TAS) scriptCall(r *proxy.Request, s served, n config.ServiceNumber, dia
 func (sc *scriptRun) serve(c *Call, first []string) {
 	t := sc.t
 	defer sc.stop()
-	maxCall := time.AfterFunc(t.Cfg().TAS.Scripts.MaxCall.Duration, c.Hangup)
+	maxCall := t.hangUpAfter(t.Cfg().TAS.Scripts.MaxCall.Duration, c)
 	defer maxCall.Stop()
 	if first != nil {
 		sc.handle(c, first)
@@ -639,7 +707,7 @@ func (sc *scriptRun) handle(c *Call, f []string) {
 			if sc.limit != nil {
 				sc.limit.Stop()
 			}
-			sc.limit = time.AfterFunc(time.Duration(secs)*time.Second, c.Hangup)
+			sc.limit = t.hangUpAfter(time.Duration(secs)*time.Second, c)
 			sc.mu.Unlock()
 		}
 		sc.reply("ok")
@@ -1121,7 +1189,7 @@ func (t *TAS) runService(c *Call, dest string) {
 		if name == "" {
 			name = "script " + dest
 		}
-		t.runScriptOn(c, name, scriptCommand(n.Command, facts), n.Vars, nil)
+		t.runScriptOn(c, name, lineOf(n), scriptCommand(n.Command, facts), n.Vars, nil)
 	case "webhook", "reject":
 		_ = c.Say("Sorry, this service is not available.")
 	default:

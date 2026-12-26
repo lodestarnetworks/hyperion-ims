@@ -75,10 +75,17 @@ func TestReloadHistoryAndRestore(t *testing.T) {
 	if _, err := s.ReloadConfig(); err != nil {
 		t.Fatal(err)
 	}
+	active := s.App.Env.Cfg().Security
 	if code, _ := restore(list[0].ID); code != 200 {
 		t.Fatalf("compatible restore failed %d", code)
 	}
-	if c := s.App.Env.Cfg(); c.Timers.Linger.Duration != 32*time.Second || c.Security.AdminPassword != adminPassword {
+	// The running configuration holds the console password as its hash
+	// only, and the restore keeps it.
+	if c := s.App.Env.Cfg(); c.Timers.Linger.Duration != 32*time.Second || c.Security.AdminPassword != "" || c.Security.PasswordHash == "" ||
+		c.Security.PasswordHash != active.PasswordHash {
 		t.Fatal("compatible restore did not retain active credentials")
+	}
+	if code, _ := (&client{t: t, base: ts.URL}).do("POST", "/api/v1/auth/login", map[string]string{"username": "admin", "password": adminPassword}); code != 200 {
+		t.Fatalf("sign-in after the restore: %d", code)
 	}
 }

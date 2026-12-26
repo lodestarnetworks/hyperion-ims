@@ -1,8 +1,32 @@
 # Hyperion IMS
 
-Hyperion IMS is a Linux IP Multimedia Subsystem written in Go. One service can register LTE phones against an HSS, route calls between subscribers and relay the audio. It includes the P-CSCF, I-CSCF and S-CSCF, a web console, a SIP test client and optional telephony services such as voicemail, call forwarding and call waiting.
+**One Linux service. An entire VoLTE call, from SIM authentication to two-way audio.**
 
-The packet core supplies LTE attachment and the IMS data connection. The HSS supplies subscriber identities and authentication vectors. Hyperion IMS handles SIP registration, call setup and media. You can keep your existing EPC.
+Hyperion IMS brings VoLTE call control, a media relay, subscriber calling features and a web console together in one Linux service written in Go. Run it with your existing LTE packet core and subscriber database (HSS). Start with two simulated phones, then work through the same call on your own equipment.
+
+[Install Hyperion](docs/INSTALL.md) | [Try the two-phone lab](docs/HYPERION.md#run-the-temporary-lab) | [Release notes](docs/RESILIENCE.md) | [Compare VectorCore IMS and Kamailio IMS](COMPARISON.md)
+
+## The Resilience Release
+
+**Two phones ring. One answers. The other stops ringing. The conversation should carry on.**
+
+That simple promise takes coordination. Both phones can reply at almost the same time. One might use encrypted audio while the other uses plain RTP. Hyperion now tracks the ringing phones together, keeps the media path with the phone that answers and clears the unused branch. [See the encrypted ring-group test](internal/app/accounts_forks_srtp_test.go).
+
+The bigger change is what happens when something goes wrong. A stalled sync should never convince one site that another has gone offline. A faulty call script should never drop every other call on the server. This release brings those goals into the software and more than doubles the automated Go test suite.
+
+| What changes | What it means for a network |
+| --- | --- |
+| [Call ownership](internal/accounts/dialog_target.go) | Home Voice checks the call record, sender and destination before relaying an instruction to change or end a call. |
+| [Forwarding](internal/tas/forwarding.go) and [transfers](internal/tas/transfer_proof.go) | Forwarded calls follow outbound restrictions and applicable credit checks. The upgraded edge can tie a transfer request to the subscriber’s device. |
+| [Fault containment](internal/safe/safe.go) and [SMS queue limits](internal/smsc/limits_test.go) | Many software faults can end a single task while other calls continue. A busy sender has less scope to crowd out other users. |
+| [Cluster health](internal/cluster/liveness_test.go) | A slow copy of subscriber data need not make a healthy peer look offline. |
+| [Service health](internal/api/health.go) | The service exercises its timers, workers and responsive SIP listeners so monitoring can tell when work has stalled. |
+
+**607 additional Go tests and 10 new fuzz targets** cover areas including call handling, media, recovery and unusual inputs. [Read the upgrade notes and test scope](docs/RESILIENCE.md) before moving an existing installation.
+
+## What runs where
+
+Hyperion can run the P-CSCF, I-CSCF and S-CSCF together with the telephony application server. The built-in relay handles audio without a separate media daemon. Operators with an existing [RTPengine deployment](internal/media/media.go) can use that instead. The packet core supplies LTE attachment and the IMS data connection. The HSS supplies subscriber identities and authentication vectors.
 
 ## Start here
 
@@ -36,7 +60,7 @@ systemctl is-active hyperion-ims
 curl -fsS http://127.0.0.1:19080/readyz
 ```
 
-The installer enables and starts the systemd service. You can close the terminal. The console defaults to [127.0.0.1:19080](http://127.0.0.1:19080). A `ready` response confirms a SIP listener is up. Check the [Diameter peers and first call](docs/INSTALL.md#5-check-your-first-call) separately.
+The installer enables and starts the systemd service. You can close the terminal. The console defaults to [127.0.0.1:19080](http://127.0.0.1:19080). Use `/readyz?diameter=1` if readiness must include the HSS link. Verify [two-way audio on a test call](docs/INSTALL.md#5-check-your-first-call) separately.
 
 ### Try a call without installing a service
 
@@ -44,6 +68,7 @@ The [temporary lab](docs/HYPERION.md#run-the-temporary-lab) uses a separate Linu
 
 ### Operations and development
 
+- [Contributing and testing changes](CONTRIBUTING.md)
 - [Routing and the optional subscriber directory](docs/ROUTING.md)
 - [Clustering](docs/CLUSTER.md) and [call scripts](docs/SCRIPTS.md)
 - Run `make check` for vet, Go tests, builds and console number-format tests. Use `make race` for the Go race detector. Run tests on an idle lab machine with loopback ports available. Tests that require extra devices, codecs or configured backends report skips.

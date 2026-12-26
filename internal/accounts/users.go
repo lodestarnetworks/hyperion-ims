@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/statefile"
 )
 
@@ -67,9 +68,11 @@ type Users struct {
 	OnChange func(username string)
 }
 
+// changed runs OnChange for an account on a goroutine of its own, which
+// recovers from a panic in it.
 func (u *Users) changed(name string) {
 	if f := u.OnChange; f != nil {
-		go f(name)
+		safe.Go(nil, "accounts change callback", func() { f(name) })
 	}
 }
 
@@ -408,13 +411,14 @@ func (u *Users) ImportCSV(r io.Reader, realm string) (int, error) {
 		if err := u.publish(next); err != nil {
 			return 0, err
 		}
-		// One sender per batch instead of a goroutine per imported row.
+		// One sender per batch instead of a goroutine per imported row. A
+		// panic for one account is logged and counted, and the rest go on.
 		if f := u.OnChange; f != nil {
-			go func() {
+			safe.Go(nil, "accounts change callback", func() {
 				for _, x := range rows {
-					f(x.Username)
+					safe.Run(nil, "accounts change callback", func() { f(x.Username) })
 				}
-			}()
+			})
 		}
 	}
 	return len(rows), parseErr

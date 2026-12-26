@@ -9,7 +9,8 @@ func withholdUSSI(data []byte) []byte {
 	if !hasFold(data, "3gpp.ussd") && !hasFold(data, "user=dialstring") {
 		return data
 	}
-	start, _, _ := bytes.Cut(data, []byte("\r\n"))
+	start, _, _ := bytes.Cut(data, []byte("\n"))
+	start = bytes.TrimSuffix(start, []byte("\r"))
 	method, rest, _ := bytes.Cut(start, []byte(" "))
 	first := "USSD sip:withheld.invalid SIP/2.0"
 	if bytes.Equal(method, []byte("SIP/2.0")) {

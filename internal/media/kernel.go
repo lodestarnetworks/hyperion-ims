@@ -153,7 +153,12 @@ func (st *stream) statsFrom(side int) *rtpStats {
 }
 
 // passive reports whether the relay only passes the stream's packets on.
+// A fax stream's UDPTL is checked for its framing, which the kernel does
+// not do: it stays here.
 func (st *stream) passive() bool {
+	if st.udptl.Load() {
+		return false
+	}
 	for i := 0; i < 2; i++ {
 		if st.xc[i].Load() != nil || st.sec[i].Load() != nil || st.webLive[i].Load() != nil || st.gen[i].Load() != nil {
 			return false
@@ -194,6 +199,11 @@ func (st *stream) far(side, sock int) (netip.AddrPort, netip.AddrPort, []hop, bo
 		local := localAddr(l, cur.iface(s))
 		ref, inner := cur.sess.relay.legAt(peer)
 		if !inner {
+			// Media may still go there (the policy can have changed
+			// since the party was learnt).
+			if _, ok := cur.sess.relay.destination(cur.iface(s), peer); !ok {
+				return netip.AddrPort{}, netip.AddrPort{}, nil, false
+			}
 			return local, peer, via, true
 		}
 		// The other anchoring must be talking back to this leg, and pass
@@ -222,8 +232,9 @@ func usable(aps ...netip.AddrPort) bool {
 // kernelRules says what the kernel may forward for a stream now: for each
 // side whose party is outside this relay, its packets go straight to the
 // far party (through any other anchorings of the call on this node), as
-// long as every anchoring on the way only passes packets on. It also
-// returns those other anchorings.
+// long as every anchoring on the way only passes packets on, and both
+// parties are where media may go (destination), as the relay checks for
+// what it sends itself. It also returns those other anchorings.
 func (st *stream) kernelRules(kp *kernelPath) ([]kentry, []*stream) {
 	if kp == nil || st.sess == nil || !st.passive() {
 		return nil, nil
@@ -243,6 +254,10 @@ func (st *stream) kernelRules(kp *kernelPath) ([]kentry, []*stream) {
 			}
 			if _, inner := st.sess.relay.legAt(peer); inner {
 				continue // another anchoring of this relay forwards for this side
+			}
+			if _, good := st.sess.relay.destination(st.iface(x), peer); !good {
+				ok = false // its party is no longer one media may go to
+				break
 			}
 			local := localAddr(l, st.iface(x))
 			exitLocal, exitPeer, hops, good := st.far(1-x, sock)

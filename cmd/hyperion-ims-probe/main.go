@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -495,22 +496,58 @@ func reuseListen(addr string) (*net.UDPConn, error) {
 	return c, nil
 }
 
+// reuseGroup opens workers sockets that share one UDP port (SO_REUSEPORT),
+// so that several threads read it, and returns them with the address.
+// A port someone else holds is refused, not joined: a running hyperion-ims
+// shares its SIP ports the same way, and the kernel would spread its
+// subscribers' traffic over the probe too. Port 0 takes a free port.
+func reuseGroup(addr string, workers int) ([]*net.UDPConn, netip.AddrPort, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, netip.AddrPort{}, err
+	}
+	if ap.Port() != 0 {
+		alone, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(ap))
+		if err != nil {
+			return nil, netip.AddrPort{}, fmt.Errorf("%s is in use (another process holds the port): %w", addr, err)
+		}
+		alone.Close()
+	}
+	var conns []*net.UDPConn
+	for i := 0; i < max(workers, 1); i++ {
+		c, err := reuseListen(ap.String())
+		if err != nil {
+			for _, c := range conns {
+				c.Close()
+			}
+			return nil, netip.AddrPort{}, err
+		}
+		if i == 0 {
+			ap = c.LocalAddr().(*net.UDPAddr).AddrPort()
+		}
+		conns = append(conns, c)
+	}
+	return conns, ap, nil
+}
+
 // responder answers every request with 200 OK (statelessly), like a UAS.
 func responder(args []string) {
 	fs := flag.NewFlagSet("responder", flag.ExitOnError)
-	addr := fs.String("listen", "127.0.0.1:7070", "address")
+	addr := fs.String("listen", "127.0.0.1:0", "address (port 0: a free one)")
 	workers := fs.Int("workers", 4, "sockets")
 	_ = fs.Parse(args)
-	runResponder(*addr, *workers)
+	fmt.Println("responder listening on", runResponder(*addr, *workers))
 	select {}
 }
 
-func runResponder(addr string, workers int) {
-	for i := 0; i < workers; i++ {
-		c, err := reuseListen(addr)
-		if err != nil {
-			die(err)
-		}
+// runResponder starts a responder and returns its address.
+func runResponder(addr string, workers int) netip.AddrPort {
+	conns, ap, err := reuseGroup(addr, workers)
+	if err != nil {
+		die(err)
+	}
+	contact := "<sip:uas@" + ap.String() + ">"
+	for _, c := range conns {
 		go func(c *net.UDPConn) {
 			buf := make([]byte, 65536)
 			out := make([]byte, 0, 4096)
@@ -529,7 +566,7 @@ func runResponder(addr string, workers int) {
 					for _, rr := range m.GetAll(sip.HdrRecordRoute) {
 						r.Headers = append(r.Headers, sip.Header{Name: sip.HdrRecordRoute, Value: rr})
 					}
-					r.Headers = append(r.Headers, sip.Header{Name: sip.HdrContact, Value: "<sip:uas@" + addr + ">"})
+					r.Headers = append(r.Headers, sip.Header{Name: sip.HdrContact, Value: contact})
 				}
 				// Send to the top Via (the proxy) per RFC 3261 §18.2.2.
 				dst := src
@@ -543,12 +580,13 @@ func runResponder(addr string, workers int) {
 			}
 		}(c)
 	}
+	return ap
 }
 
 func relayBench(args []string) {
 	fs := flag.NewFlagSet("relay-bench", flag.ExitOnError)
 	proxyAddr := fs.String("proxy", "127.0.0.1:7061", "proxy under test")
-	uas := fs.String("uas", "127.0.0.1:7070", "responder address (Request-URI host)")
+	uas := fs.String("uas", "127.0.0.1:0", "responder address (Request-URI host); port 0 runs each responder on a free port")
 	mode := fs.String("mode", "options", "options | call")
 	conc := fs.Int("concurrency", 256, "outstanding transactions")
 	sockets := fs.Int("sockets", 8, "client sockets")
@@ -566,9 +604,14 @@ func relayBench(args []string) {
 	}
 	var ruris []string
 	for i := 0; i < *uasPorts; i++ {
-		ap := netip.AddrPortFrom(uasAP.Addr(), uasAP.Port()+uint16(i))
+		ap := uasAP
+		if ap.Port() != 0 {
+			ap = netip.AddrPortFrom(uasAP.Addr(), uasAP.Port()+uint16(i))
+		}
 		if *startResponder {
-			runResponder(ap.String(), *respWorkers)
+			ap = runResponder(ap.String(), *respWorkers)
+		} else if ap.Port() == 0 {
+			die(errors.New("-uas needs a port when the responder runs elsewhere (-responder=false)"))
 		}
 		ruris = append(ruris, "sip:bench@"+ap.String())
 	}

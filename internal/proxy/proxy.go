@@ -18,14 +18,16 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/gopool"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/guard"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/hostaddr"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/timerwheel"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -66,19 +68,36 @@ type Engine struct {
 	Hider atomic.Pointer[Hider]
 	// Overload is overload control between servers (nil: off).
 	Overload atomic.Pointer[Overload]
+	// Refused, when set, is told of every destination the egress guard
+	// refuses (egress.go), with why: RefusedNoServer, RefusedLoopback or
+	// RefusedOwnAddress (metrics).
+	Refused func(n *Node, reason string)
+	// RoutesNormalised, when set, is told of every request or ACK whose
+	// Route header had an empty element, which the node removed
+	// (normaliseRoutes; metrics).
+	RoutesNormalised func(n *Node)
+
+	// core lists the addresses of the network's own signalling nodes
+	// (SetCore, FromCore).
+	core atomic.Pointer[[]netip.Prefix]
+	// host is this host's addresses, for the egress guard.
+	host hostaddr.Host
+	// refusedLog paces the warnings about refused destinations.
+	refusedLog atomic.Int64
 
 	mu    sync.RWMutex
 	nodes []*Node
 }
 
-// NewEngine creates an engine and installs stray-response relaying.
+// NewEngine creates an engine. A response that matches none of its
+// transactions is discarded by the transaction layer (RFC 6026 §8.10): this
+// proxy is stateful, and a 2xx for a request it has answered reaches the
+// client transaction that sent the request (see RelayLater).
 func NewEngine(tl *txn.Layer, tm *transport.Manager, res *Resolver, log *slog.Logger) *Engine {
 	if log == nil {
 		log = slog.Default()
 	}
-	e := &Engine{TL: tl, TM: tm, Res: res, Log: log}
-	tl.StrayResponse = e.relayStray
-	return e
+	return &Engine{TL: tl, TM: tm, Res: res, Log: log}
 }
 
 // Nodes lists the engine's nodes, one per function.
@@ -450,7 +469,9 @@ func (r *Request) PoppedParam(name string) (string, bool) {
 	return "", false
 }
 
-// HandleRequest implements txn.RequestHandler.
+// HandleRequest implements txn.RequestHandler. A panic anywhere in the
+// request's handling ends that request only: it is answered 500 if nothing
+// final was sent, and its pending branches are cancelled.
 func (n *Node) HandleRequest(st *txn.ServerTx) {
 	n.Active.Add(1)
 	defer n.Active.Add(-1)
@@ -458,6 +479,7 @@ func (n *Node) HandleRequest(st *txn.ServerTx) {
 	r := &Request{Node: n, ST: st, In: st.Req, Out: st.Req.Clone(), Ctx: ctx, cancel: cancel, Start: time.Now(),
 		sig: make(chan struct{}, 1)}
 	defer cancel()
+	defer safe.Handle(n.Log, "sip request", func(any) { r.abandon() })
 	cfg := n.Config()
 	if cfg.Send100 && st.Req.Method == sip.MethodInvite {
 		_ = st.Respond(sip.NewResponse(st.Req, 100, "Trying", ""))
@@ -474,24 +496,40 @@ func (n *Node) HandleRequest(st *txn.ServerTx) {
 	}
 	r.preprocessRoutes()
 	st.OnCancel(func(*sip.Message) { r.post(event{kind: evCancel}) })
-	func() {
-		defer func() {
-			if p := recover(); p != nil {
-				n.Log.Error("request handler panic", "method", r.In.Method, "panic", p, "stack", string(debug.Stack()))
-				if r.Replied() == 0 && len(r.Branches()) == 0 {
-					r.Reply(500, "Server Internal Error", nil)
-				}
-			}
-		}()
-		n.Fn.OnRequest(r)
-	}()
+	if !safe.Run(n.Log, "sip request handler", func() { n.Fn.OnRequest(r) }) {
+		if r.Replied() == 0 && len(r.Branches()) == 0 {
+			r.Reply(500, "Server Internal Error", nil)
+		}
+	}
 	r.loop()
+}
+
+// abandon ends a request whose handling panicked: the caller gets 500
+// unless a final response went up already, and the branches still
+// pending are cancelled, so that nothing waits for a loop that has gone.
+func (r *Request) abandon() {
+	r.finished.Store(true)
+	safe.Run(r.Node.Log, "sip request clean-up", func() {
+		if r.Replied() < 200 && !r.ST.FinalSent() {
+			r.Reply(500, "Server Internal Error", nil)
+		}
+		for _, b := range r.Branches() {
+			if b.CT != nil {
+				b.CT.Cancel()
+			}
+		}
+	})
 }
 
 // preprocessRoutes implements RFC 3261 §16.4: undo strict routing by the
 // previous hop and remove our own Route entries.
 func (r *Request) preprocessRoutes() {
 	m := r.Out
+	if normaliseRoutes(m) {
+		if f := r.Node.E.RoutesNormalised; f != nil {
+			f(r.Node)
+		}
+	}
 	h := r.Node.E.Hider.Load()
 	if h != nil && r.unhideRequest(h) {
 		r.FromHidden = true
@@ -638,6 +676,17 @@ type Target struct {
 	// peer that takes no connection.
 	Large         *transport.Target
 	LargeListener *transport.Listener
+	// DstAlts are where the request goes next, in order, when Dst does not
+	// answer: the other addresses of the name Dst was resolved from (RFC
+	// 3263 §4.3), as a name's other addresses are when Dst is unset.
+	DstAlts []transport.Target
+	// Vetted says the function chose the next hop itself, as a server it
+	// is configured to send to (an application server an iFC names, the
+	// I-CSCF or S-CSCF it hands requests to), not one the request named:
+	// the egress guard then lets it be on loopback, or at a port of this
+	// node's own address where no SIP listener of the node is, though
+	// never at an address no SIP server has (egress.go).
+	Vetted bool
 }
 
 // UDPLimit is the largest request sent in one datagram when the next hop
@@ -670,6 +719,9 @@ func (r *Request) Forward(t Target) (*Branch, error) {
 	if err != nil {
 		return nil, err
 	}
+	if dsts, err = n.permitted(m, dsts, t); err != nil {
+		return nil, err
+	}
 	if t.CanSend != nil && !t.CanSend() {
 		return nil, ErrCancelled
 	}
@@ -683,7 +735,7 @@ func (r *Request) Forward(t Target) (*Branch, error) {
 		if t.RecordRoute {
 			room += 240
 		}
-		if len(m.Bytes())+room > UDPLimit {
+		if len(m.Bytes())+room > UDPLimit && n.permit(m, *t.Large, false, t.Vetted) {
 			large = true
 			dsts = append([]transport.Target{*t.Large}, dsts...)
 			dst, sock = *t.Large, t.LargeListener
@@ -773,10 +825,12 @@ func (r *Request) Forward(t Target) (*Branch, error) {
 		NoResponse: noResponse, Ringing: ringing,
 		Response: func(_ *txn.ClientTx, resp *sip.Message) {
 			if r.finished.Load() {
-				// A late 2xx (retransmission or another fork) after the
-				// transaction completed: relay it statelessly (RFC 6026).
+				// Nothing reads the request's events any more. A 2xx
+				// repeating the answer this branch sent upstream goes up
+				// again through the server transaction, as RelayLater would
+				// have it; anything else is dropped.
 				if resp.StatusCode/100 == 2 && r.In.Method == sip.MethodInvite {
-					n.E.relayStray(resp)
+					r.repeatAnswer(b, resp)
 				}
 				return
 			}
@@ -811,15 +865,21 @@ func (r *Request) Relay(recordRoute bool) error {
 // ForwardOrFail forwards and replies with an error when that fails.
 func (r *Request) ForwardOrFail(t Target) bool {
 	if _, err := r.Forward(t); err != nil {
-		if errors.Is(err, ErrCancelled) {
-			r.Reply(487, "", nil)
-			return false
-		}
-		r.Node.Log.Debug("forward failed", "method", r.In.Method, "ruri", r.Out.RequestURI, "err", err)
-		r.Reply(503, "Service Unavailable", []sip.Header{{Name: sip.HdrReason, Value: `SIP;cause=503;text="` + errText(err) + `"`}})
+		r.Fail(err)
 		return false
 	}
 	return true
+}
+
+// Fail replies to a request that could not be forwarded, as ForwardOrFail
+// does: 487 when the caller cancelled it, 503 with the reason otherwise.
+func (r *Request) Fail(err error) {
+	if errors.Is(err, ErrCancelled) {
+		r.Reply(487, "", nil)
+		return
+	}
+	r.Node.Log.Debug("forward failed", "method", r.In.Method, "ruri", r.Out.RequestURI, "err", err)
+	r.Reply(503, "Service Unavailable", []sip.Header{{Name: sip.HdrReason, Value: `SIP;cause=503;text="` + errText(err) + `"`}})
 }
 
 func errText(err error) string {
@@ -838,7 +898,8 @@ func (r *Request) retryAlt(b *Branch) bool {
 	alt, rest, spec := b.alts[0], b.alts[1:], b.spec
 	r.mu.Unlock()
 	spec.Dst = &alt
-	spec.Large = nil // the alternative is the datagram the stream replaced
+	spec.DstAlts = nil // the ones left are the new branch's (below)
+	spec.Large = nil   // the alternative is the datagram the stream replaced
 	nb, err := r.Forward(spec)
 	if err != nil {
 		return false
@@ -864,7 +925,7 @@ func (n *Node) nextHop(ctx context.Context, m *sip.Message, t Target) (transport
 // nextHops is nextHop with the other addresses of the name, in order.
 func (n *Node) nextHops(ctx context.Context, m *sip.Message, t Target) ([]transport.Target, error) {
 	if t.Dst != nil {
-		return []transport.Target{*t.Dst}, nil
+		return append([]transport.Target{*t.Dst}, t.DstAlts...), nil
 	}
 	hop := t.NextHop
 	if hop == "" {
@@ -921,7 +982,10 @@ func (r *Request) safetyExpired() {
 	}
 }
 
-// loop delivers branch events until the transaction is complete.
+// loop delivers branch events until the transaction is complete. A panic
+// while handling one (in OnReply or OnFailure, say) ends the request: it
+// is answered 500 if nothing final went upstream, and its branches are
+// cancelled.
 func (r *Request) loop() {
 	defer func() {
 		r.finished.Store(true)
@@ -930,73 +994,82 @@ func (r *Request) loop() {
 			r.mu.Lock()
 			sent := r.sent
 			r.mu.Unlock()
-			func() {
-				defer func() {
-					if p := recover(); p != nil {
-						r.Node.Log.Error("OnDone panic", "panic", p)
-					}
-				}()
-				r.OnDone(sent)
-			}()
+			safe.Run(r.Node.Log, "sip request done", func() { r.OnDone(sent) })
 		}
 		if o := r.Node.E.Observe; o != nil {
 			r.mu.Lock()
 			sent := r.sent
 			r.mu.Unlock()
-			o(r.Node, r, sent)
+			safe.Run(r.Node.Log, "sip observer", func() { o(r.Node, r, sent) })
 		}
 	}()
 	safety := timerwheel.Default.AfterFunc(15*time.Minute, r.safetyExpired)
 	defer safety.Stop()
 	for {
-		r.mu.Lock()
-		for len(r.q) == 0 {
-			if r.completeLocked() {
-				r.mu.Unlock()
-				return
-			}
-			if r.stuck.Load() {
-				// Repeated provisional replies can postpone Timer C past
-				// this safety limit. Finish both hops instead of orphaning
-				// the server transaction. Process queued finals first.
-				cancelled := r.cancelled
-				r.mu.Unlock()
-				r.Node.Log.Warn("request stuck; giving up", "method", r.In.Method, "call_id", r.In.CallID())
-				if cancelled {
-					r.Reply(487, "", nil)
-				} else {
-					r.Reply(408, "", nil)
-				}
-				for _, b := range r.Branches() {
-					if b.CT != nil {
-						b.CT.Cancel()
-					}
-				}
-				return
-			}
-			r.mu.Unlock()
-			<-r.sig
-			r.mu.Lock()
+		ev, more, last := r.next()
+		if last != nil {
+			last()
 		}
-		ev := r.q[0]
-		r.q = r.q[1:]
-		r.mu.Unlock()
-		r.handle(ev)
+		if !more {
+			return
+		}
+		if !safe.Run(r.Node.Log, "sip request event", func() { r.handle(ev) }) {
+			r.abandon()
+			return
+		}
 	}
 }
 
-// completeLocked reports whether the transaction is over: every branch
-// finished and a final response went upstream. When nothing is pending and
-// nothing was sent (the function returned without replying, or every
-// forward failed) it answers with the best branch response or 500.
-func (r *Request) completeLocked() bool {
+// next waits for the next event. When there is none and the request is
+// over it reports false, with what is still to be done (last): the final
+// response upstream if none went, or giving up on a request stuck past the
+// safety limit.
+func (r *Request) next() (ev event, more bool, last func()) {
+	for {
+		ev, more, last, wait := r.take()
+		if !wait {
+			return ev, more, last
+		}
+		<-r.sig
+	}
+}
+
+// take is next without the waiting. Its lock is released by a deferred
+// call: should anything here panic, the transport readers that post
+// events must not find it held.
+func (r *Request) take() (ev event, more bool, last func(), wait bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.q) > 0 {
+		ev = r.q[0]
+		r.q = r.q[1:]
+		return ev, true, nil, false
+	}
+	if over, answer := r.overLocked(); over {
+		return ev, false, answer, false
+	}
+	if r.stuck.Load() {
+		// Repeated provisional replies can postpone Timer C past this
+		// safety limit. Finish both hops instead of orphaning the server
+		// transaction. Queued finals were processed first.
+		cancelled := r.cancelled
+		return ev, false, func() { r.giveUp(cancelled) }, false
+	}
+	return ev, false, nil, true
+}
+
+// overLocked reports whether the transaction is over: every branch
+// finished. If nothing final went upstream (the function returned without
+// replying, or every forward failed) answer sends the best branch
+// response, or 487 or 500.
+func (r *Request) overLocked() (over bool, answer func()) {
 	for _, b := range r.branches {
 		if !b.done {
-			return false
+			return false, nil
 		}
 	}
 	if r.replied >= 200 || r.discarded {
-		return true
+		return true, nil
 	}
 	var best *sip.Message
 	for _, b := range r.branches {
@@ -1005,19 +1078,31 @@ func (r *Request) completeLocked() bool {
 			break
 		}
 	}
-	cancelled := r.cancelled
-	r.mu.Unlock()
 	switch {
-	case cancelled:
-		r.Reply(487, "", nil)
+	case r.cancelled:
+		return true, func() { r.Reply(487, "", nil) }
 	case best != nil:
-		r.Send(best)
-	default:
+		return true, func() { r.Send(best) }
+	}
+	return true, func() {
 		r.Node.Log.Warn("request left unanswered; replying 500", "method", r.In.Method)
 		r.Reply(500, "No Route", nil)
 	}
-	r.mu.Lock()
-	return true
+}
+
+// giveUp ends a request stuck past the safety limit.
+func (r *Request) giveUp(cancelled bool) {
+	r.Node.Log.Warn("request stuck; giving up", "method", r.In.Method, "call_id", r.In.CallID())
+	if cancelled {
+		r.Reply(487, "", nil)
+	} else {
+		r.Reply(408, "", nil)
+	}
+	for _, b := range r.Branches() {
+		if b.CT != nil {
+			b.CT.Cancel()
+		}
+	}
 }
 
 func (r *Request) handle(ev event) {
@@ -1067,30 +1152,10 @@ func (r *Request) handle(ev event) {
 func (r *Request) handleResponse(b *Branch, resp *sip.Message, local bool) {
 	code := resp.StatusCode
 	invite := r.In.Method == sip.MethodInvite
-	r.mu.Lock()
-	if b.done && !(code/100 == 2 && invite) {
-		r.mu.Unlock()
+	retrans2xx, ok := r.settle(b, resp, local)
+	if !ok {
 		return
 	}
-	retrans2xx := b.done && code/100 == 2
-	// Every response carries our Via on top: received ones from the next
-	// hop, local ones (408/503) because they are built from our request.
-	// The message is ours alone, so strip it in place.
-	if ov := r.Node.E.Overload.Load(); ov != nil && !local && ov.feedback(r.Node, b.Target, resp) {
-		ov.learn(hopKey(b.Target), resp) // what the next hop asks of us, in our Via
-	}
-	resp.PopFirst(sip.HdrVia)
-	if b.hide && !local {
-		if h := r.Node.E.Hider.Load(); h != nil {
-			r.unhideResponse(h, resp)
-		}
-	}
-	if code >= 200 && !b.done {
-		b.done = true
-		b.Final = resp
-		b.Local = local
-	}
-	r.mu.Unlock()
 	if !local && !retrans2xx {
 		if o := r.Node.E.Received; o != nil {
 			o(r.Node, r, resp)
@@ -1126,27 +1191,8 @@ func (r *Request) handleResponse(b *Branch, resp *sip.Message, local bool) {
 					o.CT.Cancel()
 				}
 			}
-			if b.CT != nil && !b.hide && !r.HideUpstream && !r.FromHidden {
-				// A retransmission must have exactly the same public SDP,
-				// identities and route set as the answer already sent.
-				st, onReply := r.ST, r.OnReply
-				answers := map[string]*sip.Message{up.ToTag(): b.accepted}
-				var answersMu sync.Mutex
-				b.CT.RelayLater(func(resp *sip.Message) {
-					answersMu.Lock()
-					defer answersMu.Unlock()
-					tag := resp.ToTag()
-					if accepted := answers[tag]; accepted != nil {
-						_ = st.Respond(accepted.Clone())
-						return
-					}
-					// A distinct To-tag identifies another downstream fork.
-					resp.PopFirst(sip.HdrVia)
-					if onReply == nil || onReply(b, resp) {
-						answers[tag] = resp.Clone()
-						_ = st.Respond(resp)
-					}
-				})
+			if b.CT != nil {
+				b.CT.RelayLater(r.relayLater(b))
 			}
 		}
 		return
@@ -1158,17 +1204,10 @@ func (r *Request) handleResponse(b *Branch, resp *sip.Message, local bool) {
 	if r.Replied() >= 200 {
 		return
 	}
-	r.mu.Lock()
-	for _, o := range r.branches {
-		if !o.done {
-			r.mu.Unlock()
-			return
-		}
+	best, cancelled, nBranches, failed := r.allFailed()
+	if !failed {
+		return
 	}
-	best := r.bestLocked()
-	cancelled := r.cancelled
-	nBranches := len(r.branches)
-	r.mu.Unlock()
 	if !cancelled && r.OnFailure != nil && r.OnFailure(best) {
 		r.mu.Lock()
 		more := len(r.branches) > nBranches || r.replied >= 200
@@ -1182,6 +1221,51 @@ func (r *Request) handleResponse(b *Branch, resp *sip.Message, local bool) {
 		return
 	}
 	r.Send(best)
+}
+
+// settle records a response on its branch. Every response carries our Via
+// on top: received ones from the next hop, local ones (408/503) because
+// they are built from our request. The message is ours alone, so it is
+// stripped in place, and what topology hiding removed is restored. It
+// reports whether the response is a 2xx repeated on a finished branch, and
+// false for a response to ignore.
+func (r *Request) settle(b *Branch, resp *sip.Message, local bool) (retrans2xx, ok bool) {
+	code := resp.StatusCode
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if b.done && !(code/100 == 2 && r.In.Method == sip.MethodInvite) {
+		return false, false
+	}
+	retrans2xx = b.done && code/100 == 2
+	if ov := r.Node.E.Overload.Load(); ov != nil && !local && ov.feedback(r.Node, b.Target, resp) {
+		ov.learn(hopKey(b.Target), resp) // what the next hop asks of us, in our Via
+	}
+	resp.PopFirst(sip.HdrVia)
+	if b.hide && !local {
+		if h := r.Node.E.Hider.Load(); h != nil {
+			r.unhideResponse(h, resp)
+		}
+	}
+	if code >= 200 && !b.done {
+		b.done = true
+		b.Final = resp
+		b.Local = local
+	}
+	return retrans2xx, true
+}
+
+// allFailed reports, once every branch has its final response, the best
+// of them (none being a 2xx), whether the caller cancelled, and how many
+// branches there were.
+func (r *Request) allFailed() (best *sip.Message, cancelled bool, n int, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, o := range r.branches {
+		if !o.done {
+			return nil, false, 0, false
+		}
+	}
+	return r.bestLocked(), r.cancelled, len(r.branches), true
 }
 
 // bestLocked picks the response to forward (RFC 3261 §16.7 step 6).
@@ -1251,6 +1335,7 @@ type Ack struct {
 
 // HandleAck implements txn.RequestHandler.
 func (n *Node) HandleAck(m *sip.Message) {
+	defer safe.Recover(n.Log, "sip ACK")
 	a := &Ack{Node: n, In: m, Out: m.Clone()}
 	if mf := m.MaxForwards(); mf == 0 {
 		return
@@ -1260,11 +1345,6 @@ func (n *Node) HandleAck(m *sip.Message) {
 	r := &Request{Node: n, Out: a.Out}
 	r.preprocessRoutes()
 	a.PoppedRoutes, a.hideOut = r.PoppedRoutes, r.HideOut
-	defer func() {
-		if p := recover(); p != nil {
-			n.Log.Error("ACK handler panic", "panic", p)
-		}
-	}()
 	n.Fn.OnAck(a)
 }
 
@@ -1288,10 +1368,14 @@ func (a *Ack) Forward(t Target) error {
 	for i := len(t.Routes) - 1; i >= 0; i-- {
 		m.Prepend(sip.HdrRoute, t.Routes[i])
 	}
-	dst, err := a.Node.nextHop(context.Background(), m, t)
+	dsts, err := a.Node.nextHops(context.Background(), m, t)
 	if err != nil {
 		return err
 	}
+	if dsts, err = a.Node.permitted(m, dsts, t); err != nil {
+		return err
+	}
+	dst := dsts[0]
 	sock := a.Node.sourceListener(t, dst)
 	if sock == nil {
 		return transport.ErrNoListener
@@ -1318,62 +1402,70 @@ func shortHash(s string) string {
 	return strconv.FormatUint(h, 36)
 }
 
-// ---------------------------------------------------------------- stray
+// ---------------------------------------------------------------- late 2xx
 
-// relayStray forwards a response that matches no transaction (a 2xx
-// retransmission after our transaction ended) to the next Via.
-func (e *Engine) relayStray(m *sip.Message) {
-	via, ok := m.TopVia()
-	if !ok {
+// lateSends bounds the goroutines that handle 2xx responses arriving after
+// a branch's first: beyond it they are dropped, and the answerer, which
+// repeats its 2xx until it is acknowledged, sends them again.
+var lateSends = make(chan struct{}, 1024)
+
+// detach runs f on a pooled goroutine if one of lateSends is free.
+func detach(f func()) {
+	select {
+	case lateSends <- struct{}{}:
+	default:
 		return
 	}
-	e.mu.RLock()
-	nodes := e.nodes
-	e.mu.RUnlock()
-	var sock *transport.Listener
-	for _, n := range nodes {
-		for _, l := range n.Listeners() {
-			if sip.EqualHost(l.Host(), via.Host) && l.Port() == via.PortOrDefault() {
-				sock = l
-			}
-		}
-	}
-	if sock == nil || m.StatusCode/100 != 2 {
-		return
-	}
-	up := m.Clone()
-	up.PopFirst(sip.HdrVia)
-	next, ok := up.TopVia()
-	if !ok {
-		return
-	}
-	host := next.HostAddrStr()
-	if rcv, ok := next.Param("received"); ok && rcv != "" {
-		host = rcv
-	}
-	port := next.PortOrDefault()
-	if rp, ok := next.Param("rport"); ok && rp != "" {
-		if p, err := strconv.Atoi(rp); err == nil {
-			port = p
-		}
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return
-	}
-	dst := transport.Target{Proto: next.Transport, Addr: netip.AddrPortFrom(ip, uint16(port))}
-	if out := transport.SelectListener(sockSet(nodes), dst.Proto, ip); out != nil {
-		sock = out
-	}
-	_, _ = e.TM.Send(sock, up, dst)
+	gopool.Default.Go(func() {
+		defer func() { <-lateSends }()
+		f()
+	})
 }
 
-func sockSet(nodes []*Node) []*transport.Listener {
-	var out []*transport.Listener
-	for _, n := range nodes {
-		out = append(out, n.Listeners()...)
+// relayLater returns the handler for the 2xx responses that reach branch b
+// once its first 2xx went upstream (RFC 6026 §7.2: they are passed to the
+// proxy, which forwards them through the server transaction, now in the
+// Accepted state). A retransmission goes up exactly as the answer already
+// sent, with the same public SDP, identities and route set; another fork's
+// answer (a new To tag) is processed like the first. The handler is called
+// on the transport reader that received the response, which must not wait
+// on the network, so the work is done elsewhere.
+func (r *Request) relayLater(b *Branch) func(*sip.Message) {
+	answers := map[string]*sip.Message{b.accepted.ToTag(): b.accepted}
+	onReply := r.OnReply
+	var mu sync.Mutex
+	return func(resp *sip.Message) {
+		detach(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			tag := resp.ToTag()
+			if accepted := answers[tag]; accepted != nil {
+				_ = r.ST.Respond(accepted.Clone())
+				return
+			}
+			resp.PopFirst(sip.HdrVia)
+			if b.hide {
+				if h := r.Node.E.Hider.Load(); h != nil {
+					r.unhideResponse(h, resp)
+				}
+			}
+			if onReply == nil || onReply(b, resp) {
+				r.Send(resp)
+				answers[tag] = resp.Clone()
+			}
+		})
 	}
-	return out
+}
+
+// repeatAnswer sends a retransmitted 2xx of branch b upstream again as the
+// answer b sent. It is for a branch without RelayLater, once the request
+// loop has finished; b.accepted was set before the loop finished.
+func (r *Request) repeatAnswer(b *Branch, resp *sip.Message) {
+	accepted := b.accepted
+	if accepted == nil || accepted.ToTag() != resp.ToTag() {
+		return
+	}
+	detach(func() { _ = r.ST.Respond(accepted.Clone()) })
 }
 
 // ---------------------------------------------------------------- UAC
@@ -1392,9 +1484,25 @@ func NewRequest(method, ruri, from, to, callID string, cseq int) *sip.Message {
 
 // SendRequest sends a locally originated request from this node and waits
 // for its final response. The request's Route set (if any) decides the next
-// hop, otherwise the Request-URI, unless nextHop is given.
+// hop, otherwise the Request-URI, unless nextHop is given. Those can be
+// another party's (a reg-event NOTIFY goes to the Contact and the route
+// set of the SUBSCRIBE), so the egress guard holds the destination to
+// every rule, as NextHop does (ErrRefused).
 func (n *Node) SendRequest(ctx context.Context, m *sip.Message, nextHop string, timeout time.Duration) (*sip.Message, error) {
-	dst, err := n.nextHop(ctx, m, Target{NextHop: nextHop})
+	return n.sendRequest(ctx, m, Target{NextHop: nextHop}, timeout)
+}
+
+// SendRequestVetted is SendRequest for a request to a server the function
+// is configured to send to (Target.Vetted): an application server an iFC
+// names, a trunk, the S-CSCF of a registration's Service-Route. That
+// server may be on loopback, or at a port of this node's own address, but
+// never at an address no SIP server has.
+func (n *Node) SendRequestVetted(ctx context.Context, m *sip.Message, nextHop string, timeout time.Duration) (*sip.Message, error) {
+	return n.sendRequest(ctx, m, Target{NextHop: nextHop, Vetted: true}, timeout)
+}
+
+func (n *Node) sendRequest(ctx context.Context, m *sip.Message, t Target, timeout time.Duration) (*sip.Message, error) {
+	dst, err := n.NextHopTo(ctx, m, t)
 	if err != nil {
 		return nil, err
 	}
@@ -1402,9 +1510,39 @@ func (n *Node) SendRequest(ctx context.Context, m *sip.Message, nextHop string, 
 }
 
 // NextHop resolves where a request this node originates goes: its top
-// Route, otherwise its Request-URI (RFC 3261 §8.1.2, RFC 3263).
+// Route, otherwise its Request-URI (RFC 3261 §8.1.2, RFC 3263). Those are
+// often another party's (a route set and a remote target learnt in a
+// dialog), so the egress guard holds the destination to every rule, as it
+// does a relayed request's (ErrRefused).
 func (n *Node) NextHop(ctx context.Context, m *sip.Message) (transport.Target, error) {
-	return n.nextHop(ctx, m, Target{})
+	return n.NextHopTo(ctx, m, Target{})
+}
+
+// NextHopTo is NextHop for a request sent as t says: through t.NextHop,
+// over t.Proto, or to t.Dst when set, and to a server t marks Vetted (one
+// the function is configured to use) on loopback or at a port of this
+// node's own address as well.
+func (n *Node) NextHopTo(ctx context.Context, m *sip.Message, t Target) (transport.Target, error) {
+	dsts, err := n.NextHops(ctx, m, t)
+	if err != nil {
+		return transport.Target{}, err
+	}
+	return dsts[0], nil
+}
+
+// NextHops lists, in order, where Forward would send a request as t says:
+// the destinations its next hop resolves to, less those the egress guard
+// refuses (counted, ErrRefused when none is left). Like Forward it
+// rewrites m for a next hop that is a strict router (RFC 3261 §16.6 step
+// 6). A function that checks where a request goes before it forwards
+// pins those it keeps (Target.Dst and DstAlts), so they are not resolved
+// and counted again.
+func (n *Node) NextHops(ctx context.Context, m *sip.Message, t Target) ([]transport.Target, error) {
+	dsts, err := n.nextHops(ctx, m, t)
+	if err != nil {
+		return nil, err
+	}
+	return n.permitted(m, dsts, t)
 }
 
 // SendRequestTo sends a locally originated request to a resolved target.
@@ -1413,10 +1551,17 @@ func (n *Node) SendRequestTo(m *sip.Message, dst transport.Target, timeout time.
 }
 
 // SendRequestVia sends a locally originated request from a given listener
-// (a P-CSCF's protected client port, say).
+// (a P-CSCF's protected client port, say). The target is one NextHop or
+// NextHopTo resolved, which the egress guard has checked as the function
+// asked, or one the function checked itself (the flow a handset
+// registered over): it is held only to the rule nothing waives, that no
+// request goes to an address no SIP server has (ErrRefused).
 func (n *Node) SendRequestVia(m *sip.Message, sock *transport.Listener, dst transport.Target, timeout time.Duration) (*sip.Message, error) {
 	if sock == nil {
 		return nil, transport.ErrNoListener
+	}
+	if !n.permit(m, dst, false, true) {
+		return nil, ErrRefused
 	}
 	branch := sip.NewBranch()
 	m.Prepend(sip.HdrVia, sip.FormatVia(dst.Proto, sock.Host(), sock.Port(), branch, true))

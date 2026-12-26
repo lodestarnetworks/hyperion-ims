@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
@@ -23,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/app"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
@@ -50,6 +53,14 @@ type Server struct {
 	cfgMu    sync.Mutex             // serialises configuration changes
 	failures map[string][]time.Time // console sign-in failures by address
 	handler  http.Handler           // the routes (requests forwarded by other nodes run here)
+	routes   []route                // the API routes and the key scopes that may call them
+	live     liveness               // the last liveness check (health.go)
+}
+
+// route is an API route and the scopes, besides admin, that may call it.
+type route struct {
+	pattern string
+	scopes  []string
 }
 
 type session struct {
@@ -67,6 +78,13 @@ func New(a *app.App, configPath string, log *slog.Logger) *Server {
 	// stored hash, so an operator can always reset access.
 	if sec.AdminPassword != "" {
 		s.hash = hashPassword(sec.AdminPassword, s.salt)
+		// From here on the running configuration holds the hash only:
+		// every change carries the security settings forward, and nothing
+		// that shows, saves or shares the configuration should find the
+		// password itself.
+		c := *a.Env.Cfg()
+		c.Security.AdminPassword, c.Security.PasswordHash = "", s.hash
+		a.Env.SetConfig(&c)
 	} else if sec.PasswordHash != "" {
 		s.hash = sec.PasswordHash
 	}
@@ -109,7 +127,7 @@ func checkPassword(pw, stored string) bool {
 // /metrics, /healthz and /readyz (http.metrics_listen).
 func (s *Server) MetricsHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok\n") })
+	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /metrics", s.metrics)
 	return mux
@@ -117,16 +135,23 @@ func (s *Server) MetricsHandler() http.Handler {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok\n") })
+	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /metrics", s.metrics)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.logout)
-	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
-	api("GET /api/v1/auth/me", s.me)
-	api("GET /api/v1/system", s.system)
-	api("GET /api/v1/overview", s.overview)
-	api("GET /api/v1/checks", s.checks)
+	// Each route names the API key scopes that may call it besides admin,
+	// which may call every route; a route that names none is for
+	// administrators only (keyAllows).
+	api := func(pattern string, h http.HandlerFunc, scopes ...string) {
+		s.routes = append(s.routes, route{pattern, scopes})
+		mux.Handle(pattern, s.auth(h, scopes))
+	}
+	everyKey := []string{scopeRead, scopeAccounts, scopeServices, scopeContent, scopeTrace}
+	api("GET /api/v1/auth/me", s.me, everyKey...)
+	api("GET /api/v1/system", s.system, scopeRead)
+	api("GET /api/v1/overview", s.overview, scopeRead)
+	api("GET /api/v1/checks", s.checks, scopeRead)
 	api("GET /api/v1/config", s.getConfig)
 	api("PUT /api/v1/config", s.putConfig)
 	api("POST /api/v1/config/validate", s.validateConfig)
@@ -135,58 +160,60 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/v1/config/versions", s.versions)
 	api("GET /api/v1/config/versions/{id}", s.version)
 	api("POST /api/v1/config/versions/{id}/restore", s.restore)
-	api("GET /api/v1/registrations", s.registrations)
-	api("GET /api/v1/registrations/{impu}", s.registration)
+	api("GET /api/v1/registrations", s.registrations, scopeRead)
+	api("GET /api/v1/registrations/{impu}", s.registration, scopeRead)
 	api("DELETE /api/v1/registrations/{impu}", s.deregister)
-	api("GET /api/v1/pcscf/ues", s.ues)
+	api("GET /api/v1/pcscf/ues", s.ues, scopeRead)
 	api("POST /api/v1/pcscf/ues/check", s.checkUE)
 	api("POST /api/v1/pcscf/ues/bearer", s.checkBearer)
-	api("GET /api/v1/calls", s.liveCalls)
+	api("GET /api/v1/calls", s.liveCalls, scopeRead)
 	api("POST /api/v1/calls/end", s.endCall)
 	api("POST /api/v1/calls/record", s.recordCall)
-	api("GET /api/v1/recordings", s.recording)
-	api("GET /api/v1/cdrs", s.cdrs)
-	api("GET /api/v1/trunks", s.trunks)
+	api("GET /api/v1/recordings", s.recording, scopeContent)
+	api("GET /api/v1/cdrs", s.cdrs, scopeRead)
+	api("GET /api/v1/trunks", s.trunks, scopeRead)
 	api("POST /api/v1/routing/test", s.routeTest)
-	api("GET /api/v1/diameter/peers", s.peers)
-	api("GET /api/v1/transport", s.transport)
-	api("GET /api/v1/media", s.media)
-	api("GET /api/v1/codecs", s.codecs)
-	api("GET /api/v1/trace", s.trace)
-	api("GET /api/v1/trace/stream", s.traceStream)
-	api("GET /api/v1/events", s.events)
-	api("GET /api/v1/events/stream", s.eventStream)
-	api("GET /api/v1/accounts", s.accountList)
-	api("PUT /api/v1/accounts/{user}", s.accountPut)
-	api("DELETE /api/v1/accounts/{user}", s.accountDelete)
-	api("POST /api/v1/accounts/import", s.accountImport)
-	api("GET /api/v1/accounts/sync", s.accountSyncStatus)
-	api("POST /api/v1/accounts", s.accountCreate)
-	api("GET /api/v1/accounts/settings", s.accountSettings)
-	api("GET /api/v1/security/bans", s.listBans)
+	api("GET /api/v1/diameter/peers", s.peers, scopeRead)
+	api("GET /api/v1/transport", s.transport, scopeRead)
+	api("GET /api/v1/media", s.media, scopeRead)
+	api("GET /api/v1/codecs", s.codecs, scopeRead)
+	api("GET /api/v1/trace", s.trace, scopeTrace)
+	api("GET /api/v1/trace/stream", s.traceStream, scopeTrace)
+	api("GET /api/v1/events", s.events, scopeRead)
+	api("GET /api/v1/events/stream", s.eventStream, scopeRead)
+	api("GET /api/v1/accounts", s.accountList, scopeRead, scopeAccounts)
+	api("PUT /api/v1/accounts/{user}", s.accountPut, scopeAccounts)
+	api("DELETE /api/v1/accounts/{user}", s.accountDelete, scopeAccounts)
+	api("POST /api/v1/accounts/import", s.accountImport, scopeAccounts)
+	api("GET /api/v1/accounts/sync", s.accountSyncStatus, scopeRead, scopeAccounts)
+	api("POST /api/v1/accounts", s.accountCreate, scopeAccounts)
+	api("GET /api/v1/accounts/settings", s.accountSettings, scopeRead, scopeAccounts)
+	api("GET /api/v1/security/bans", s.listBans, scopeRead)
 	api("DELETE /api/v1/security/bans/{ip}", s.unban)
 	api("GET /api/v1/apikeys", s.listKeys)
 	api("POST /api/v1/apikeys", s.createKey)
+	api("PATCH /api/v1/apikeys/{name}", s.rescopeKey)
 	api("DELETE /api/v1/apikeys/{name}", s.deleteKey)
-	api("POST /api/v1/accounts/sync", s.accountSync)
-	api("GET /api/v1/tas", s.tasStatus)
-	api("GET /api/v1/tas/subscribers", s.tasSubscribers)
-	api("GET /api/v1/tas/subscribers/{id}", s.tasSubscriber)
-	api("PUT /api/v1/tas/subscribers/{id}", s.tasSetSubscriber)
-	api("DELETE /api/v1/tas/subscribers/{id}", s.tasResetSubscriber)
-	api("GET /api/v1/tas/subscribers/{id}/voicemail/{msg}", s.tasMessageAudio)
-	api("DELETE /api/v1/tas/subscribers/{id}/voicemail/{msg}", s.tasDeleteMessage)
-	api("POST /api/v1/tas/voicemail/import", s.tasImportFreeSWITCH)
-	api("GET /api/v1/tas/call-completion", s.tasCallCompletion)
+	api("POST /api/v1/accounts/sync", s.accountSync, scopeAccounts)
+	api("GET /api/v1/tas", s.tasStatus, scopeRead, scopeServices)
+	api("GET /api/v1/tas/subscribers", s.tasSubscribers, scopeRead, scopeServices)
+	api("GET /api/v1/tas/subscribers/{id}", s.tasSubscriber, scopeRead, scopeServices)
+	api("PUT /api/v1/tas/subscribers/{id}", s.tasSetSubscriber, scopeServices)
+	api("DELETE /api/v1/tas/subscribers/{id}", s.tasResetSubscriber, scopeServices)
+	api("GET /api/v1/tas/subscribers/{id}/voicemail/{msg}", s.tasMessageAudio, scopeServices, scopeContent)
+	api("DELETE /api/v1/tas/subscribers/{id}/voicemail/{msg}", s.tasDeleteMessage, scopeServices)
+	api("POST /api/v1/tas/voicemail/import", s.tasImportFreeSWITCH, scopeServices)
+	api("GET /api/v1/tas/call-completion", s.tasCallCompletion, scopeRead, scopeServices)
 	api("GET /api/v1/tas/mcid", s.tasMCID)
-	api("GET /api/v1/tas/subscribers/{id}/faxes/{fax}", s.tasFaxDocument)
-	api("DELETE /api/v1/tas/subscribers/{id}/faxes/{fax}", s.tasDeleteFax)
-	api("POST /api/v1/tas/subscribers/{id}/faxes", s.tasSendFax)
-	api("DELETE /api/v1/tas/call-completion/{id}", s.tasCancelCallCompletion)
-	api("GET /api/v1/sms", s.smsStatus)
-	api("GET /api/v1/turn", s.turnStatus)
+	api("GET /api/v1/tas/subscribers/{id}/faxes/{fax}", s.tasFaxDocument, scopeServices, scopeContent)
+	api("POST /api/v1/tas/subscribers/{id}/faxes/{fax}/read", s.tasFaxRead, scopeServices)
+	api("DELETE /api/v1/tas/subscribers/{id}/faxes/{fax}", s.tasDeleteFax, scopeServices)
+	api("POST /api/v1/tas/subscribers/{id}/faxes", s.tasSendFax, scopeServices)
+	api("DELETE /api/v1/tas/call-completion/{id}", s.tasCancelCallCompletion, scopeServices)
+	api("GET /api/v1/sms", s.smsStatus, scopeRead)
+	api("GET /api/v1/turn", s.turnStatus, scopeRead)
 	api("POST /api/v1/turn/credentials", s.turnCredentials)
-	api("GET /api/v1/cluster", s.clusterStatus)
+	api("GET /api/v1/cluster", s.clusterStatus, scopeRead)
 	api("POST /api/v1/cluster/tokens", s.clusterToken)
 	api("DELETE /api/v1/cluster/members/{name}", s.clusterForget)
 	api("POST /api/v1/cluster/members/{name}/revoke", s.clusterRevoke)
@@ -302,10 +329,16 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 
 type ctxKey struct{}
 
-func (s *Server) auth(h http.HandlerFunc) http.Handler {
+func (s *Server) auth(h http.HandlerFunc, scopes []string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Another node of the cluster authorised this request.
+		// Another node of the cluster authorised this request. When it
+		// came with an API key, the key's scopes come along and are held
+		// to this node's routes too.
 		if u, ok := r.Context().Value(forwardedCtx{}).(string); ok {
+			if ks, ok := r.Context().Value(scopesCtx{}).([]string); ok && !keyAllows(ks, scopes) {
+				fail(w, 403, fmt.Errorf("%s may not do this (scopes: %s)", u, strings.Join(ks, ", ")))
+				return
+			}
 			h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)))
 			return
 		}
@@ -316,11 +349,12 @@ func (s *Server) auth(h http.HandlerFunc) http.Handler {
 				fail(w, 401, errors.New("unknown API key"))
 				return
 			}
-			if !keyAllows(key, r) {
+			if !keyAllows(key.Scopes, scopes) {
 				fail(w, 403, fmt.Errorf("the API key %q may not do this (scopes: %s)", key.Name, strings.Join(key.Scopes, ", ")))
 				return
 			}
-			s.dispatch(h, w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, "key:"+key.Name)))
+			ctx := context.WithValue(context.WithValue(r.Context(), ctxKey{}, "key:"+key.Name), scopesCtx{}, key.Scopes)
+			s.dispatch(h, w, r.WithContext(ctx))
 			return
 		}
 		c, err := r.Cookie(cookieName)
@@ -353,28 +387,35 @@ func userOf(r *http.Request) string {
 }
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	if ks, ok := keyScopes(r); ok {
+		writeJSON(w, 200, map[string]any{"name": userOf(r), "role": "key", "scopes": ks})
+		return
+	}
 	writeJSON(w, 200, map[string]any{"name": userOf(r), "role": "admin"})
 }
 
 // ---------------------------------------------------------------- system
 
-func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
-	if len(s.App.TM.Listeners()) == 0 {
-		http.Error(w, "no listeners", 503)
-		return
-	}
-	_, _ = io.WriteString(w, "ready\n")
-}
+// metricsWriteTimeout bounds how long a scrape may take to read the page.
+const metricsWriteTimeout = 30 * time.Second
 
+// metrics serves the Prometheus page. It is rendered completely before the
+// first byte goes to the client, so nothing that counts or holds a lock
+// waits for a client that reads slowly or not at all, and the write gives
+// up after metricsWriteTimeout.
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	var page bytes.Buffer
 	a := s.App
-	a.WriteMetrics(w)
+	a.WriteMetrics(&page)
 	nodes := a.DiameterNodes()
-	s.edgeMetrics(w, nodes["pcscf"])
+	s.edgeMetrics(&page, nodes["pcscf"])
 	for fn, n := range nodes {
-		fmt.Fprintf(w, "ims_diameter_open_peers{function=%q} %d\n", fn, n.OpenPeers())
+		fmt.Fprintf(&page, "ims_diameter_open_peers{function=%q} %d\n", fn, n.OpenPeers())
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(metricsWriteTimeout))
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	w.Header().Set("Content-Length", strconv.Itoa(page.Len()))
+	_, _ = w.Write(page.Bytes())
 }
 
 func (s *Server) system(w http.ResponseWriter, r *http.Request) {
@@ -463,38 +504,47 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- configuration
 
-const mask = "********"
-
-func maskConfig(c *config.Config) *config.Config {
-	out := c.Clone()
-	for i := range out.Routing.Trunks {
-		if out.Routing.Trunks[i].Password != "" {
-			out.Routing.Trunks[i].Password = mask
-		}
-	}
-	if out.Accounts.Sync.Password != "" {
-		out.Accounts.Sync.Password = mask
-	}
-	return out
+// The configuration as the API shows it has every credential masked
+// (app.RedactedVersion) and none of the console password, its hash or the
+// API keys. A change sent back with a credential still masked keeps the
+// running value while the credential is for the same thing
+// (app.RestoreSecrets).
+func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, app.RedactedVersion(s.App.Env.Cfg()))
 }
 
-func unmask(newCfg, cur *config.Config) {
-	if newCfg.Accounts.Sync.Password == mask {
-		newCfg.Accounts.Sync.Password = cur.Accounts.Sync.Password
+// configYAML is the running configuration for the YAML editor: credentials
+// masked, and of the security settings only the administrator's name.
+func configYAML(c *config.Config) ([]byte, error) {
+	var doc yaml.Node
+	if err := doc.Encode(app.RedactedVersion(c)); err != nil {
+		return nil, err
 	}
-	for i := range newCfg.Routing.Trunks {
-		t := &newCfg.Routing.Trunks[i]
-		if t.Password == mask {
-			t.Password = ""
-			if old := cur.Trunk(t.ID); old != nil {
-				t.Password = old.Password
+	for i := 0; i+1 < len(doc.Content); i += 2 {
+		if doc.Content[i].Value != "security" {
+			continue
+		}
+		sec := doc.Content[i+1]
+		var keep []*yaml.Node
+		for j := 0; j+1 < len(sec.Content); j += 2 {
+			if sec.Content[j].Value == "admin_user" {
+				keep = append(keep, sec.Content[j], sec.Content[j+1])
 			}
 		}
+		sec.Content = keep
 	}
+	return yaml.Marshal(&doc)
 }
 
-func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, maskConfig(s.App.Env.Cfg()))
+// decodeFailed answers a configuration that could not be taken: 422 for
+// what the operator has to change, 400 for a request that is not one.
+func decodeFailed(w http.ResponseWriter, err error) {
+	var p config.Problems
+	if errors.As(err, &p) {
+		fail(w, 422, err)
+		return
+	}
+	fail(w, 400, err)
 }
 
 func (s *Server) decodeConfig(r *http.Request) (*config.Config, string, error) {
@@ -511,15 +561,19 @@ func (s *Server) decodeConfig(r *http.Request) (*config.Config, string, error) {
 	}
 	cur := s.App.Env.Cfg()
 	cfg.Security = cur.Security
-	unmask(cfg, cur)
+	// Defaults first, so a field left out compares with the running
+	// value it defaults to when masked credentials are matched.
 	cfg.ApplyDefaults()
+	if err := app.RestoreSecrets(cfg, cur); err != nil {
+		return nil, "", err
+	}
 	return cfg, body.Comment, nil
 }
 
 func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, _, err := s.decodeConfig(r)
 	if err != nil {
-		fail(w, 400, err)
+		decodeFailed(w, err)
 		return
 	}
 	if err := cfg.Validate(); err != nil {
@@ -592,14 +646,18 @@ func (s *Server) applyConfigLocked(w http.ResponseWriter, r *http.Request, cfg *
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, comment, err := s.decodeConfig(r)
 	if err != nil {
-		fail(w, 400, err)
+		decodeFailed(w, err)
 		return
 	}
 	s.applyConfig(w, r, cfg, comment)
 }
 
 func (s *Server) getYAML(w http.ResponseWriter, r *http.Request) {
-	b, _ := maskConfig(s.App.Env.Cfg()).Marshal()
+	b, err := configYAML(s.App.Env.Cfg())
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 	_, _ = w.Write(b)
 }
@@ -617,7 +675,10 @@ func (s *Server) putYAML(w http.ResponseWriter, r *http.Request) {
 	}
 	cur := s.App.Env.Cfg()
 	cfg.Security = cur.Security
-	unmask(cfg, cur)
+	if err := app.RestoreSecrets(cfg, cur); err != nil {
+		fail(w, 422, err)
+		return
+	}
 	s.applyConfig(w, r, cfg, r.URL.Query().Get("comment"))
 }
 
@@ -824,7 +885,7 @@ func (s *Server) trunkList() []trunkView {
 	for _, t := range cfg.Routing.Trunks {
 		v := trunkView{Trunk: t}
 		if v.Password != "" {
-			v.Password = mask
+			v.Password = app.SecretMask
 		}
 		if st := rt.Trunk(t.ID); st != nil {
 			v.Registered, v.Healthy, v.Active, v.Total, v.Failed = st.Registered.Load(), st.Healthy.Load(), st.Active.Load(), st.Total.Load(), st.Failed.Load()

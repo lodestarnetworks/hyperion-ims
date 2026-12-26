@@ -9,6 +9,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -134,7 +135,8 @@ func (t *TAS) aocStart(r *proxy.Request, s served, svc Services, number string) 
 			a.answered = time.Now()
 			t.aoc.put(callID, a)
 			if pc := t.proxied.get(callID + "|" + hop); pc != nil {
-				go t.aocRun(a, pc, callID+"|"+hop)
+				key := callID + "|" + hop
+				safe.Go(t.Log, "tas advice of charge", func() { t.aocRun(a, pc, key) })
 			}
 		}
 		if prev != nil {

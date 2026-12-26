@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -96,7 +97,9 @@ func (d *dialog) timerArm(secs int, weRefresh bool) {
 		return d.seGen == gen
 	}
 	interval := time.Duration(secs) * TimerUnit
-	go func() {
+	// A panic here ends this timer only, logged and counted. One in the
+	// hang-up's end hooks comes once the dialog has ended (finish).
+	safe.Go(d.t.Log, "tas session timer", func() {
 		if !weRefresh {
 			select {
 			case <-d.ended:
@@ -131,5 +134,5 @@ func (d *dialog) timerArm(secs int, weRefresh bool) {
 				return // refused: the session carries on without a timer
 			}
 		}
-	}()
+	})
 }

@@ -5,12 +5,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/md5"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -46,6 +44,11 @@ type UtBackend struct {
 	Vector func(ctx context.Context, impi string) (randAutn, xres, ck, ik []byte, err error)
 	// Identities lists a private identity's public identities.
 	Identities func(impi string) []string
+	// Resync, when set, gets a vector after the handset's USIM found the
+	// sequence number out of range: data is RAND||AUTS, which the MAR
+	// carries for the HSS to resynchronise (TS 33.102 §6.3.5, TS 29.229).
+	// Without it a fresh vector is asked for.
+	Resync func(ctx context.Context, impi string, data []byte) (randAutn, xres, ck, ik []byte, err error)
 }
 
 type bootstrap struct {
@@ -66,20 +69,28 @@ type bsfPending struct {
 type utState struct {
 	mu      sync.Mutex
 	pending map[string]*bsfPending // nonce -> challenge
+	latest  map[string]string      // IMPI -> its latest challenge's nonce
 	btids   map[string]*bootstrap  // B-TID -> keys
 	nonces  map[string]*nafNonce   // NAF challenges and used nonce counts
+	limits  bsfLimits              // vectors asked of the HSS (ut_limits.go)
 }
 
 func (u *utState) init() {
-	u.pending, u.btids, u.nonces = map[string]*bsfPending{}, map[string]*bootstrap{}, map[string]*nafNonce{}
+	u.pending, u.latest, u.btids, u.nonces = map[string]*bsfPending{}, map[string]string{}, map[string]*bootstrap{}, map[string]*nafNonce{}
 }
 
 func (u *utState) sweep(now time.Time) {
+	u.limits.sweep(now)
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for k, v := range u.pending {
 		if now.Sub(v.created) > 2*time.Minute {
 			delete(u.pending, k)
+		}
+	}
+	for impi, n := range u.latest {
+		if u.pending[n] == nil {
+			delete(u.latest, impi)
 		}
 	}
 	for k, v := range u.btids {
@@ -170,9 +181,23 @@ func (t *TAS) bsf(w http.ResponseWriter, r *http.Request) {
 		t.ut.mu.Lock()
 		p := t.ut.pending[nonce]
 		delete(t.ut.pending, nonce)
+		if t.ut.latest[impi] == nonce {
+			delete(t.ut.latest, impi)
+		}
 		t.ut.mu.Unlock()
 		if p == nil || p.impi != impi || p.realm != cred.Get("realm") || time.Since(p.created) > 2*time.Minute {
 			http.Error(w, "unknown nonce", http.StatusUnauthorized)
+			return
+		}
+		if cred.Has("auts") {
+			// The USIM found the sequence number out of range (TS 24.109
+			// §4.5.2): the next challenge comes from a resynchronised HSS.
+			data, err := aka.ResyncData(&cred)
+			if err != nil {
+				http.Error(w, "authentication failed", http.StatusForbidden)
+				return
+			}
+			t.bsfChallenge(w, r, cred.Get("realm"), impi, data)
 			return
 		}
 		password := aka.Password("AKAv1-MD5", p.xres, p.ik, p.ck)
@@ -195,23 +220,61 @@ func (t *TAS) bsf(w http.ResponseWriter, r *http.Request) {
 		t.Emit("tas.ut", "tas", impi, "GBA bootstrapped", nil)
 		return
 	}
+	t.bsfChallenge(w, r, cred.Get("realm"), impi, nil)
+}
+
+// bsfChallenge answers a bootstrapping request with an AKA challenge, the
+// one the IMPI was given less than bsfReuse ago if it is still unanswered
+// (ut_limits.go). resync is RAND||AUTS after a synchronisation failure.
+func (t *TAS) bsfChallenge(w http.ResponseWriter, r *http.Request, realm, impi string, resync []byte) {
+	challenge := func(nonce string) {
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Digest realm="%s", nonce="%s", algorithm=AKAv1-MD5, qop="auth-int"`, realm, nonce))
+		http.Error(w, "bootstrap", http.StatusUnauthorized)
+	}
+	now := time.Now()
+	if resync == nil {
+		t.ut.mu.Lock()
+		n := t.ut.latest[impi]
+		p := t.ut.pending[n]
+		t.ut.mu.Unlock()
+		if p != nil && p.realm == realm && now.Sub(p.created) < bsfReuse {
+			challenge(n)
+			return
+		}
+	}
 	if t.UtBackend.Vector == nil {
 		http.Error(w, "no HSS", http.StatusServiceUnavailable)
 		return
 	}
+	done, ok := t.ut.limits.admit(clientSource(r, t.utTrustedProxies()), impi, now)
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "bootstrapping busy", http.StatusServiceUnavailable)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	ra, xres, ck, ik, err := t.UtBackend.Vector(ctx, impi)
+	var ra, xres, ck, ik []byte
+	var err error
+	if resync != nil && t.UtBackend.Resync != nil {
+		ra, xres, ck, ik, err = t.UtBackend.Resync(ctx, impi, resync)
+	} else {
+		ra, xres, ck, ik, err = t.UtBackend.Vector(ctx, impi)
+	}
+	done()
 	if err != nil || len(ra) < 32 || len(xres) == 0 || len(ck) != 16 || len(ik) != 16 {
-		http.Error(w, "unknown user", http.StatusForbidden)
-		return
+		// An identity the HSS does not give a vector for is challenged as
+		// any other, with a RAND and AUTN no USIM accepts, so the answer
+		// does not tell which private identities exist.
+		t.Log.Debug("GBA bootstrapping without a vector", "impi", impi, "err", err)
+		ra, xres, ck, ik = randomBytes(32), randomBytes(16), randomBytes(16), randomBytes(16)
 	}
 	n := aka.Nonce(ra)
 	t.ut.mu.Lock()
-	t.ut.pending[n] = &bsfPending{realm: cred.Get("realm"), impi: impi, xres: xres, ck: ck, ik: ik, rand: append([]byte(nil), ra[:16]...), created: time.Now()}
+	t.ut.pending[n] = &bsfPending{realm: realm, impi: impi, xres: xres, ck: ck, ik: ik, rand: append([]byte(nil), ra[:16]...), created: now}
+	t.ut.latest[impi] = n
 	t.ut.mu.Unlock()
-	w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Digest realm="%s", nonce="%s", algorithm=AKAv1-MD5, qop="auth-int"`, cred.Get("realm"), n))
-	http.Error(w, "bootstrap", http.StatusUnauthorized)
+	challenge(n)
 }
 
 // nafAuth authenticates an XCAP request with GBA digest and returns the
@@ -224,18 +287,14 @@ func (t *TAS) nafAuth(w http.ResponseWriter, r *http.Request, body []byte) (stri
 		http.Error(w, "unsupported NAF security protocol", http.StatusForbidden)
 		return "", nil, ""
 	}
+	now := time.Now()
 	challenge := func(stale bool) {
 		algorithms, qop := []string{"MD5"}, "auth-int"
 		if r.TLS != nil {
 			algorithms, qop = []string{"SHA-256", "MD5"}, "auth,auth-int"
 		}
 		for _, alg := range algorithms {
-			var b [16]byte
-			_, _ = rand.Read(b[:])
-			nonce := hex.EncodeToString(b[:])
-			t.ut.mu.Lock()
-			t.ut.nonces[nonce] = &nafNonce{issued: time.Now(), protocol: protocol, algorithm: alg}
-			t.ut.mu.Unlock()
+			nonce := newNAFNonce(now, alg, protocol)
 			v := fmt.Sprintf(`Digest realm="%s", nonce="%s", qop="%s", algorithm=%s`, realm, nonce, qop, alg)
 			if stale {
 				v += ", stale=true"
@@ -249,14 +308,19 @@ func (t *TAS) nafAuth(w http.ResponseWriter, r *http.Request, body []byte) (stri
 		challenge(false)
 		return "", nil, ""
 	}
-	t.ut.mu.Lock()
-	n := t.ut.nonces[cred.Get("nonce")]
-	b := t.ut.btids[cred.Get("username")]
-	t.ut.mu.Unlock()
-	if n == nil || n.protocol != protocol || time.Since(n.issued) > 5*time.Minute {
+	alg := nafAlgorithm(cred.Get("algorithm"))
+	if alg == "" {
+		http.Error(w, "authentication failed", http.StatusForbidden)
+		return "", nil, ""
+	}
+	issued, fresh := openNAFNonce(cred.Get("nonce"), now, alg, protocol)
+	if !fresh {
 		challenge(true)
 		return "", nil, ""
 	}
+	t.ut.mu.Lock()
+	b := t.ut.btids[cred.Get("username")]
+	t.ut.mu.Unlock()
 	if b == nil || time.Now().After(b.expires) {
 		// Unknown or expired B-TID: the handset bootstraps again (TS 24.109
 		// §5.3.2).
@@ -265,19 +329,20 @@ func (t *TAS) nafAuth(w http.ResponseWriter, r *http.Request, body []byte) (stri
 	}
 	password := base64.StdEncoding.EncodeToString(ksNAFProtocol(b.ks, b.rand, b.impi, cfg.NAFHost, protocol))
 	nc, good := utDigestCount(r, &cred)
-	alg := cred.Get("algorithm")
-	if alg == "" {
-		alg = "MD5"
-	}
-	ha1 := sip.DigestHA1(sip.DigestHash(n.algorithm), cred.Get("username"), realm, password)
-	if !good || !strings.EqualFold(alg, n.algorithm) ||
-		!aka.Verify(&cred, r.Method, body, n.algorithm, "", ha1) {
+	ha1 := sip.DigestHA1(sip.DigestHash(alg), cred.Get("username"), realm, password)
+	if !good || !aka.Verify(&cred, r.Method, body, alg, "", ha1) {
 		http.Error(w, "authentication failed", http.StatusForbidden)
 		return "", nil, ""
 	}
 	t.ut.mu.Lock()
-	accepted := n.accept(cred.Get("username"), nc)
+	n := t.ut.nonceCount(cred.Get("nonce"), issued, now)
+	accepted := n != nil && n.accept(cred.Get("username"), nc)
 	t.ut.mu.Unlock()
+	if n == nil {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "Ut busy", http.StatusServiceUnavailable)
+		return "", nil, ""
+	}
 	if !accepted {
 		challenge(true)
 		return "", nil, ""
@@ -718,33 +783,45 @@ func applyService(t *TAS, s *Services, el *xnode) error {
 		if set == nil {
 			return nil
 		}
+		// Only the subscriber's own barring (TS 24.611): the operator's
+		// (Barring.Operator) is not in the document. Incoming rules set
+		// incoming barring and outgoing rules outgoing barring; an active
+		// rule this server cannot carry out is refused rather than
+		// ignored, so the handset does not show barring that is not there.
+		incoming := el.name == "incoming-communication-barring"
 		for _, r := range set.kids {
-			on, kind := active, ""
+			on := active
+			var kinds []string
 			if c := r.find("conditions"); c != nil {
 				for _, k := range c.kids {
 					switch k.name {
 					case "rule-deactivated":
 						on = false
+					case "media":
+						// Every call is barred alike, whatever its media.
 					default:
-						kind = k.name
+						kinds = append(kinds, k.name)
 					}
 				}
 			}
 			if a := r.find("actions/allow"); a != nil && strings.TrimSpace(a.text) == "true" {
 				on = false
 			}
+			kind := strings.Join(kinds, "+")
 			b := &s.Barring
 			switch {
-			case el.name == "incoming-communication-barring" && kind == "anonymous":
+			case incoming && kind == "anonymous":
 				b.Anonymous = on
-			case el.name == "incoming-communication-barring" && (kind == "" || kind == "media"):
+			case incoming && kind == "":
 				b.AllIncoming = on
-			case kind == "international":
+			case !incoming && kind == "international":
 				b.International = on
-			case kind == "international-exHC":
+			case !incoming && kind == "international-exHC":
 				b.InternationalHome = on
-			case kind == "" || kind == "media":
+			case !incoming && kind == "":
 				b.AllOutgoing = on
+			case on:
+				return fmt.Errorf("%s: barring on condition %q is not supported", el.name, kind)
 			}
 		}
 	}

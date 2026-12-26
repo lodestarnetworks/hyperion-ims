@@ -17,8 +17,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +32,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/video"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -83,6 +87,10 @@ type SDP struct {
 	// Reoffer stages an in-dialog offer and its answers until the final response.
 	Reoffer *Reoffer
 	Body    []byte
+	// Signal is where the party that sent this SDP signals from, when
+	// known: a phone behind NAT sends its media from that address too,
+	// whatever its SDP says, and the relay takes it from there.
+	Signal netip.Addr
 }
 
 // Anchor rewrites SDP so media flows through a relay.
@@ -160,6 +168,79 @@ type SessionInfo struct {
 // ErrNoPorts is returned when the port range is exhausted.
 var ErrNoPorts = errors.New("media: no free relay ports")
 
+// ErrTooManyStreams refuses an SDP with more media than a call uses: each
+// stream takes two port pairs, and an SDP costs nothing to make longer.
+var ErrTooManyStreams = errors.New("media: too many media streams")
+
+// The most streams one SDP may have the relay carry, and one anchoring may
+// hold (streams an SDP removed linger until its answer).
+const (
+	maxStreams        = 8
+	maxSessionStreams = 2 * maxStreams
+)
+
+// anchorable reports whether the relay carries a media section: RTP media
+// (audio, video, real-time text) and T.38 fax (UDPTL). Anything else
+// (MSRP, BFCP, data channels) is passed on unanchored.
+func anchorable(m *sdp.Media) bool {
+	switch strings.ToLower(m.Type) {
+	case "audio", "video", "text", "image":
+	default:
+		return false
+	}
+	p := strings.ToUpper(m.Proto)
+	return strings.Contains(p, "RTP/") || strings.Contains(p, "UDPTL")
+}
+
+// keepAddr gives a media section passed on unanchored the session's
+// connection address as its own, before the relay rewrites the session's.
+func keepAddr(s *sdp.Session, m *sdp.Media) {
+	for _, l := range m.Lines {
+		if l.Type == 'c' {
+			return
+		}
+	}
+	for _, l := range s.Lines {
+		if l.Type == 'c' {
+			pos := 0
+			for pos < len(m.Lines) && m.Lines[pos].Type == 'i' {
+				pos++ // c= follows i= (RFC 8866 §5)
+			}
+			m.Lines = slices.Insert(m.Lines, pos, sdp.Line{Type: 'c', Value: l.Value})
+			return
+		}
+	}
+}
+
+// held reports whether no anchored stream sends both ways: a call on
+// hold. Lines passed on unanchored do not count.
+func held(s *sdp.Session) bool {
+	active := 0
+	for _, m := range s.Media {
+		if m.Port == 0 || !anchorable(m) {
+			continue
+		}
+		active++
+		if s.Direction(m) == "sendrecv" {
+			return false
+		}
+	}
+	return active > 0
+}
+
+// isUDPTL reports whether a media section is T.38 fax over UDPTL, whose
+// packets have no header to recognise.
+func isUDPTL(m *sdp.Media) bool {
+	return strings.EqualFold(m.Type, "image") && strings.Contains(strings.ToUpper(m.Proto), "UDPTL")
+}
+
+// faxOverTLS reports whether a fax line carries its UDPTL in DTLS
+// (UDP/TLS/UDPTL, RFC 7345): the relay sees only DTLS records, whose
+// content it cannot check, and relays them as the fax itself.
+func faxOverTLS(m *sdp.Media) bool {
+	return isUDPTL(m) && strings.Contains(strings.ToUpper(m.Proto), "TLS/")
+}
+
 // ---------------------------------------------------------------- built-in relay
 
 // Interface is an address the relay listens on and writes into SDP.
@@ -211,6 +292,15 @@ type Relay struct {
 	// SDP, a party learnt from its packets) or ends, to copy it to the
 	// nodes standing by (failover.go). It must not block.
 	OnChange func(key string, deleted bool)
+	policy   atomic.Pointer[Policy] // what is taken as a party's address (policy.go)
+	ranges   [][2]int               // the port ranges, first and last port, immutable
+	// peerSignalling are the cluster's other nodes' signalling endpoints
+	// as Policy.Peers last gave them (signalling.go).
+	peerSignalling atomic.Pointer[endpoints]
+	// refusedLog is when a refused media address was last logged (Unix
+	// nanoseconds); refusedQuiet counts those refused since (policy.go).
+	refusedLog   atomic.Int64
+	refusedQuiet atomic.Uint64
 }
 
 type session struct {
@@ -259,6 +349,8 @@ type stream struct {
 	formats     atomic.Pointer[map[uint8]sdp.Codec]
 	srtpDrops   atomic.Uint64 // packets failing SRTP checks
 	audio       bool          // an audio m= line
+	udptl       atomic.Bool   // T.38 fax has been negotiated on the m= line
+	faxTLS      atomic.Bool   // and its UDPTL is carried in DTLS (RFC 7345)
 	rec         atomic.Pointer[recorder]
 	web         [2]*webrtcSide // WebRTC state by party (session lock)
 	webLive     [2]atomic.Pointer[webrtcSide]
@@ -276,6 +368,8 @@ type leg struct {
 	latch    atomic.Bool                    // peer learned from traffic
 	closed   atomic.Bool
 	traffic  *trafficShard
+	sdp      atomic.Pointer[netip.AddrPort] // the party's address as its SDP last gave it
+	from     atomic.Pointer[source]         // where the party's packets may come from until latched
 }
 
 // NewRelay creates a relay. The first interface is the default.
@@ -308,6 +402,11 @@ func NewRelay(ifaces []Interface, portMin, portMax int, timeout, holdTimeout tim
 		if k := f.pool(); k != "" && r.free[k] == nil {
 			r.free[k] = portRange(f.PortMin, f.PortMax)
 			r.pools = append(r.pools, relayPool{key: k, low: f.PortMin, high: f.PortMax, pairs: len(r.free[k])})
+		}
+	}
+	for _, ports := range r.free {
+		if len(ports) > 0 {
+			r.ranges = append(r.ranges, [2]int{ports[0], ports[len(ports)-1] + 1})
 		}
 	}
 	dedicated := r.pools[1:]
@@ -382,29 +481,39 @@ func (r *Relay) Interfaces() []string {
 
 func (r *Relay) allocPair(f Interface) ([2]*leg, error) {
 	pool := f.pool()
-	r.mu.Lock()
-	available := len(r.free[pool])
-	r.mu.Unlock()
-	for range available {
+	var busy []int // ports something else holds, tried once
+	defer func() {
+		if len(busy) > 0 {
+			r.mu.Lock()
+			r.free[pool] = append(r.free[pool], busy...)
+			r.mu.Unlock()
+		}
+	}()
+	for {
 		r.mu.Lock()
-		if len(r.free[pool]) == 0 {
+		free := r.free[pool]
+		if len(free) == 0 {
 			r.mu.Unlock()
 			return [2]*leg{}, ErrNoPorts
 		}
-		port := r.free[pool][0]
-		r.free[pool] = r.free[pool][1:]
+		// A port picked at random among the half free longest: the next
+		// call's ports cannot be told from the last ones', and a port
+		// just given back is not handed out again at once.
+		i := rand.IntN((len(free) + 1) / 2)
+		port := free[i]
+		r.free[pool] = slices.Delete(free, i, i+1)
 		r.mu.Unlock()
 		pair, err := r.bindPair(f, port, pool)
 		if err != nil {
-			r.release(pool, port)
 			if !errors.Is(err, syscall.EADDRINUSE) {
+				r.release(pool, port)
 				return [2]*leg{}, err
 			}
+			busy = append(busy, port)
 			continue
 		}
 		return pair, nil
 	}
-	return [2]*leg{}, ErrNoPorts
 }
 
 // bindPair opens the RTP and RTCP sockets of a port pair (sockets on a
@@ -483,7 +592,7 @@ func (sess *session) streamAt(line int) *stream {
 // relaySDP learns the sender's media addresses and rewrites the SDP so the
 // receiving party sends to the relay; with transcoding it also negotiates
 // the codecs each party uses.
-func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
+func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 	change := d.Reoffer
 	if change != nil && change.done {
 		return nil, errors.New("media: reoffer already completed")
@@ -494,6 +603,15 @@ func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
 	s, err := sdp.Parse(d.Body)
 	if err != nil {
 		return nil, err
+	}
+	active := 0
+	for _, m := range s.Media {
+		if m.Port != 0 && anchorable(m) {
+			active++
+		}
+	}
+	if active > maxStreams {
+		return nil, ErrTooManyStreams
 	}
 	r.mu.Lock()
 	sess := r.sessions[d.Key]
@@ -530,14 +648,41 @@ func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
 	if !d.FromCaller {
 		toAddr = sess.ifA.Advertise
 	}
+	var created []*stream // this SDP's new streams on the live session
+	defer func() {
+		if err != nil {
+			// A refused SDP leaves no streams behind.
+			for _, st := range created {
+				r.dropStream(sess, st)
+			}
+		}
+	}()
 	for i, m := range s.Media {
-		if m.Port == 0 {
-			continue // a refused or removed stream
+		if m.Port != 0 && !anchorable(m) {
+			// Not media the relay carries (MSRP, BFCP, data channels,
+			// which set up their own connections): passed on
+			// unanchored, at the party's own address. An anchored
+			// stream this line replaces ends as a refused one does.
+			keepAddr(s, m)
+		}
+		if m.Port == 0 || !anchorable(m) {
+			// A refused or removed stream. Once the answer is final its
+			// ports go back (a re-offer's, when it is accepted: Finish).
+			if !offer && change == nil && !d.Provisional {
+				if st := sess.streamAt(i); st != nil {
+					r.dropStream(sess, st)
+				}
+			}
+			continue
 		}
 		st := sess.streamAt(i)
-		if st == nil {
+		fresh := st == nil
+		if fresh {
 			if change != nil && !offer {
 				return nil, errors.New("media: answer added an unoffered stream")
+			}
+			if len(sess.streams) >= maxSessionStreams {
+				return nil, ErrTooManyStreams
 			}
 			st = &stream{line: i, start: time.Now(), audio: strings.EqualFold(m.Type, "audio"), sess: sess}
 			var err error
@@ -552,8 +697,23 @@ func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
 			}
 			sess.streams = append(sess.streams, st)
 			if change == nil {
+				created = append(created, st)
 				r.indexLegs(st)
 				r.start(st)
+			}
+		}
+		// A fax stream (T.38) carries UDPTL, which has no header: the
+		// relay checks its framing only. A stream is one from the SDP
+		// that makes it, and otherwise once an answer accepts the change
+		// (a re-offer's when Finish commits it): a refused re-offer
+		// leaves the stream as it was, and an accepted one back to audio
+		// makes it RTP again.
+		if fresh || !offer {
+			fax := isUDPTL(m)
+			st.udptl.Store(fax)
+			st.faxTLS.Store(faxOverTLS(m))
+			if fax && change == nil {
+				st.setTranscoders(nil, nil) // the audio's translation ends with it
 			}
 		}
 		if change != nil && !offer {
@@ -635,7 +795,12 @@ func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
 				// translates, as with transcoding switched on.
 				err = st.negotiateOffer(s, m, d.FromCaller, nil, nil)
 			case !offer && (sess.transcode || st.neg != nil):
-				err = st.negotiateAnswer(s, m, d.FromCaller)
+				if err = st.negotiateAnswer(s, m, d.FromCaller); err != nil {
+					// What passes the answer on may forward it as it
+					// came: say why here, where the codecs are known.
+					slog.Warn("media relay: an answer's codecs cannot be translated", "call", d.CallID, "line", i,
+						"codecs", codecList(m), "err", err)
+				}
 			}
 			if err != nil {
 				return nil, err
@@ -646,9 +811,14 @@ func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
 		if !d.FromCaller {
 			fromLegs, outLegs = st.b, st.a
 		}
-		if addr, ok := s.Addr(m); ok && !addr.IsUnspecified() {
-			setPeer(fromLegs[0], netip.AddrPortFrom(addr.Unmap(), uint16(m.Port)))
-			setPeer(fromLegs[1], netip.AddrPortFrom(addr.Unmap(), uint16(rtcpPortOf(s, m))))
+		if addr, ok := s.Addr(m); ok && !addr.IsUnspecified() && !(sess.webrtc[from] && st.web[from] != nil && st.web[from].ice()) {
+			// (A party using ICE is where its checks come from.)
+			f := sess.ifA
+			if from == 1 {
+				f = sess.ifB
+			}
+			r.setPeer(f, fromLegs[0], addr, m.Port, d.Signal)
+			r.setPeer(f, fromLegs[1], addr, rtcpPortOf(s, m), d.Signal)
 		}
 		m.Port = outLegs[0].port
 		s.SetAddr(m, toAddr)
@@ -698,7 +868,7 @@ func (r *Relay) relaySDP(d SDP, offer bool) ([]byte, error) {
 	if !sess.webrtc[toParty] {
 		s.StripICE()
 	}
-	sess.held = s.Held()
+	sess.held = held(s)
 	if change == nil {
 		sess.version++
 	} else if !offer {
@@ -717,17 +887,6 @@ func rtcpPortOf(s *sdp.Session, m *sdp.Media) int {
 		return m.Port
 	}
 	return m.Port + 1
-}
-
-// setPeer records where a party receives media. A party that announces a
-// new address (a re-INVITE after a handover) is learned again from its
-// traffic.
-func setPeer(l *leg, ap netip.AddrPort) {
-	if cur := l.peer.Load(); cur != nil && *cur == ap {
-		return
-	}
-	l.peer.Store(&ap)
-	l.latch.Store(false)
 }
 
 func (st *stream) learnClock(m *sdp.Media) {
@@ -849,118 +1008,179 @@ func isRTCP(p []byte) bool {
 	return len(p) >= 8 && p[0]>>6 == 2 && p[1] >= 192 && p[1] <= 223
 }
 
+// isZRTP recognises a ZRTP packet (RFC 6189 §5): phones agreeing their keys
+// end to end through the relay.
+func isZRTP(p []byte) bool {
+	return len(p) >= 12 && p[0] == 0x10 && binary.BigEndian.Uint32(p[4:]) == 0x5a525450
+}
+
 func (r *Relay) pump(st *stream, side, sock int) {
-	in := st.leg(side, sock)
-	stats, xc := &st.fromA, &st.xc[0]
+	p := &pumper{r: r, st: st, side: side, sock: sock, other: 1 - side, in: st.leg(side, sock), stats: &st.fromA, xc: &st.xc[0]}
 	if side == 1 {
-		stats, xc = &st.fromB, &st.xc[1]
+		p.stats, p.xc = &st.fromB, &st.xc[1]
 	}
-	rtpSocket := sock == 0
-	other := 1 - side
 	buf := make([]byte, 2048)
-	var scratch []byte
 	for {
-		n, src, err := in.conn.ReadFromUDPAddrPort(buf)
+		n, src, err := p.in.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			if in.closed.Load() {
+			if p.in.closed.Load() {
 				return
 			}
-			in.traffic.readErrors.Add(1)
+			p.in.traffic.readErrors.Add(1)
 			continue
 		}
-		src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
-		if rtpSocket {
-			// A WebRTC party's connectivity checks and DTLS handshake
-			// stay here.
-			if w := st.webLive[side].Load(); w != nil {
-				if isSTUN(buf[:n]) {
-					st.iceLite(w, side, in, buf[:n], src)
-					continue
-				}
-				if n >= 13 && buf[0] >= 20 && buf[0] <= 63 {
-					st.dtlsIn(w, side, in, buf[:n], src)
-					continue
-				}
+		if !p.packet(buf[:n], netip.AddrPortFrom(src.Addr().Unmap(), src.Port())) {
+			// Relaying the packet panicked (logged and counted): this
+			// stream stops, the rest of the relay carries on.
+			st.abort()
+			return
+		}
+	}
+}
+
+// pumper relays what arrives on one socket of a stream.
+type pumper struct {
+	r                 *Relay
+	st                *stream
+	side, sock, other int
+	in                *leg
+	stats             *rtpStats
+	xc                *atomic.Pointer[xcoder]
+	scratch           []byte
+}
+
+// packet relays one datagram from the party on the pumper's side. It
+// reports false when doing so panicked.
+func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
+	defer safe.Handle(nil, "media relay", func(any) { ok = false })
+	st, side, sock, other, in := p.st, p.side, p.sock, p.other, p.in
+	n := len(data)
+	rtpSocket := sock == 0
+	if rtpSocket {
+		// A WebRTC party's connectivity checks and DTLS handshake
+		// stay here.
+		if w := st.webLive[side].Load(); w != nil {
+			if isSTUN(data) {
+				st.iceLite(w, side, in, data, src)
+				return true
+			}
+			if isDTLS(data) {
+				st.dtlsIn(w, side, in, data, src)
+				return true
 			}
 		}
-		if in.latch.Load() {
-			if peer := in.peer.Load(); peer != nil && *peer != src {
-				in.traffic.sourceDrops.Add(1)
-				continue
-			}
+	}
+	if st.webLive[side].Load() != nil && st.sec[side].Load() == nil {
+		// A WebRTC party's media is SRTP keyed by its handshake: until
+		// that is done nothing from its side is relayed.
+		st.srtpDrops.Add(1)
+		in.traffic.srtpDrops.Add(1)
+		return true
+	}
+	if in.latch.Load() {
+		if peer := in.peer.Load(); peer != nil && *peer != src {
+			in.traffic.sourceDrops.Add(1)
+			return true
 		}
-		pkt := buf[:n]
-		rtp := isRTP(pkt)
-		if sec := st.sec[side].Load(); sec != nil {
-			var err error
-			switch {
-			case rtp:
-				pkt, err = sec.recv.unprotectRTP(pkt)
-			case isRTCP(pkt):
-				pkt, err = sec.recv.unprotectRTCP(pkt)
-			default:
-				err = errSRTPShort // STUN and the like: nothing to relay
-			}
-			if err != nil {
-				st.srtpDrops.Add(1)
-				in.traffic.srtpDrops.Add(1)
-				continue
-			}
+	} else if !p.r.admits(st.iface(side), in, src) {
+		// Not from where the party's SDP says it is (policy.go).
+		in.traffic.sourceDrops.Add(1)
+		return true
+	}
+	// Only media is relayed, and only what looks like media for this
+	// stream teaches the relay where its party is (datagram.go).
+	kind := kindOf(data, st.udptl.Load(), st.faxTLS.Load())
+	if kind == notMedia {
+		in.traffic.nonMediaDrops.Add(1)
+		return true
+	}
+	pkt := data
+	rtp := kind == mediaRTP
+	if sec := st.sec[side].Load(); sec != nil {
+		var err error
+		switch kind {
+		case mediaRTP:
+			pkt, err = sec.recv.unprotectRTP(pkt)
+		case mediaRTCP:
+			pkt, err = sec.recv.unprotectRTCP(pkt)
+		default:
+			err = errSRTPShort // STUN and the like: nothing to relay
 		}
-		if !in.latch.Load() {
-			// Learn a NAT mapping from accepted media. On an SRTP leg,
-			// authentication must succeed before its destination changes.
-			// Only the first accepted packet after a move needs a heap
-			// copy. Taking &src here allocates on every socket read.
-			learned := src
-			in.peer.Store(&learned)
-			in.latch.Store(true)
-			st.kernelSync()
-			r.changed(st.sess.key, false)
+		if err != nil {
+			st.srtpDrops.Add(1)
+			in.traffic.srtpDrops.Add(1)
+			return true
 		}
-		now := time.Now()
-		stats.last.Store(now.UnixNano())
-		if rtpSocket && rtp {
-			stats.packets.Add(1)
-			stats.bytes.Add(uint64(n))
-			in.traffic.packetsIn.Add(1)
-			in.traffic.bytesIn.Add(uint64(n))
-			stats.observe(pkt, now.Sub(st.start), st.clockOf, in.traffic)
-			if rec := st.rec.Load(); rec != nil {
-				rec.write(side, pkt, st.formatOf)
-			}
+	}
+	if !in.latch.Load() {
+		// Learn a NAT mapping from an accepted packet (a keepalive
+		// will do). On an SRTP leg, authentication must succeed before
+		// its destination changes. Only the first accepted packet after
+		// a move needs a heap copy. Taking &src here allocates on every
+		// socket read.
+		learned := src
+		in.peer.Store(&learned)
+		in.latch.Store(true)
+		st.kernelSync()
+		p.r.changed(st.sess.key, false)
+	}
+	if kind == mediaCheck {
+		return true // STUN or DTLS that this stream does not use: not relayed
+	}
+	now := time.Now()
+	stats := p.stats
+	stats.last.Store(now.UnixNano())
+	if rtpSocket && rtp {
+		stats.packets.Add(1)
+		stats.bytes.Add(uint64(n))
+		in.traffic.packetsIn.Add(1)
+		in.traffic.bytesIn.Add(uint64(n))
+		stats.observe(pkt, now.Sub(st.start), st.clockOf, in.traffic)
+		if rec := st.rec.Load(); rec != nil {
+			rec.write(side, pkt, st.formatOf)
 		}
+	}
+	if rtp {
+		// Audio the relay plays to the other party holds this
+		// party's back.
+		if g := st.gen[other].Load(); g != nil && g.blocks(pkt) {
+			return true
+		}
+	}
+	if x := p.xc.Load(); x != nil {
+		// Transcoding: translated RTP only; the other side's RTCP
+		// describes a stream the far end does not receive.
 		if rtp {
-			// Audio the relay plays to the other party holds this
-			// party's back.
-			if g := st.gen[other].Load(); g != nil && g.blocks(pkt) {
-				continue
+			for _, out := range x.process(pkt) {
+				st.send(other, sock, out, true, &p.scratch)
 			}
-		}
-		if x := xc.Load(); x != nil {
-			// Transcoding: translated RTP only; the other side's RTCP
-			// describes a stream the far end does not receive.
-			if rtp {
-				for _, out := range x.process(pkt) {
-					st.send(other, sock, out, true, &scratch)
+			if x.video != nil {
+				// The decoder needs a keyframe from this party.
+				if fb := x.video.Feedback(); fb != nil {
+					st.send(side, 1, fb, false, &p.scratch)
 				}
-				if x.video != nil {
-					// The decoder needs a keyframe from this party.
-					if fb := x.video.Feedback(); fb != nil {
-						st.send(side, 1, fb, false, &scratch)
-					}
-				}
-			} else if y := st.xc[other].Load(); y != nil && y.passing() {
-				// What this party receives comes from the other party as
-				// it is: so does its feedback go to it.
-				st.send(other, sock, pkt, false, &scratch)
-			} else if y != nil && y.video != nil && isRTCP(pkt) && video.KeyframeRequested(pkt) {
-				// This party asks for a keyframe of the video made for it.
-				y.video.RequestKeyframe()
 			}
-			continue
+		} else if y := st.xc[other].Load(); y != nil && y.passing() {
+			// What this party receives comes from the other party as
+			// it is: so does its feedback go to it.
+			st.send(other, sock, pkt, false, &p.scratch)
+		} else if y != nil && y.video != nil && isRTCP(pkt) && video.KeyframeRequested(pkt) {
+			// This party asks for a keyframe of the video made for it.
+			y.video.RequestKeyframe()
 		}
-		st.send(other, sock, pkt, rtp, &scratch)
+		return true
+	}
+	st.send(other, sock, pkt, rtp, &p.scratch)
+	return true
+}
+
+// abort stops a stream whose packets cannot be relayed safely any more: its
+// sockets close, so its pumps end. The call keeps its signalling; the
+// sockets' ports go back to the pool when the anchoring is deleted.
+func (st *stream) abort() {
+	for _, l := range []*leg{st.a[0], st.a[1], st.b[0], st.b[1]} {
+		l.closed.Store(true)
+		l.conn.Close()
 	}
 }
 
@@ -1097,11 +1317,11 @@ func (r *Relay) Delete(ctx context.Context, key string) (Stats, error) {
 	}
 	if len(recs) > 0 {
 		// The file is assembled after the call; its name is known now.
-		go func() {
+		safe.Go(nil, "call recording", func() {
 			for _, rec := range recs {
 				_, _ = rec.finish()
 			}
-		}()
+		})
 	}
 	for _, st := range sess.streams {
 		r.unindexLegs(st)
@@ -1118,6 +1338,24 @@ func (r *Relay) Delete(ctx context.Context, key string) (Stats, error) {
 		r.changed(key, true)
 	}
 	return stats, nil
+}
+
+// dropStream ends a stream the parties no longer use (its m-line refused
+// or removed with port 0, RFC 3264 §8.2) and gives its ports back; the
+// other streams keep their m-line positions. A stream being recorded
+// stays until the call ends, with its recording. The session is locked.
+func (r *Relay) dropStream(sess *session, st *stream) {
+	if st.rec.Load() != nil {
+		return
+	}
+	r.unindexLegs(st)
+	st.kernelClear()
+	st.closeWebRTC()
+	st.setTranscoders(nil, nil)
+	st.stopGen(0, 0)
+	st.stopGen(1, 0)
+	r.releaseSockets(st)
+	sess.streams = slices.DeleteFunc(sess.streams, func(s *stream) bool { return s == st })
 }
 
 func (r *Relay) releaseSockets(st *stream) {
@@ -1185,8 +1423,10 @@ type Quiet struct {
 
 // Idle lists anchorings whose media stopped: no RTP or RTCP either way for
 // Timeout (HoldTimeout for calls on hold), counted from after. The caller
-// decides what to do: a call that is still ringing has no media yet.
+// decides what to do: a call that is still ringing has no media yet. The
+// watchdog calls it regularly: it also asks Policy.Peers again.
 func (r *Relay) Idle(now time.Time, after func(key string) time.Time) []Quiet {
+	r.refreshSignalling()
 	r.mu.Lock()
 	timeout, hold := r.timeout, r.holdTimeout
 	r.mu.Unlock()

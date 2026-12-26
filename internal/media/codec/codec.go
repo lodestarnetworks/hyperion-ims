@@ -10,6 +10,7 @@ package codec
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,16 @@ type Codec interface {
 
 // ErrUnsupported is returned for formats this host cannot transcode.
 var ErrUnsupported = errors.New("codec: not supported")
+
+// maxFrames is the most 20 ms frames one RTP payload may carry: 240 ms,
+// the largest maxptime handsets offer (RFC 4867 section 4.5 and TS 26.114
+// bound the frames in a packet by maxptime). Frames that carry no speech
+// (NO_DATA) take no room beyond their table of contents entry, so without
+// a bound one packet could hold more than a minute of audio to decode and
+// translate.
+const maxFrames = 12
+
+var errTooManyFrames = fmt.Errorf("codec: more than %d frames in one RTP payload", maxFrames)
 
 // New creates a codec for a format.
 func New(f Format) (Codec, error) {
@@ -222,19 +233,38 @@ func fmtpParams(s string) map[string]string {
 	return out
 }
 
-// modeSet returns the modes allowed by a mode-set parameter (nil: all).
-func modeSet(s string) []int {
-	if s == "" {
-		return nil
-	}
-	var out []int
+// modeSet returns the modes a mode-set parameter (RFC 4867 section 8.1)
+// allows among a codec's n speech modes, 0 to n-1, in ascending order: nil
+// (every mode) when the parameter is absent or empty. Other values (SID,
+// unknown or malformed ones such as "0-8") are left out, because the codec
+// libraries take the mode as a table index; a parameter naming no speech
+// mode at all is taken as absent, as it was before modes were checked: it
+// restricts nothing the codec can send, and refusing the format would lose
+// the call over it.
+func modeSet(s string, n int) []int {
+	var modes []int
 	for _, m := range strings.Split(s, ",") {
-		if v, err := strconv.Atoi(strings.TrimSpace(m)); err == nil {
-			out = append(out, v)
+		if v, err := strconv.Atoi(strings.TrimSpace(m)); err == nil && v >= 0 && v < n && !slices.Contains(modes, v) {
+			modes = append(modes, v)
 		}
 	}
-	sort.Ints(out)
-	return out
+	sort.Ints(modes)
+	return modes
+}
+
+// Check reports whether this package can honour a format's parameters,
+// without loading a codec library: AMR and AMR-WB with CRC, robust sorting
+// or interleaving cannot be. Media functions use it to leave such a payload
+// format out of what they answer or translate.
+func Check(f Format) error {
+	p := fmtpParams(f.Fmtp)
+	switch strings.ToUpper(f.Name) {
+	case "AMR":
+		return checkAMR(p)
+	case "AMR-WB":
+		return checkAMR(p)
+	}
+	return nil
 }
 
 func clamp16(v int32) int16 {

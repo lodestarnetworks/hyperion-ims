@@ -2,6 +2,7 @@ package scscf
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"strconv"
 	"time"
@@ -32,34 +33,57 @@ func legsOf(popped []sip.Addr) []string {
 			out = append(out, "vm")
 		case p.URI.HasParam("trunk"):
 			out = append(out, "trunk")
+		case p.URI.HasParam(legAS):
+			out = append(out, legAS)
 		}
 	}
 	return out
 }
 
-// A trunk crossing has a Record-Route on each interface. In either
-// direction, the last local Route removed identifies the outgoing interface.
+// A trunk crossing has a Record-Route on each interface, and so has a call
+// diverted to voicemail, which may cross a trunk too (voicemailTarget). In
+// either direction, the last local Route removed identifies the outgoing
+// interface: the ACK and BYE of a call to a voicemail trunk leave from the
+// trunk's listener, as its INVITE did, where a carrier that knows this node
+// by its address expects them.
 func trunkTarget(popped []sip.Addr) proxy.Target {
 	if len(popped) > 0 {
 		uri := &popped[len(popped)-1].URI
-		if uri.HasParam("trunk") || uri.HasParam("ingress") {
+		if uri.HasParam("trunk") || uri.HasParam("ingress") || uri.HasParam("vm") {
 			return proxy.Target{RouteSource: uri}
 		}
 	}
 	return proxy.Target{}
 }
 
-// callFor finds the tracked leg for an in-dialog request.
-func (s *SCSCF) callFor(callID, leg string) (*calls.Call, string) {
-	keys := []string{calls.Key("scscf", callID, leg)}
+// ofDialog reports whether an in-dialog request belongs to the call leg
+// whose caller tagged its From with fromTag: from the caller it carries the
+// tag in From, from the called side in To (RFC 3261 §12.2).
+func ofDialog(m *sip.Message, fromTag string) bool {
+	return fromTag != "" && (m.FromTag() == fromTag || m.ToTag() == fromTag)
+}
+
+// legKeys are the keys of the tracked legs a leg entry of a route may
+// stand for: a trunk crossing may be on an originating, inbound or
+// terminating leg, and a diversion to voicemail on a terminating or an
+// originating one.
+func legKeys(callID, leg string) []string {
 	switch leg {
 	case "trunk":
-		keys = []string{calls.Key("scscf", callID, "orig"), calls.Key("scscf", callID, "inbound"), calls.Key("scscf", callID, "term")}
+		return []string{calls.Key("scscf", callID, "orig"), calls.Key("scscf", callID, "inbound"), calls.Key("scscf", callID, "term")}
 	case "vm":
-		keys = []string{calls.Key("scscf", callID, "term"), calls.Key("scscf", callID, "orig")}
+		return []string{calls.Key("scscf", callID, "term"), calls.Key("scscf", callID, "orig")}
 	}
+	return []string{calls.Key("scscf", callID, leg)}
+}
+
+// callFor finds the tracked leg for an in-dialog request: by its Call-ID
+// and the leg its route names, and only when its tags are the dialog's.
+func (s *SCSCF) callFor(m *sip.Message, leg string) (*calls.Call, string) {
+	callID := m.CallID()
+	keys := legKeys(callID, leg)
 	for _, k := range keys {
-		if c, ok := s.Calls.Get(k); ok {
+		if c, ok := s.Calls.Get(k); ok && ofDialog(m, c.FromTag) {
 			return c, k
 		}
 	}
@@ -67,7 +91,7 @@ func (s *SCSCF) callFor(callID, leg string) (*calls.Call, string) {
 	if f := s.ReplicaDialog; f != nil {
 		for _, k := range keys {
 			rc, tl, ok := f(k)
-			if !ok {
+			if !ok || !ofDialog(m, rc.FromTag) {
 				continue
 			}
 			c := s.Calls.Start(&rc)
@@ -82,10 +106,74 @@ func (s *SCSCF) callFor(callID, leg string) (*calls.Call, string) {
 	return nil, ""
 }
 
+// trunkMarked reports whether a route names a trunk crossing of this node
+// (its Record-Route on a carrier's interface).
+func trunkMarked(popped []sip.Addr) bool {
+	for _, p := range popped {
+		if p.URI.HasParam("trunk") || p.URI.HasParam("ingress") {
+			return true
+		}
+	}
+	return false
+}
+
+// fromCoreOrTrunk reports whether a request came from inside the IMS core
+// or from a carrier of a configured trunk.
+func (s *SCSCF) fromCoreOrTrunk(m *sip.Message) bool {
+	return s.Node.E.FromCore(m) || m.Recv != nil && s.trunkFrom(m.Recv.Src) != nil
+}
+
+// untrackedDialog decides a subsequent request that matches no call leg
+// this node tracks (RFC 3261 §12.2.2: 481 for a dialog it does not know):
+// a BYE from inside the core or from a carrier still ends a dialog this
+// node no longer tracks (set up before a restart, or swept), so the far
+// end stops too; a request from inside the core is relayed (subscriptions
+// and other dialogs with application servers, which this node does not
+// track, and calls across a trunk it no longer tracks, whose session
+// refreshes would otherwise end them); and so is one from the carrier of
+// the trunk such a call crosses (the one its route names, or any trunk's
+// for a route of an earlier version that names none). Anything else is
+// not relayed: from outside the core only the dialogs this node set up
+// are. A carrier's request in a dialog this node set up comes through this
+// node's Record-Route on the carrier's side (;trunk=, ;ingress=), so one
+// whose route holds no entry of this node (carrierSent, nothing popped), a
+// BYE too, is in no such dialog. Where a relayed request may go is
+// dialogHop's to decide.
+func (s *SCSCF) untrackedDialog(r *proxy.Request) bool {
+	switch {
+	case len(r.PoppedRoutes) == 0 && s.carrierSent(r.In):
+		return false
+	case r.In.Method == sip.MethodBye:
+		return s.fromCoreOrTrunk(r.In)
+	case s.Node.E.FromCore(r.In):
+		return true
+	case trunkMarked(r.PoppedRoutes):
+		if t := s.dialogTrunk(r.PoppedRoutes, nil); t != nil {
+			return s.fromTrunkOf(r.In, t)
+		}
+		return !trunkNamed(r.PoppedRoutes) && s.fromCoreOrTrunk(r.In)
+	default:
+		return false
+	}
+}
+
+// trunkNamed reports whether a route names the trunk it crosses.
+func trunkNamed(popped []sip.Addr) bool {
+	for _, p := range popped {
+		for _, name := range []string{"trunk", "ingress"} {
+			if id, _ := p.URI.Param(name); id != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // inDialog routes a subsequent request along its route set, translating
 // identities on trunk legs and ending call legs on BYE.
 func (s *SCSCF) inDialog(r *proxy.Request) {
 	m := r.Out
+	s.stripDialogAccount(r.In, m, r.PoppedRoutes)
 	if !m.Has(sip.HdrRoute) {
 		if u, err := sip.ParseURI(m.RequestURI); err == nil && s.Node.IsLocal(&u) {
 			// Addressed to us: reg event subscription refresh.
@@ -99,13 +187,15 @@ func (s *SCSCF) inDialog(r *proxy.Request) {
 	}
 	var keys, mediaKeys []string
 	var call *calls.Call
+	var tracked []trackedLeg
 	for _, leg := range legsOf(r.PoppedRoutes) {
-		c, k := s.callFor(r.In.CallID(), leg)
+		c, k := s.callFor(r.In, leg)
 		if c == nil {
 			continue
 		}
 		if !slices.Contains(keys, k) {
 			keys = append(keys, k)
+			tracked = append(tracked, trackedLeg{key: k, fromTag: c.FromTag})
 		}
 		if call == nil {
 			call = c
@@ -117,9 +207,36 @@ func (s *SCSCF) inDialog(r *proxy.Request) {
 			}
 		}
 	}
+	if call == nil && !s.untrackedDialog(r) {
+		r.Reply(481, "Call/Transaction Does Not Exist", nil)
+		return
+	}
+	var first *trackedLeg
+	if len(tracked) > 0 {
+		first = &tracked[0]
+	}
+	target, code, reason := s.dialogHop(r.Ctx, r.In, m, r.PoppedRoutes, first)
 	fromCaller := call != nil && r.In.FromTag() == call.FromTag
+	if code != 0 {
+		s.refuseHop(r.In, code, reason)
+		r.Reply(code, reason, nil)
+		if r.In.Method == sip.MethodBye && !misdirected(code, reason) {
+			// Its sender has hung up whatever the answer (RFC 3261
+			// §15.1.1): the legs end, as when the next hop does not answer,
+			// so that their media and charging do not outlive the call.
+			why := "BYE (next hop refused)"
+			if code == 503 {
+				why = "BYE (next hop unreachable)"
+			}
+			for _, k := range keys {
+				s.Calls.End(k, 200, why, byWhom(fromCaller))
+			}
+		}
+		return
+	}
+	s.learnTargets(r, tracked)
 	s.DialogSeen(keys, r.In, m)
-	if !r.ForwardOrFail(trunkTarget(r.PoppedRoutes)) {
+	if !r.ForwardOrFail(target) {
 		if r.In.Method == sip.MethodBye {
 			for _, k := range keys {
 				s.Calls.End(k, 200, "BYE (next hop unreachable)", byWhom(fromCaller))
@@ -155,7 +272,7 @@ func (s *SCSCF) trunkDialogMedia(r *proxy.Request, call *calls.Call, key string,
 		}
 	}
 	ml := s.MediaLegOf(key).ForDialog(r)
-	if !reanchorMessage(r.Ctx, ml, fromCaller, r.Out) {
+	if !reanchorMessage(r.Ctx, ml, fromCaller, r.Out, s.carrierSignal(r.In, translate, fromCaller)) {
 		r.Reply(488, "Carrier media negotiation failed", nil)
 		return false
 	}
@@ -169,7 +286,7 @@ func (s *SCSCF) trunkDialogMedia(r *proxy.Request, call *calls.Call, key string,
 		} else if tl != nil && tl.TrunkFrom != "" {
 			resp.Set(sip.HdrTo, tl.TrunkFrom)
 		}
-		if !reanchorMessage(context.Background(), ml, !fromCaller, resp) {
+		if !reanchorMessage(context.Background(), ml, !fromCaller, resp, s.carrierSignal(resp, translate, !fromCaller)) {
 			if resp.StatusCode >= 200 {
 				r.Reply(488, "Carrier media negotiation failed", nil)
 			}
@@ -199,14 +316,15 @@ func byWhom(fromCaller bool) string {
 }
 
 // reanchorMessage passes an in-dialog offer or answer through the negotiated
-// border leg. A failed negotiation must not send the original private SDP.
-func reanchorMessage(ctx context.Context, ml *core.MediaLeg, fromCaller bool, m *sip.Message) bool {
+// border leg; signal is where its sender signals from (core.Env.SignalOf).
+// A failed negotiation must not send the original private SDP.
+func reanchorMessage(ctx context.Context, ml *core.MediaLeg, fromCaller bool, m *sip.Message, signal netip.Addr) bool {
 	if ml == nil || !core.HasSDP(m) || m.StatusCode >= 300 {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	body, err := ml.Pass(ctx, core.KindOf(core.SDPAuto, m), fromCaller, core.SenderTag(m), m.SDP())
+	body, err := ml.PassFrom(ctx, core.KindOf(core.SDPAuto, m), fromCaller, core.SenderTag(m), m.SDP(), signal)
 	if err != nil {
 		return false
 	}
@@ -214,15 +332,35 @@ func reanchorMessage(ctx context.Context, ml *core.MediaLeg, fromCaller bool, m 
 	return true
 }
 
-// ackForTrunk applies trunk-leg translation to the end-to-end ACK.
-func (s *SCSCF) ackForTrunk(a *proxy.Ack) {
+// carrierSignal is where the sender of m signals from (core.Env.SignalOf)
+// when m comes from the carrier's side of a trunk leg's anchoring: an
+// incoming trunk's caller (outbound false), an outgoing trunk's callee
+// (outbound true). The other side faces the core: what comes from there
+// was sent by the core, or by a carrier through another of this node's
+// anchorings (a call from one trunk routed out through another), and its
+// sender's address says nothing about where the party is.
+func (s *SCSCF) carrierSignal(m *sip.Message, outbound, fromCaller bool) netip.Addr {
+	if fromCaller == outbound {
+		return netip.Addr{}
+	}
+	return s.SignalOf(m)
+}
+
+// ackForTrunk applies trunk-leg translation to the end-to-end ACK and
+// returns the first call leg this node tracks that it belongs to (nil for
+// none).
+func (s *SCSCF) ackForTrunk(a *proxy.Ack) *trackedLeg {
 	var seen []string
+	var tracked *trackedLeg
 	for _, leg := range legsOf(a.PoppedRoutes) {
-		if leg != "trunk" && leg != "inbound" {
+		call, key := s.callFor(a.In, leg)
+		if call == nil {
 			continue
 		}
-		call, key := s.callFor(a.In.CallID(), leg)
-		if call == nil || slices.Contains(seen, key) {
+		if tracked == nil {
+			tracked = &trackedLeg{key: key, fromTag: call.FromTag}
+		}
+		if (leg != "trunk" && leg != "inbound") || slices.Contains(seen, key) {
 			continue
 		}
 		seen = append(seen, key)
@@ -238,9 +376,10 @@ func (s *SCSCF) ackForTrunk(a *proxy.Ack) {
 			}
 		}
 		// A 2xx can carry the offer, with its answer in the ACK.
-		if !reanchorMessage(context.Background(), s.MediaLegOf(key), fromCaller, a.Out) {
+		if !reanchorMessage(context.Background(), s.MediaLegOf(key), fromCaller, a.Out, s.carrierSignal(a.In, leg == "trunk", fromCaller)) {
 			// ACK cannot receive a 488. Acknowledge the dialog and decline its streams.
 			a.Out.SetBody("application/sdp", sdp.RejectMedia(a.Out.SDP(), "0.0.0.0"))
 		}
 	}
+	return tracked
 }

@@ -35,11 +35,33 @@ type Session struct {
 // ErrSDP reports an unparseable description.
 var ErrSDP = errors.New("sdp: malformed session description")
 
+// ErrLimit reports a description beyond the limits below. It is an ErrSDP
+// too, so a function that cannot read a description treats it the same;
+// one that answers an offer can tell it apart (488 Not Acceptable Here,
+// RFC 3261 §21.4.26).
+var ErrLimit = fmt.Errorf("%w (too large)", ErrSDP)
+
+// Limits on what Parse accepts. They are far above what a handset or a
+// browser offers (a WebRTC offer with audio, two video streams and a data
+// channel has some 500 lines), and they bound the work a description
+// causes in every function that reads or rewrites it, and the streams a
+// media anchor opens for it.
+const (
+	MaxSize    = 64 << 10 // bytes
+	MaxLines   = 2048
+	MaxMedia   = 32  // m= sections
+	MaxFormats = 128 // formats of one m= line (an RTP payload type has 7 bits)
+)
+
 // Parse decodes a session description, tolerating LF line endings.
 func Parse(b []byte) (*Session, error) {
+	if len(b) > MaxSize {
+		return nil, ErrLimit
+	}
 	s := &Session{}
 	var cur *Media
 	text := string(b)
+	lines := 0
 	for text != "" {
 		var line string
 		if i := strings.IndexByte(text, '\n'); i >= 0 {
@@ -51,19 +73,33 @@ func Parse(b []byte) (*Session, error) {
 		if line == "" {
 			continue
 		}
+		if lines++; lines > MaxLines {
+			return nil, ErrLimit
+		}
 		if len(line) < 2 || line[1] != '=' {
 			return nil, ErrSDP
 		}
 		l := Line{Type: line[0], Value: line[2:]}
 		if l.Type == 'm' {
+			if len(s.Media) == MaxMedia {
+				return nil, ErrLimit
+			}
 			f := strings.Fields(l.Value)
 			if len(f) < 3 {
 				return nil, ErrSDP
 			}
+			if len(f)-3 > MaxFormats {
+				return nil, ErrLimit
+			}
 			m := &Media{Type: f[0], Proto: f[2], NumPorts: 1}
 			port := f[1]
 			if i := strings.IndexByte(port, '/'); i >= 0 {
-				m.NumPorts, _ = strconv.Atoi(port[i+1:])
+				// RFC 4566 §5.14: <port>/<number of ports>.
+				n, err := strconv.Atoi(port[i+1:])
+				if err != nil || n < 1 || n > 65535 {
+					return nil, ErrSDP
+				}
+				m.NumPorts = n
 				port = port[:i]
 			}
 			p, err := strconv.Atoi(port)
@@ -395,6 +431,10 @@ func (m *Media) Codecs() []Codec {
 			}
 		}
 	}
+	// What the lines say about each payload type is gathered in one pass:
+	// looking through the lines for each format would cost the number of
+	// formats times the number of lines.
+	attrs := m.payloadAttrs()
 	for _, f := range m.Formats {
 		c := Codec{PT: f, AS: as}
 		if st, ok := staticPT[f]; ok {
@@ -402,26 +442,75 @@ func (m *Media) Codecs() []Codec {
 		} else {
 			c.Dynamic = true
 		}
-		for _, l := range m.Lines {
-			if l.Type != 'a' {
-				continue
+		if a, ok := attrs[f]; ok {
+			if a.hasName {
+				c.Name = a.name
 			}
-			if v, ok := strings.CutPrefix(l.Value, "rtpmap:"+f+" "); ok {
-				parts := strings.Split(strings.TrimSpace(v), "/")
-				c.Name = strings.ToUpper(parts[0])
-				if len(parts) > 1 {
-					c.Rate, _ = strconv.Atoi(parts[1])
-				}
-				if len(parts) > 2 {
-					c.Params = parts[2]
-				}
-			} else if v, ok := strings.CutPrefix(l.Value, "fmtp:"+f+" "); ok {
-				c.Fmtp = strings.TrimSpace(v)
+			if a.hasRate {
+				c.Rate = a.rate
+			}
+			if a.hasParams {
+				c.Params = a.params
+			}
+			if a.hasFmtp {
+				c.Fmtp = a.fmtp
 			}
 		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// ptAttrs is what the a=rtpmap and a=fmtp lines of one payload type say.
+// Where several lines say the same thing, the last one counts.
+type ptAttrs struct {
+	name, params, fmtp                   string
+	rate                                 int
+	hasName, hasRate, hasParams, hasFmtp bool
+}
+
+// payloadAttrs reads the a=rtpmap and a=fmtp lines of a media section,
+// by payload type.
+func (m *Media) payloadAttrs() map[string]*ptAttrs {
+	var attrs map[string]*ptAttrs
+	for _, l := range m.Lines {
+		if l.Type != 'a' {
+			continue
+		}
+		rest, rtpmap := strings.CutPrefix(l.Value, "rtpmap:")
+		if !rtpmap {
+			var fmtp bool
+			if rest, fmtp = strings.CutPrefix(l.Value, "fmtp:"); !fmtp {
+				continue
+			}
+		}
+		pt, v, ok := strings.Cut(rest, " ")
+		if !ok {
+			continue
+		}
+		a := attrs[pt]
+		if a == nil {
+			if attrs == nil {
+				attrs = map[string]*ptAttrs{}
+			}
+			a = &ptAttrs{}
+			attrs[pt] = a
+		}
+		if !rtpmap {
+			a.fmtp, a.hasFmtp = strings.TrimSpace(v), true
+			continue
+		}
+		parts := strings.Split(strings.TrimSpace(v), "/")
+		a.name, a.hasName = strings.ToUpper(parts[0]), true
+		if len(parts) > 1 {
+			a.rate, _ = strconv.Atoi(parts[1])
+			a.hasRate = true
+		}
+		if len(parts) > 2 {
+			a.params, a.hasParams = parts[2], true
+		}
+	}
+	return attrs
 }
 
 // RemoveFormats drops payload formats for which drop returns true, along

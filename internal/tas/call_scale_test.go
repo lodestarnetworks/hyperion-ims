@@ -80,7 +80,7 @@ func TestBusyIndexLifetimes(t *testing.T) {
 		t.Fatal("peer failure lost another node's call")
 	}
 	b.remote("x|alice", "", "second", false)
-	b.sweep(time.Now().Add(time.Hour), time.Minute)
+	b.sweep(time.Now().Add(time.Hour), time.Minute, nil)
 	if changes != 0 || local != 0 || b.users() != 0 || len(b.byCall) != 0 || len(b.calls) != 0 {
 		t.Fatal("leaked call index or notifications")
 	}

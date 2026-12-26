@@ -13,6 +13,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -52,15 +53,29 @@ func (t *TAS) startApp(r *proxy.Request, s served, app string, fn func(c *Call))
 
 // startAppWith is startApp with a codec preference for the answer.
 func (t *TAS) startAppWith(r *proxy.Request, s served, app string, prefer []string, fn func(c *Call)) bool {
+	return t.startAppOr(r, s, app, prefer, fn, nil)
+}
+
+// startAppOr is startAppWith with abort, which runs instead of fn when fn
+// never will: the call could not be answered (no media, no codec in
+// common, a bad offer, a 422) or ended before it was up. An application
+// that holds something of its own, such as a script's process, lets it go
+// there.
+func (t *TAS) startAppOr(r *proxy.Request, s served, app string, prefer []string, fn func(c *Call), abort func()) bool {
+	fail := func(code int, reason string) bool {
+		r.Reply(code, reason, nil)
+		if abort != nil {
+			abort()
+		}
+		return true
+	}
 	srv := t.Media()
 	if srv == nil {
-		r.Reply(503, "Service Unavailable (no media resources)", nil)
-		return true
+		return fail(503, "Service Unavailable (no media resources)")
 	}
 	ep, err := srv.NewEndpoint()
 	if err != nil {
-		r.Reply(503, "Service Unavailable (no media ports)", nil)
-		return true
+		return fail(503, "Service Unavailable (no media ports)")
 	}
 	if len(prefer) > 0 {
 		ep.Prefer(prefer...)
@@ -71,11 +86,9 @@ func (t *TAS) startAppWith(r *proxy.Request, s served, app string, prefer []stri
 		if err != nil {
 			ep.Close()
 			if errors.Is(err, mrf.ErrNoCodec) {
-				r.Reply(488, "Not Acceptable Here (no codec in common)", nil)
-			} else {
-				r.Reply(400, "Bad Request (SDP)", nil)
+				return fail(488, "Not Acceptable Here (no codec in common)")
 			}
-			return true
+			return fail(400, "Bad Request (SDP)")
 		}
 	} else {
 		body = ep.Offer() // late offer: the answer comes in the ACK
@@ -107,12 +120,16 @@ func (t *TAS) startAppWith(r *proxy.Request, s served, app string, prefer []stri
 	t.answer(r, d, body)
 	t.Calls.Answer(c.key, r.ST.ToTag())
 	t.Emit("tas.app", "tas", s.key, "Call answered by "+app, nil)
-	go func() {
+	// A panic in the application is reported under its name (below); one
+	// in the hang-up after it is contained here.
+	safe.Go(t.Log, "tas application", func() {
+		defer c.Hangup()
+		defer safe.Recover(t.Log, "TAS application "+app)
+		ran := false
 		defer func() {
-			if p := recover(); p != nil {
-				t.Log.Error("TAS application panic", "app", app, "panic", p)
+			if !ran && abort != nil {
+				abort()
 			}
-			c.Hangup()
 		}()
 		// Media can start once the ACK confirms the call (or shortly after).
 		select {
@@ -121,18 +138,20 @@ func (t *TAS) startAppWith(r *proxy.Request, s served, app string, prefer []stri
 		case <-c.Ctx.Done():
 			return
 		}
+		ran = true
 		fn(c)
-	}()
+	})
 	return true
 }
 
 // Alive reports whether the caller is still there.
 func (c *Call) Alive() bool { return c.Ctx.Err() == nil }
 
-// Hangup ends the call.
+// Hangup ends the call. Its context is cancelled also when the hang-up
+// fails (a panic in an end hook, say), so the application sees the end.
 func (c *Call) Hangup() {
+	defer c.cancel()
 	c.d.hangup("")
-	c.cancel()
 }
 
 // Play plays a source to its end (or until the caller hangs up).
@@ -306,6 +325,12 @@ func (c *Call) dialWith(o dialOptions) (string, time.Duration, string) {
 	}
 	leg := t.newDialog("leg")
 	leg.ep = ep
+	// A panic in the dial (in Answered, say) ends this call as well, and
+	// closes its endpoint, on its way out (releaseLeg): the clean-up of
+	// the call it was made for does not reach it. Every other way out has
+	// ended it already.
+	answered := false
+	defer func() { t.releaseLeg("tas dial", leg, answered, ep) }()
 	from := sip.UKIdentity(c.Served.uri)
 	switch {
 	case o.CallerID != "":
@@ -351,6 +376,7 @@ func (c *Call) dialWith(o dialOptions) (string, time.Duration, string) {
 		}
 		return "failed", 0, ""
 	}
+	answered = true
 	if err := ep.Accept(leg.answer); err != nil {
 		leg.hangup(`SIP;cause=488;text="Not Acceptable Here"`)
 		return "failed", 0, ""
@@ -645,7 +671,8 @@ func (t *TAS) depositApp(c *Call, box, reason string) {
 		}
 	default:
 		t.Emit("tas.voicemail", "tas", box, fmt.Sprintf("New voicemail (%.0f s) from %s", a.Duration().Seconds(), orWithheld(c.Caller)), nil)
-		go t.voicemailText(box, c.Caller, time.Now())
+		caller, at := c.Caller, time.Now()
+		safe.Go(t.Log, "tas voicemail text", func() { t.voicemailText(box, caller, at) })
 		if c.Alive() {
 			_ = c.Say("Your message has been saved. Goodbye.")
 		}

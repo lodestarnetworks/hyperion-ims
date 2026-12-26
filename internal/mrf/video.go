@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/video"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -27,9 +28,9 @@ type VideoSide struct {
 	port       int
 
 	mu         sync.Mutex
-	remote     netip.AddrPort
+	remote     netip.AddrPort // where the party's video goes
 	rtcpRemote netip.AddrPort
-	latched    bool
+	lat        latch  // where its video comes from
 	name       string // H264, VP8, H265
 	pt         uint8
 	fmtp       string
@@ -46,6 +47,8 @@ type VideoSide struct {
 	needKey    bool
 
 	rx, tx atomic.Uint64
+
+	closing sync.Once
 }
 
 // EnableVideo makes the endpoint answer (or offer) video as well as audio,
@@ -77,10 +80,15 @@ func (e *Endpoint) newVideo() (*VideoSide, error) {
 	return v, nil
 }
 
+// close ends the stream, once: the stream's own receiver closes it after
+// a panic, and the endpoint again when it ends or drops the video, by
+// which time the port may be another stream's.
 func (v *VideoSide) close() {
-	v.conn.Close()
-	v.rtcp.Close()
-	v.e.s.release(v.port)
+	v.closing.Do(func() {
+		v.conn.Close()
+		v.rtcp.Close()
+		v.e.s.release(v.port)
+	})
 }
 
 // Codec is the video codec in use.
@@ -139,8 +147,8 @@ func (v *VideoSide) negotiate(s *sdp.Session, m *sdp.Media, c sdp.Codec) {
 	}
 	if addr.IsValid() && !addr.IsUnspecified() && m.Port > 0 {
 		ap := netip.AddrPortFrom(addr.Unmap(), uint16(m.Port))
-		if ap != v.remote {
-			v.remote, v.latched = ap, false
+		if v.lat.set(v.e.s, ap, time.Now()) {
+			v.remote = v.lat.to()
 			v.rtcpRemote = netip.AddrPortFrom(ap.Addr(), ap.Port()+1)
 		}
 	}
@@ -223,7 +231,12 @@ func (v *VideoSide) SendFrame(frame []byte, ts uint32) {
 	}
 }
 
+// receive takes the party's video. A panic while handling it (a fault in
+// the depacketizer or in what the frames are given to) ends this video
+// stream only: it is logged and the stream closed, the call and its audio
+// go on.
 func (v *VideoSide) receive() {
+	defer safe.Handle(nil, "mrf video", func(any) { v.close() })
 	buf := make([]byte, 2048)
 	for {
 		n, src, err := v.conn.ReadFromUDPAddrPort(buf)
@@ -233,58 +246,75 @@ func (v *VideoSide) receive() {
 			}
 			continue
 		}
-		if n < 12 || buf[0]>>6 != 2 {
+		in, ok := v.take(buf[:n], netip.AddrPortFrom(src.Addr().Unmap(), src.Port()))
+		if !ok {
 			continue
 		}
-		src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
-		v.mu.Lock()
-		if buf[1]&0x7F != v.pt || v.depack == nil {
-			v.mu.Unlock()
-			continue
-		}
-		if !v.latched {
-			// Symmetric RTP: answer where the party really is.
-			v.remote, v.latched = src, true
-			if !v.rtcpRemote.IsValid() || v.rtcpRemote.Addr() != src.Addr() {
-				v.rtcpRemote = netip.AddrPortFrom(src.Addr(), src.Port()+1)
-			}
-		}
-		seq := binary.BigEndian.Uint16(buf[2:])
-		if v.lastSeq >= 0 && int16(seq-uint16(v.lastSeq)) <= 0 {
-			v.mu.Unlock()
-			continue // late or repeated
-		}
-		lost := v.lastSeq >= 0 && seq != uint16(v.lastSeq+1)
-		v.lastSeq = int(seq)
-		v.peerSSRC = binary.BigEndian.Uint32(buf[8:])
-		off, end, ok := rtpPayloadBounds(buf[:n])
-		var frame []byte
-		var key, got bool
-		if ok {
-			frame, key, got = v.depack.Push(append([]byte(nil), buf[off:end]...), buf[1]&0x80 != 0, binary.BigEndian.Uint32(buf[4:]), lost)
-		}
-		if lost {
-			v.needKey = true
-		}
-		var pli []byte
-		var to netip.AddrPort
-		if v.needKey && time.Since(v.lastPLI) > 300*time.Millisecond && v.rtcpRemote.IsValid() {
-			v.lastPLI = time.Now()
-			pli, to = video.PLI(v.ssrc, v.peerSSRC), v.rtcpRemote
-		}
-		if got && key {
-			v.needKey = false
-		}
-		onFrame := v.onFrame
-		v.mu.Unlock()
 		v.rx.Add(1)
-		if pli != nil {
-			_, _ = v.rtcp.WriteToUDPAddrPort(pli, to)
+		if in.pli != nil {
+			_, _ = v.rtcp.WriteToUDPAddrPort(in.pli, in.pliTo)
 		}
-		if got && onFrame != nil {
-			onFrame(frame, key)
+		if in.frame != nil && in.onFrame != nil {
+			in.onFrame(in.frame, in.key)
 		}
 	}
+}
+
+// videoIn is what one packet of the party's gave: a whole frame (nil while
+// one is being assembled), a keyframe request to send, and where the frame
+// goes.
+type videoIn struct {
+	frame   []byte
+	key     bool
+	pli     []byte
+	pliTo   netip.AddrPort
+	onFrame func(frame []byte, key bool)
+}
+
+// take handles one RTP packet under the lock (released however it ends);
+// ok is false for a packet that is not the party's stream or comes late.
+func (v *VideoSide) take(p []byte, src netip.AddrPort) (in videoIn, ok bool) {
+	if len(p) < 12 || p[0]>>6 != 2 {
+		return in, false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if p[1]&0x7F != v.pt || v.depack == nil || !v.lat.take(v.e.s, src, time.Now()) {
+		return in, false
+	}
+	if to := v.lat.to(); to != v.remote {
+		// Symmetric RTP: answer where the party really is.
+		v.remote = to
+		if !v.rtcpRemote.IsValid() || v.rtcpRemote.Addr() != to.Addr() {
+			v.rtcpRemote = netip.AddrPortFrom(to.Addr(), to.Port()+1)
+		}
+	}
+	seq := binary.BigEndian.Uint16(p[2:])
+	if v.lastSeq >= 0 && int16(seq-uint16(v.lastSeq)) <= 0 {
+		return in, false // late or repeated
+	}
+	lost := v.lastSeq >= 0 && seq != uint16(v.lastSeq+1)
+	v.lastSeq = int(seq)
+	v.peerSSRC = binary.BigEndian.Uint32(p[8:])
+	var got bool
+	if off, end, ok := rtpPayloadBounds(p); ok {
+		in.frame, in.key, got = v.depack.Push(append([]byte(nil), p[off:end]...), p[1]&0x80 != 0, binary.BigEndian.Uint32(p[4:]), lost)
+	}
+	if !got {
+		in.frame, in.key = nil, false
+	}
+	if lost {
+		v.needKey = true
+	}
+	if v.needKey && time.Since(v.lastPLI) > 300*time.Millisecond && v.rtcpRemote.IsValid() {
+		v.lastPLI = time.Now()
+		in.pli, in.pliTo = video.PLI(v.ssrc, v.peerSSRC), v.rtcpRemote
+	}
+	if got && in.key {
+		v.needKey = false
+	}
+	in.onFrame = v.onFrame
+	return in, true
 }
 
 // RequestKeyframe asks the party for a keyframe (its decoder lost track).
@@ -295,6 +325,7 @@ func (v *VideoSide) RequestKeyframe() {
 }
 
 func (v *VideoSide) receiveRTCP() {
+	defer safe.Handle(nil, "mrf video RTCP", func(any) { v.close() })
 	buf := make([]byte, 1500)
 	for {
 		n, src, err := v.rtcp.ReadFromUDPAddrPort(buf)
@@ -304,11 +335,15 @@ func (v *VideoSide) receiveRTCP() {
 			}
 			continue
 		}
+		src = plain(src)
 		v.mu.Lock()
-		v.rtcpRemote = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+		party := v.lat.related(v.e.s, src.Addr())
+		if party {
+			v.rtcpRemote = src
+		}
 		onKey := v.onKey
 		v.mu.Unlock()
-		if video.KeyframeRequested(buf[:n]) && onKey != nil {
+		if party && video.KeyframeRequested(buf[:n]) && onKey != nil {
 			onKey()
 		}
 	}

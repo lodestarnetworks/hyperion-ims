@@ -201,6 +201,11 @@ type Listener struct {
 	// P-CSCF whose handsets sit behind a firewall that only lets traffic
 	// to the SIP port back in.
 	DialFromPort bool `yaml:"dial_from_port,omitempty" json:"dial_from_port,omitempty"`
+	// Origins, for a ws or wss listener, are the web sites whose pages may
+	// connect, separated by spaces or commas ("https://phone.example.com");
+	// empty lets a page from any site connect. Phones and other clients
+	// that are not browsers send no origin and are not affected.
+	Origins string `yaml:"origins,omitempty" json:"origins,omitempty"`
 }
 
 // DiameterPeer is a Diameter peer this node connects to or accepts.
@@ -210,6 +215,10 @@ type DiameterPeer struct {
 	Address      string   `yaml:"address" json:"address"`
 	Transport    string   `yaml:"transport" json:"transport"` // tcp | sctp
 	Applications []string `yaml:"applications" json:"applications"`
+	// Sources are the addresses or networks the peer may connect to this
+	// node's Diameter listeners from, besides the IP of Address. A peer
+	// that connects in and has no address needs them.
+	Sources []string `yaml:"sources,omitempty" json:"sources,omitempty"`
 }
 
 // DiameterIdentity is a function's Diameter identity.
@@ -227,6 +236,12 @@ type Diameter struct {
 	Peers              []DiameterPeer `yaml:"peers" json:"peers"`
 	WatchdogInterval   Duration       `yaml:"watchdog_interval" json:"watchdog_interval"`
 	RequestTimeout     Duration       `yaml:"request_timeout" json:"request_timeout"`
+	// AllowUnknownPeers lets hosts that are not configured peers connect
+	// to the Diameter listeners, and configured peers that have neither an
+	// address nor sources connect from anywhere. Off, each peer is admitted
+	// only from its own addresses. A configured peer's name is never
+	// admitted from another address.
+	AllowUnknownPeers bool `yaml:"allow_unknown_peers,omitempty" json:"allow_unknown_peers,omitempty"`
 }
 
 // PCSCF configures the P-CSCF.
@@ -461,6 +476,11 @@ type SCSCF struct {
 	ICSCF string `yaml:"icscf" json:"icscf"`
 	// Media anchoring for calls this S-CSCF routes to trunks.
 	Media string `yaml:"media" json:"media"` // none | builtin | rtpengine
+	// IMPUCheck decides what happens to a registration whose public
+	// identity the HSS profile of the authenticated private identity does
+	// not list: enforce (the default, also when empty) refuses it, log
+	// registers it and reports it.
+	IMPUCheck string `yaml:"impu_check,omitempty" json:"impu_check"`
 }
 
 // Auth configures authentication at the S-CSCF.
@@ -535,6 +555,11 @@ type Routing struct {
 	// ENUM looks numbers that are not this network's up in DNS before the
 	// rules (RFC 6116, TS 24.229 §5.4.3.2).
 	ENUM ENUM `yaml:"enum,omitempty" json:"enum"`
+	// TLSVerifyPeers checks the certificate of a TLS server that is neither
+	// a trunk nor one of the network's own nodes, reached by name (another
+	// network, an application server), against that name (RFC 5922). On
+	// unless set to false.
+	TLSVerifyPeers *bool `yaml:"tls_verify_peers,omitempty" json:"tls_verify_peers"`
 }
 
 // ENUM configures number lookups in DNS. A number with a SIP address
@@ -629,6 +654,17 @@ type Trunk struct {
 	TopologyHiding bool       `yaml:"topology_hiding,omitempty" json:"topology_hiding"`
 	OptionsPing    Duration   `yaml:"options_ping" json:"options_ping"`
 	Headers        []HeaderOp `yaml:"headers" json:"headers"`
+	// TLSVerify checks the carrier's certificate when the trunk is reached
+	// over TLS. On unless set to false, which accepts any certificate: anyone
+	// on the path can then read and change the calls' signalling and media
+	// keys. For a lab, or a carrier whose certificate cannot be checked.
+	TLSVerify *bool `yaml:"tls_verify,omitempty" json:"tls_verify"`
+	// TLSServerName is the name the carrier's certificate must carry
+	// (default: the host in address; for an address that is an IP, the IP).
+	TLSServerName string `yaml:"tls_server_name,omitempty" json:"tls_server_name"`
+	// TLSCA is a PEM file of the certificate authorities trusted for this
+	// trunk (default: the system's).
+	TLSCA string `yaml:"tls_ca,omitempty" json:"tls_ca"`
 }
 
 // DIDMap maps a DID to an IMPU.
@@ -702,6 +738,7 @@ type Media struct {
 	Builtin   BuiltinMedia `yaml:"builtin" json:"builtin"`
 	RTPEngine RTPEngine    `yaml:"rtpengine" json:"rtpengine"`
 	Recording Recording    `yaml:"recording" json:"recording"`
+	Policy    MediaPolicy  `yaml:"policy,omitempty" json:"policy"` // media_policy.go
 }
 
 // Recording records calls the built-in relay anchors: every call (All),
@@ -859,6 +896,12 @@ type HTTP struct {
 // node's own addresses, trunks' inbound addresses and Trusted networks
 // (other nodes of the network, which carry many users' traffic from one
 // address) are never limited.
+//
+// Trusted networks are also part of the IMS core (proxy.Engine.FromCore):
+// the functions believe the routing markers and identity headers (such as
+// P-Asserted-Identity and P-Served-User) that they send. List only the
+// network's own edge and core nodes there, never a carrier, a PBX or a
+// customer network: those are trunks or accounts.
 type SIPGuard struct {
 	// (see Overload for what servers tell each other about load)
 	Enabled     *bool    `yaml:"enabled,omitempty" json:"enabled"`
@@ -878,6 +921,15 @@ type SIPGuard struct {
 	// away for twice as long as the last time, up to this (a day unless
 	// set), and is remembered that long after its ban ends.
 	MaxBan Duration `yaml:"max_ban,omitempty" json:"max_ban"`
+	// IPv6Prefix is how many leading bits of an IPv6 source address the
+	// guard counts as one sender (64 when 0): a handset on the IMS APN,
+	// like any host on a LAN, has a /64 and can send from any address in
+	// it. 128 limits every address apart, for a network that puts many
+	// SIP accounts in one /64 (an office LAN), at the cost of letting a
+	// host with a /64 step around its limit and its ban. It is left 0
+	// rather than filled in, so that a configuration file written by this
+	// version still loads in an earlier one.
+	IPv6Prefix int `yaml:"ipv6_prefix,omitempty" json:"ipv6_prefix"`
 }
 
 // DefaultScanners are User-Agents of SIP scanning tools.
@@ -912,6 +964,20 @@ type Performance struct {
 	// 2048).
 	MemLimitMB int `yaml:"memory_limit_mb" json:"memory_limit_mb"`
 	UDPWorkers int `yaml:"udp_workers" json:"udp_workers"`
+	// StreamIdle is how long a TCP, TLS or WebSocket connection may carry
+	// nothing before it is closed (default 1h: a phone's connection is its
+	// registration's flow, kept up by its keepalives).
+	StreamIdle Duration `yaml:"stream_idle,omitempty" json:"stream_idle"`
+	// MaxStreams and MaxStreamsPerSource bound the stream connections that
+	// others open to this node, in all and from one address (an IPv6 /64
+	// counting as one); defaults 65536 and 256. The network's own nodes
+	// (sip_guard.trusted, the cluster) are not limited.
+	MaxStreams          int `yaml:"max_streams,omitempty" json:"max_streams"`
+	MaxStreamsPerSource int `yaml:"max_streams_per_source,omitempty" json:"max_streams_per_source"`
+	// StreamFirstMessage is how long a connection another node or a phone
+	// opens may go without a complete SIP message before it is closed
+	// (default 30s). Keepalives (an RFC 5626 double CRLF) start it again.
+	StreamFirstMessage Duration `yaml:"stream_first_message,omitempty" json:"stream_first_message"`
 }
 
 // DataDir is where state lives.
@@ -936,14 +1002,17 @@ type Security struct {
 type APIKey struct {
 	Name string `yaml:"name" json:"name"`
 	Hash string `yaml:"hash" json:"-"` // SHA-256 of the key, hex
-	// Scopes: read (every GET), accounts (SIP accounts), services
-	// (subscribers' services and voicemail), admin (everything).
+	// Scopes: read (status, registrations, calls, CDRs, events; no
+	// configuration, credentials or content), accounts (SIP accounts),
+	// services (subscribers' services, voicemail and faxes), content
+	// (recordings, voicemail and faxes), trace (SIP traces), admin
+	// (everything).
 	Scopes  []string  `yaml:"scopes" json:"scopes"`
 	Created time.Time `yaml:"created" json:"created"`
 }
 
 // APIScopes are the scopes an API key may have.
-var APIScopes = []string{"read", "accounts", "services", "admin"}
+var APIScopes = []string{"read", "accounts", "services", "content", "trace", "admin"}
 
 // ---------------------------------------------------------------- defaults
 
@@ -1283,6 +1352,15 @@ func (c *Config) Validate() error {
 			add("admission.%s must be between 0 and 100000000", k)
 		}
 	}
+	for k, n := range map[string]int64{"per_source_handlers": c.Admission.PerSourceHandlers, "per_source_server_transactions": c.Admission.PerSourceServer} {
+		if n < -1 || n > 100000000 {
+			add("admission.%s must be -1 (no limit) or between 0 and 100000000", k)
+		}
+	}
+	// The admission shares use it whether or not the guard is on.
+	if p := c.SIPGuard.IPv6Prefix; p != 0 && (p < 48 || p > 128) {
+		add("sip_guard.ipv6_prefix must be between 48 and 128")
+	}
 	if c.IMS.Domain == "" {
 		add("ims.domain is required")
 	}
@@ -1510,9 +1588,11 @@ func (c *Config) Validate() error {
 		add("performance.gogc -1 needs memory_limit_mb (at least 256): the collector runs only at that limit")
 	}
 	c.validateMedia(add)
+	c.validateMediaPolicy(add)
 	c.validateTAS(add)
 	c.validateSMS(add)
 	c.validateAccounts(add)
+	c.validateSCSCF(add)
 	for _, name := range c.Accounts.CarrierIngressListeners {
 		found := false
 		for _, retail := range c.Accounts.Listeners {
@@ -1535,6 +1615,8 @@ func (c *Config) Validate() error {
 	}
 	c.validateCluster(add)
 	c.validateTURN(add)
+	c.validateDiameter(add)
+	c.validateTransport(add)
 	if h := c.Routing.Hook; h.URL != "" {
 		if !strings.HasPrefix(h.URL, "http://") && !strings.HasPrefix(h.URL, "https://") {
 			add("routing.hook.url %q: an http:// or https:// URL", h.URL)
@@ -1819,6 +1901,15 @@ type Admission struct {
 	Handlers int64 `yaml:"handlers,omitempty" json:"handlers"`
 	Server   int64 `yaml:"server_transactions,omitempty" json:"server_transactions"`
 	Client   int64 `yaml:"client_transactions,omitempty" json:"client_transactions"`
+	// PerSourceHandlers and PerSourceServer are the most of the handlers
+	// and server_transactions one sender may hold at once (an IPv4
+	// address, or an IPv6 prefix of sip_guard.ipv6_prefix bits), so that
+	// one sender cannot take them from everyone else: a sixteenth of each
+	// when 0, at least 64 handlers and 1024 server transactions. -1 turns
+	// the limit off. The senders the flood guard trusts (this node, the
+	// other nodes of the network, trunks, sip_guard.trusted) have no limit.
+	PerSourceHandlers int64 `yaml:"per_source_handlers,omitempty" json:"per_source_handlers"`
+	PerSourceServer   int64 `yaml:"per_source_server_transactions,omitempty" json:"per_source_server_transactions"`
 }
 
 // Overload is SIP overload control between servers (RFC 7339, the

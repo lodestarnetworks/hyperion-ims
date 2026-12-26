@@ -87,6 +87,9 @@ func parseAMR(p []byte, wb, octet bool) ([]amrFrame, error) {
 				return nil, err
 			}
 			tocs = append(tocs, toc{ft: b >> 3 & 0x0F, q: b>>2&1 == 1})
+			if len(tocs) > maxFrames {
+				return nil, errTooManyFrames
+			}
 			if b&0x80 == 0 {
 				break
 			}
@@ -101,6 +104,9 @@ func parseAMR(p []byte, wb, octet bool) ([]amrFrame, error) {
 				return nil, err
 			}
 			tocs = append(tocs, toc{ft: e >> 1 & 0x0F, q: e&1 == 1})
+			if len(tocs) > maxFrames {
+				return nil, errTooManyFrames
+			}
 			if e&0x20 == 0 {
 				break
 			}
@@ -215,6 +221,24 @@ type amrNative interface {
 // AMR's bit rates by mode (AMR-WB's are amrWBRates, with EVS).
 var amrNBRates = []int{4750, 5150, 5900, 6700, 7400, 7950, 10200, 12200}
 
+// amrSpeechModes is the number of speech modes: AMR 0 to 7, AMR-WB 0 to 8
+// (the next frame type is SID, which carries no speech). The libraries
+// take an encoder mode as a table index, so no other value reaches them.
+func amrSpeechModes(wb bool) int {
+	if wb {
+		return len(amrWBRates)
+	}
+	return len(amrNBRates)
+}
+
+// amrFrameSamples is the PCM of one 20 ms frame (8 or 16 kHz).
+func amrFrameSamples(wb bool) int {
+	if wb {
+		return 320
+	}
+	return 160
+}
+
 // amrWBRate is the rate the AMR-WB encoder aims for when the session names
 // no mode-set: 12.65 kbit/s, the VoLTE default (GSMA IR.92), unless set.
 var amrWBRate atomic.Int64
@@ -249,19 +273,16 @@ func amrMode(wb, octet bool, set []int, maxKbps int) int {
 		if target == 0 {
 			target = 12650
 		}
-		want = slices.Index(rates, target)
+		if want = slices.Index(rates, target); want < 0 {
+			want = 2
+		}
 	}
+	// Only the codec's speech modes count; a set naming none of them is no
+	// set.
+	set = slices.DeleteFunc(slices.Clone(set), func(m int) bool { return m < 0 || m >= len(rates) })
 	allowed := func(m int) bool { return len(set) == 0 || slices.Contains(set, m) }
 	if len(set) > 0 {
-		want = -1
-		for _, m := range set {
-			if m >= 0 && m < len(rates) && m > want {
-				want = m
-			}
-		}
-		if want < 0 {
-			return set[0]
-		}
+		want = slices.Max(set)
 	}
 	fits := func(m int) bool {
 		if maxKbps <= 0 {
@@ -288,13 +309,21 @@ func amrMode(wb, octet bool, set []int, maxKbps int) int {
 	return want
 }
 
+// checkAMR refuses session parameters the codec cannot honour.
+func checkAMR(p map[string]string) error {
+	if p["crc"] == "1" || p["robust-sorting"] == "1" || (p["interleaving"] != "" && p["interleaving"] != "0") {
+		return fmt.Errorf("%w: AMR with crc, robust sorting or interleaving", ErrUnsupported)
+	}
+	return nil
+}
+
 func newAMR(wb bool, fmtp string, maxKbps int) (Codec, error) {
 	p := fmtpParams(fmtp)
-	if p["crc"] == "1" || p["robust-sorting"] == "1" || (p["interleaving"] != "" && p["interleaving"] != "0") {
-		return nil, fmt.Errorf("%w: AMR with crc, robust sorting or interleaving", ErrUnsupported)
+	if err := checkAMR(p); err != nil {
+		return nil, err
 	}
 	a := &amr{wb: wb, octet: p["octet-align"] == "1"}
-	a.mode = amrMode(wb, a.octet, modeSet(p["mode-set"]), maxKbps)
+	a.mode = amrMode(wb, a.octet, modeSet(p["mode-set"], amrSpeechModes(wb)), maxKbps)
 	var err error
 	if a.dec, err = openAMR(wb, false); err != nil {
 		return nil, err

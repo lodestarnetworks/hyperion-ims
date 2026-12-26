@@ -60,13 +60,25 @@ type SMS struct {
 	// keeps its own queue and retries, as a kamailio-smsc deployment's
 	// does: the same endpoints, request bodies and result callbacks.
 	Dispatch SMSDispatch `yaml:"dispatch" json:"dispatch"`
+	// SpecialFrom is a regular expression for the senders (numbers
+	// without '+') that may send what otherwise only the network sends a
+	// handset: (U)SIM and handset data download (OTA), silent (Type 0)
+	// messages, message waiting indications and WAP push. Empty (default):
+	// no subscriber may; such a message is refused before the routes that
+	// decode messages. A raw route takes it as it came, for its service to
+	// judge.
+	SpecialFrom string `yaml:"special_from,omitempty" json:"special_from"`
 }
 
 // SMSRoute is one rule for messages from handsets.
 type SMSRoute struct {
 	Name string `yaml:"name" json:"name"`
 	// To and From are regular expressions for the destination and the
-	// sender (numbers without '+'). Empty matches any.
+	// sender (numbers without '+'). Empty matches any. The destination is
+	// as the handset sent it: a number written nationally ("07...") or
+	// with the international prefix ("0044...") is matched so, and a
+	// route for a number covers each form (field to_e164 has the number
+	// in international form).
 	To   string `yaml:"to" json:"to"`
 	From string `yaml:"from" json:"from"`
 	// Action is deliver (queue the message for a handset of this
@@ -96,7 +108,7 @@ type SMSRoute struct {
 	// Format is form (default) or json.
 	Format string `yaml:"format" json:"format"`
 	// Fields lists what is sent, in order, as "name" or "name=source":
-	// from, to, text, text_b64, sip_call_id, cseq, rp_reference,
+	// from, to, to_e164, text, text_b64, sip_call_id, cseq, rp_reference,
 	// tp_reference, dcs, pid, multipart_reference, multipart_parts,
 	// multipart_part, rpdu_hex, tpdu_hex, status_report, served.
 	Fields []string `yaml:"fields" json:"fields"`
@@ -121,6 +133,49 @@ type SMSQueue struct {
 	// ReportTimeout is how long to wait for a handset's RP-ACK once it
 	// has taken the MESSAGE.
 	ReportTimeout Duration `yaml:"report_timeout" json:"report_timeout"`
+	// The settings below are left out of a saved file while unset (zero
+	// stands for the default), so that earlier versions still load it.
+
+	// OffNet is what becomes of a handset's message for a number the
+	// network knows to be another network's (routing.on_net, or the
+	// routing directory): refuse (the default: an RP-ERROR with cause 1 at
+	// once, as the server cannot hand messages to other networks) or
+	// queue (tried here until it expires, as earlier versions did; only
+	// for an on_net list that misses some of the network's numbers).
+	OffNet string `yaml:"off_net,omitempty" json:"off_net"`
+	// MaxSending is how many handsets the queue sends to at once (default
+	// 100, negative for no limit); the rest wait their turn. A handset
+	// that has taken its message and has yet to report on it, or has not
+	// answered within a few seconds, is waited for without holding up the
+	// others, up to ten times as many as this.
+	MaxSending int `yaml:"max_sending,omitempty" json:"max_sending"`
+	// MaxValidity caps the validity period a handset asks for (default 7
+	// days, or validity when that is longer).
+	MaxValidity Duration `yaml:"max_validity,omitempty" json:"max_validity"`
+	// MaxMessages, MaxPerSender and MaxPerDestination cap the messages
+	// waiting: in all (default 50000), from one handset (500) and for one
+	// handset (1000); negative for no limit. A message past a cap is
+	// refused (RP-Cause 42, congestion; 503 from the API), and a full
+	// queue raises the event sms.queue_full. Messages from the API count
+	// towards the first and the last; the network's own notices (a
+	// voicemail waiting) towards the first only, so that what others send
+	// a handset cannot keep them out.
+	MaxMessages       int `yaml:"max_messages,omitempty" json:"max_messages"`
+	MaxPerSender      int `yaml:"max_per_sender,omitempty" json:"max_per_sender"`
+	MaxPerDestination int `yaml:"max_per_destination,omitempty" json:"max_per_destination"`
+	// SenderRate is how many messages a minute one handset may give the
+	// queue, in bursts of up to as many (default 120; negative for no
+	// limit). Past it a message is refused with RP-Cause 42.
+	SenderRate int `yaml:"sender_rate,omitempty" json:"sender_rate"`
+}
+
+// MaxValidityOrDefault is the longest a message may wait: max_validity, or
+// by default 7 days or validity when that is longer.
+func (q SMSQueue) MaxValidityOrDefault() time.Duration {
+	if q.MaxValidity.Duration != 0 {
+		return q.MaxValidity.Duration
+	}
+	return max(7*24*time.Hour, q.Validity.Duration)
 }
 
 // SMSHTTP is the server's HTTP listener.
@@ -163,7 +218,7 @@ type SMSCredential struct {
 }
 
 // SMSFields are the values a webhook route can send.
-var SMSFields = []string{"from", "to", "text", "text_b64", "sip_call_id", "cseq", "rp_reference", "tp_reference", "dcs", "pid",
+var SMSFields = []string{"from", "to", "to_e164", "text", "text_b64", "sip_call_id", "cseq", "rp_reference", "tp_reference", "dcs", "pid",
 	"multipart_reference", "multipart_parts", "multipart_part", "rpdu_hex", "tpdu_hex", "status_report", "served"}
 
 // SMSFormFields is what a form webhook sends when no fields are given:
@@ -252,6 +307,9 @@ func (c *Config) applySMSDefaults() {
 	if q.ReportTimeout.Duration == 0 {
 		q.ReportTimeout = D(45 * time.Second)
 	}
+	// off_net, max_sending, max_validity, max_messages, max_per_sender,
+	// max_per_destination and sender_rate keep zero for their defaults,
+	// which the SMS server applies, so that a saved file leaves them out.
 	if s.Dispatch.Credential.From == "" {
 		s.Dispatch.Credential.From = "150"
 	}
@@ -286,6 +344,11 @@ func (c *Config) validateSMS(add func(string, ...any)) {
 	}
 	if s.ServiceCentre != "" && !regexp.MustCompile(`^\+?[0-9]{3,20}$`).MatchString(s.ServiceCentre) {
 		add("sms.service_centre must be a number")
+	}
+	if s.SpecialFrom != "" {
+		if _, err := regexp.Compile(s.SpecialFrom); err != nil {
+			add("sms.special_from: bad expression %q: %v", s.SpecialFrom, err)
+		}
 	}
 	known := map[string]bool{}
 	for _, f := range SMSFields {
@@ -340,6 +403,12 @@ func (c *Config) validateSMS(add func(string, ...any)) {
 	}
 	if s.Queue.MaxParts < 1 || s.Queue.MaxParts > 255 {
 		add("sms.queue.max_parts must be between 1 and 255")
+	}
+	if s.Queue.OffNet != "" && s.Queue.OffNet != "refuse" && s.Queue.OffNet != "queue" {
+		add("sms.queue.off_net must be refuse or queue")
+	}
+	if s.Queue.MaxValidity.Duration != 0 && s.Queue.MaxValidity.Duration < s.Queue.Validity.Duration {
+		add("sms.queue.max_validity must be at least sms.queue.validity")
 	}
 	if s.HTTP.Listen != "" {
 		if _, err := netip.ParseAddrPort(s.HTTP.Listen); err != nil {

@@ -2,6 +2,7 @@ package tas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // RatingStatus covers one node. Pending includes jobs in a worker or waiting
@@ -187,47 +189,82 @@ func (t *TAS) submitSettlement(j *settlement) {
 }
 
 func (t *TAS) completionWorker(ctx context.Context) {
+	defer safe.Recover(t.Log, "tas rating completion worker")
 	q := &t.rating.queue
 	for j := range q.jobs {
 		if ctx.Err() != nil && q.state.Durable {
 			return
 		}
-		q.mu.Lock()
-		q.state.Completing++
-		q.mu.Unlock()
-		_, err := runRating(ctx, j.command, "complete", j.id, strconv.Itoa(j.seconds))
-		if err == nil && q.state.Durable {
-			if e := q.acknowledge(j); e != nil {
-				t.ratingFault(e)
-			}
+		t.complete(ctx, j)
+	}
+}
+
+// errCompletionStopped is the failure of a completion that stopped on a
+// panic.
+var errCompletionStopped = errors.New("the completion stopped on an error")
+
+// complete tells the rating helper how long one call lasted. A panic in
+// it (in a log or event hook, say) ends that job only, logged and
+// counted, and the worker goes on with the next. A job whose outcome was
+// not yet counted is counted then, by the helper's answer, as it would
+// have been: one the helper took is complete (a durable record it could
+// not acknowledge stays on disk, as after a storage fault); one it did
+// not take, or that stopped before it answered, has failed, to be
+// settled by hand or, durable, tried again later.
+func (t *TAS) complete(ctx context.Context, j *settlement) {
+	q := &t.rating.queue
+	q.mu.Lock()
+	q.state.Completing++
+	q.mu.Unlock()
+	err, counted := errCompletionStopped, false
+	defer safe.Handle(t.Log, "tas rating completion", func(any) {
+		if !counted && q.completed(j, err == nil) && err != nil {
+			safe.Run(t.Log, "tas rating completion", func() { t.completionFailed(j, err) })
 		}
-		q.mu.Lock()
-		q.state.Completing--
-		if err == nil {
-			q.state.Completed++
-			q.state.Pending--
-			if j.attempts > 0 {
-				q.state.Retrying--
-			}
-		} else {
-			q.state.CompletionFailures++
-			if !q.state.Durable {
-				q.state.Pending--
-			} else if !q.closed {
-				q.retry(j)
-			}
-		}
-		firstFailure := j.attempts <= 1
-		q.mu.Unlock()
-		if err != nil && firstFailure {
-			action := "settle by hand"
-			if q.state.Durable {
-				action = "queued for retry"
-			}
-			t.Log.Error("rating completion failed: "+action, "call", j.id, "seconds", j.seconds, "err", err)
-			t.Emit("tas.rating", "tas", j.id, fmt.Sprintf("Completion of call %s (%d s) failed: %s", j.id, j.seconds, action), nil)
+	})
+	_, err = runRating(ctx, j.command, "complete", j.id, strconv.Itoa(j.seconds))
+	if err == nil && q.state.Durable {
+		if e := q.acknowledge(j); e != nil {
+			t.ratingFault(e)
 		}
 	}
+	counted = true
+	if firstFailure := q.completed(j, err == nil); err != nil && firstFailure {
+		t.completionFailed(j, err)
+	}
+}
+
+// completed counts a job's outcome (ok: the helper took it) and reports
+// whether the job has failed at most once.
+func (q *ratingQueue) completed(j *settlement, ok bool) (firstFailure bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.state.Completing--
+	if ok {
+		q.state.Completed++
+		q.state.Pending--
+		if j.attempts > 0 {
+			q.state.Retrying--
+		}
+	} else {
+		q.state.CompletionFailures++
+		if !q.state.Durable {
+			q.state.Pending--
+		} else if !q.closed {
+			q.retry(j)
+		}
+	}
+	return j.attempts <= 1
+}
+
+// completionFailed reports a job's first failure.
+func (t *TAS) completionFailed(j *settlement, err error) {
+	action := "settle by hand"
+	if t.rating.queue.state.Durable {
+		action = "queued for retry"
+	}
+	t.Log.Error("rating completion failed: "+action, "call", j.id, "seconds", j.seconds, "err", err)
+	t.Emit("tas.rating", "tas", j.id, fmt.Sprintf("Completion of call %s (%d s) failed: %s", j.id, j.seconds, action), nil)
 }
 
 // Back off per UUID. A bad record cannot occupy a worker during its wait
@@ -239,6 +276,7 @@ func (q *ratingQueue) retry(j *settlement) {
 	pause := time.Second << min(j.attempts, 5)
 	j.attempts++
 	q.retries[j] = time.AfterFunc(pause+rand.N(pause), func() {
+		defer safe.Recover(nil, "tas rating completion retry") // the node's log
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		delete(q.retries, j)

@@ -90,6 +90,13 @@ func (a *App) startCluster(cfg *config.Config) error {
 		wants = append(wants, NSMedia)
 	}
 	cl.SetLocal(roles, sipAddrs, wants, cfg.HTTP.Listen)
+	// This build's P-CSCF vouches for its handsets' transfers; a TAS lets
+	// a subscriber registered only through an older node's, which does
+	// not, transfer without the proof (tas.TAS.SetOlderPCSCF).
+	cl.SetTransferProof(true)
+	if a.T != nil {
+		a.T.SetOlderPCSCF(func(path string) bool { return olderPCSCF(cl.Members(), path) })
+	}
 	cl.SetStats(a.clusterStats)
 	cl.OnMember = a.onMember
 	cl.OnCertificate = func(exp time.Time) {
@@ -109,6 +116,7 @@ func (a *App) startCluster(cfg *config.Config) error {
 	if err := cl.Start(); err != nil {
 		return err
 	}
+	a.watchCore(cl)
 	a.Env.Emit("cluster.start", "cluster", cl.Name(), fmt.Sprintf("Joined cluster %s as %s (site %s)", cl.ClusterName(), cl.Name(), cl.Site()), nil)
 	return nil
 }
@@ -144,6 +152,38 @@ func (a *App) clusterRoles(cfg *config.Config) ([]string, map[string][]string) {
 	}
 	sort.Strings(roles)
 	return roles, addrs
+}
+
+// olderPCSCF reports whether path, the first Path entry of a handset's
+// registration, which the P-CSCF the handset registered through wrote
+// (its core listener's URI), is a P-CSCF of another node of the cluster
+// that gives no proof of its handsets' transfers, as nodes built before
+// the proof do (cluster.Member.TransferProof): by the transport, address
+// and port the node advertises for its P-CSCF (clusterRoles), as heard
+// from the node itself. This node's P-CSCF, one of a node that gives the
+// proof or has left, and one no node advertises are not; neither is one
+// that two nodes advertise, unless neither gives the proof.
+func olderPCSCF(members []cluster.Member, path string) bool {
+	a, err := sip.ParseAddr(path)
+	if err != nil || a.URI.Scheme != "sip" || a.URI.Host == "" {
+		return false
+	}
+	proto := a.URI.Transport()
+	if proto == "" {
+		proto = "udp"
+	}
+	want := proto + ":" + sip.HostPort(a.URI.HostAddr(), a.URI.PortOrDefault())
+	older := false
+	for _, m := range members {
+		if !slices.ContainsFunc(m.SIP["pcscf"], func(s string) bool { return strings.EqualFold(s, want) }) {
+			continue
+		}
+		if m.Self || m.TransferProof || m.State == "left" {
+			return false
+		}
+		older = true
+	}
+	return older
 }
 
 func clusterWants(roles []string) []string {
@@ -502,17 +542,10 @@ func (a *App) adoptSMS() {
 
 // ---------------------------------------------------------------- SIP accounts
 
-func (a *App) replicateAccounts(cl *cluster.Cluster) error {
-	if a.A == nil {
-		return nil
-	}
-	users := a.A.Users
-	// Do not rewrite the full account directory once for every replicated
-	// item on restart. Synced identities stay authoritative on this node.
-	var upserts []accounts.User
-	var deleted []string
-	invalid := 0
-	for _, it := range cl.Items(NSAcct) {
+// accountItems splits replicated account items into the accounts to store
+// and the names to remove; invalid counts those that are not accounts.
+func accountItems(items []cluster.Item) (upserts []accounts.User, deleted []string, invalid int) {
+	for _, it := range items {
 		if it.Del {
 			deleted = append(deleted, it.Key)
 			continue
@@ -524,6 +557,17 @@ func (a *App) replicateAccounts(cl *cluster.Cluster) error {
 		}
 		upserts = append(upserts, u)
 	}
+	return upserts, deleted, invalid
+}
+
+func (a *App) replicateAccounts(cl *cluster.Cluster) error {
+	if a.A == nil {
+		return nil
+	}
+	users := a.A.Users
+	// Do not rewrite the full account directory once for every replicated
+	// item on restart. Synced identities stay authoritative on this node.
+	upserts, deleted, invalid := accountItems(cl.Items(NSAcct))
 	skipped, err := users.ApplyReplicated(upserts, deleted)
 	if err != nil {
 		return err
@@ -552,16 +596,16 @@ func (a *App) replicateAccounts(cl *cluster.Cluster) error {
 		}
 	}
 	users.OnChange = pubUser
-	cl.Handle(NSAcct, func(it cluster.Item) {
-		if it.Del {
-			_ = users.DeleteReplicated(it.Key)
-			return
+	// A batch of accounts from another node is applied in one rewrite of
+	// the account directory, not one rewrite (and sync) per account.
+	cl.HandleBatch(NSAcct, func(items []cluster.Item) {
+		upserts, deleted, invalid := accountItems(items)
+		skipped, err := users.ApplyReplicated(upserts, deleted)
+		if err != nil {
+			a.Log.Warn("replicated accounts not stored", "count", len(items), "err", err)
 		}
-		var u accounts.User
-		if err := json.Unmarshal(it.Data, &u); err == nil && u.Username == it.Key {
-			if err := users.PutReplicated(u); err != nil {
-				a.Log.Warn("replicated account not stored", "user", u.Username, "err", err)
-			}
+		if skipped+invalid > 0 {
+			a.Log.Warn("invalid or conflicting replicated account records", "count", skipped+invalid)
 		}
 	})
 	// Where phones are registered.
@@ -945,6 +989,9 @@ func (a *App) clusterBanned(ip netip.Addr, until time.Time, reason string) {
 
 // ClusterUnbanned publishes a ban lifted here.
 func (a *App) ClusterUnbanned(ip netip.Addr) {
+	if g := a.Engine.Guard.Load(); g != nil {
+		ip = g.Sender(ip).Addr() // the name clusterBanned published it under
+	}
 	if cl := a.Cluster; cl != nil {
 		cl.Delete(NSBan, ip.String())
 	}

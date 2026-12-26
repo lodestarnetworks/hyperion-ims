@@ -151,7 +151,17 @@ func Decode(b []byte) (*Message, error) {
 }
 
 // ReadMessage reads one length-delimited message from r.
-func ReadMessage(r io.Reader) ([]byte, error) {
+func ReadMessage(r io.Reader) ([]byte, error) { return readMessage(r, MaxMessageSize) }
+
+// readChunk is the most memory set aside for a message before its bytes
+// arrive.
+const readChunk = 64 << 10
+
+// readMessage reads one message of at most limit bytes. The buffer grows
+// with the bytes received, doubling from readChunk, instead of being
+// allocated at the length the header announces: a connection that
+// announces a large message and sends nothing more costs little.
+func readMessage(r io.Reader, limit int) ([]byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
@@ -160,15 +170,24 @@ func ReadMessage(r io.Reader) ([]byte, error) {
 		return nil, ErrUnsupportedVersion
 	}
 	l := int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
-	if l < headerLen || l > MaxMessageSize {
+	if l < headerLen || l > limit {
 		return nil, fmt.Errorf("diameter: invalid message length %d", l)
 	}
-	buf := make([]byte, l)
+	buf := make([]byte, min(l, readChunk))
 	copy(buf, hdr[:])
-	if _, err := io.ReadFull(r, buf[4:]); err != nil {
-		return nil, err
+	got := len(hdr)
+	for {
+		if _, err := io.ReadFull(r, buf[got:]); err != nil {
+			return nil, err
+		}
+		if len(buf) == l {
+			return buf, nil
+		}
+		got = len(buf)
+		next := make([]byte, min(l, 2*len(buf)))
+		copy(next, buf)
+		buf = next
 	}
-	return buf, nil
 }
 
 // Answer creates an answer skeleton for a request: same command, application

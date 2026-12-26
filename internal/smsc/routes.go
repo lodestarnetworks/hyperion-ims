@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -62,13 +63,17 @@ func compileRoute(rc config.SMSRoute, log *slog.Logger) (*route, error) {
 	return rt, nil
 }
 
-// mo is a decoded SMS-SUBMIT from a handset.
+// mo is a decoded SMS-SUBMIT from a handset. to is its destination as the
+// handset sent it (digits without '+'), which routes match and webhooks
+// get, as in earlier versions; dest is the number the network knows the
+// subscriber by (destination), which the message is queued for and
+// webhooks get as to_e164.
 type mo struct {
-	in  incoming
-	rp  *sms.RP
-	sub *sms.Submit
-	ud  sms.UserData
-	to  string
+	in       incoming
+	rp       *sms.RP
+	sub      *sms.Submit
+	ud       sms.UserData
+	to, dest string
 }
 
 func (rt *route) matches(m *mo) bool {
@@ -97,6 +102,11 @@ func (s *SMSC) submit(in incoming, rp *sms.RP) {
 		s.Log.Warn("SMS: a message without one asserted identity was ignored")
 		return
 	}
+	// A raw route takes the relay message as it came, before it is decoded,
+	// and hands it to the operator's own service (or drops it). Nothing
+	// reaches a handset from it, so what it carries is the service's to
+	// judge: a SIM's proof of receipt (TS 31.115) or a test of the special
+	// messages below goes to it as any other message does.
 	for _, rt := range k.routes {
 		if rt.Raw && (rt.from == nil || rt.from.MatchString(in.number)) {
 			s.take(k, rt, &mo{in: in, rp: rp})
@@ -109,14 +119,23 @@ func (s *SMSC) submit(in incoming, rp *sms.RP) {
 		s.Log.Warn("SMS: a handset's RP-DATA held no usable SMS-SUBMIT", "err", err)
 		return
 	}
+	// What only the network sends a handset is refused from a subscriber
+	// before the other routes can pass it on: delivered, it would come
+	// from the network's own service centre.
+	if fcs, what := special(sub); fcs >= 0 && !k.mayBeSpecial(in.number) {
+		s.count("mo", "special_refused")
+		s.Log.Info("SMS: a handset's message was refused: subscribers may not send " + what)
+		s.toHandset(in.number, in.uri, sms.ErrorReport(rp.Ref, sms.CauseTransferRejected, byte(fcs), time.Now()))
+		return
+	}
 	ud, err := sub.UserData()
 	if err != nil {
 		s.count("mo", "malformed")
 		s.Log.Warn("SMS: a handset's SMS-SUBMIT has malformed user data")
 		return
 	}
-	m := &mo{in: in, rp: rp, sub: sub, ud: ud, to: strings.TrimPrefix(sub.DA.Value, "+")}
-	if sub.DA.TON == sms.TONAlphanumeric || !numberRe.MatchString(m.to) || !numberRe.MatchString(in.number) ||
+	m := &mo{in: in, rp: rp, sub: sub, ud: ud, to: strings.TrimPrefix(sub.DA.Value, "+"), dest: destination(k.numbering.nums, sub.DA)}
+	if sub.DA.TON == sms.TONAlphanumeric || !numberRe.MatchString(m.dest) || !numberRe.MatchString(in.number) ||
 		len(ud.Text) == 0 && len(ud.Data) == 0 {
 		s.count("mo", "invalid")
 		s.Log.Warn("SMS: a message with an unusable sender, destination or text was ignored")
@@ -143,7 +162,35 @@ func (s *SMSC) take(k *compiled, rt *route, m *mo) {
 		s.st.route(rt.Name, "rejected")
 		s.toHandset(m.in.number, m.in.uri, sms.Error(m.rp.Ref, byte(rt.Cause)))
 	case "deliver":
-		if err := s.q.fromSubmit(k, m); err != nil {
+		// RP-Cause 42, congestion, with TP-FCS SC busy (TS 24.011
+		// §8.2.5.4, TS 23.040 §9.2.3.22): the handset may try later.
+		busy := sms.ErrorReport(m.rp.Ref, sms.CauseCongestion, sms.FCSBusy, time.Now())
+		var refuse []byte
+		switch {
+		case !s.rates.allow(m.in.number, limitOf(k.cfg.Queue.SenderRate, 120), time.Now()):
+			s.count("mo", "rate_limited")
+			refuse = busy
+		case s.offNet(k, m.dest):
+			// RP-Cause 1, unassigned (unallocated) number: no route
+			// leads to another network.
+			s.count("mo", "off_net")
+			s.warnOffNet()
+			refuse = sms.Error(m.rp.Ref, sms.CauseUnassignedNumber)
+		case s.q.isUnknown(m.dest):
+			s.count("mo", "unknown")
+			refuse = sms.Error(m.rp.Ref, sms.CauseUnassignedNumber)
+		}
+		if refuse != nil {
+			s.st.route(rt.Name, "refused")
+			s.toHandset(m.in.number, m.in.uri, refuse)
+			return
+		}
+		if err := s.q.fromSubmit(k, m); errors.Is(err, errCongested) {
+			s.count("mo", "congested")
+			s.st.route(rt.Name, "refused")
+			s.toHandset(m.in.number, m.in.uri, busy)
+			return
+		} else if err != nil {
 			// No acknowledgement: the handset will try again.
 			s.count("mo", "queue_failed")
 			s.st.route(rt.Name, "failed")
@@ -185,7 +232,7 @@ func (m *mo) values() map[string]string {
 		"rpdu_hex": hex.EncodeToString(m.in.body), "tpdu_hex": hex.EncodeToString(m.rp.UserData), "served": m.in.uri,
 	}
 	if m.sub != nil {
-		v["to"] = m.to
+		v["to"], v["to_e164"] = m.to, m.dest
 		v["tp_reference"] = strconv.Itoa(int(m.sub.MR))
 		v["dcs"] = strconv.Itoa(int(m.sub.DCS))
 		v["pid"] = strconv.Itoa(int(m.sub.PID))

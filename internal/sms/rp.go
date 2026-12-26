@@ -154,6 +154,13 @@ func Error(ref byte, cause byte) []byte {
 	return (&RP{Type: RPErrorNet, Ref: ref, Cause: cause}).Bytes()
 }
 
+// ErrorReport answers a handset's RP-DATA as refused, with an RP-Cause
+// and an SMS-SUBMIT-REPORT giving the TP-Failure-Cause fcs (TS 24.011
+// §7.3.4, TS 23.040 §9.2.2.2a).
+func ErrorReport(ref, cause, fcs byte, at time.Time) []byte {
+	return (&RP{Type: RPErrorNet, Ref: ref, Cause: cause, UserData: SubmitReport(int(fcs), at.UTC())}).Bytes()
+}
+
 // DataToMS wraps a TPDU (an SMS-DELIVER or SMS-STATUS-REPORT) in an
 // RP-DATA from the service centre sc.
 func DataToMS(ref byte, sc Address, tpdu []byte) []byte {

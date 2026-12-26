@@ -109,11 +109,16 @@ func (t *TAS) serveSimservs(w http.ResponseWriter, r *http.Request, key, node st
 				status = http.StatusNotFound
 				return lookupErr
 			}
+			before := svc.Forwarding
 			if err := applyNode(t, svc, node, r.Method, body); err != nil {
 				status = http.StatusConflict
 				return err
 			}
 			t.normalizeForwarding(svc)
+			if err := t.newForwardingAllowed(key, before, *svc); err != nil {
+				status = http.StatusConflict
+				return err
+			}
 			if code := xcapPrecondition(r, tag); code != 0 {
 				status = code
 				return errors.New(http.StatusText(code))

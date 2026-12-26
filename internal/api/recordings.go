@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media"
 )
@@ -57,6 +58,10 @@ func (s *Server) recording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	// A player fetches a recording in ranges: the first one is the access.
+	if rg := r.Header.Get("Range"); rg == "" || strings.HasPrefix(rg, "bytes=0-") {
+		s.contentAccess(r, "Recording "+filepath.Base(p), filepath.Base(p))
+	}
 	st, _ := f.Stat()
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(p)+`"`)

@@ -10,8 +10,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"math/rand/v2"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -24,10 +26,12 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	d "lodestarnetworks.co.uk/hyperion-ims/internal/diameter"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/ipsec"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/metrics"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/n5"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/reginfo"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/rx"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/statefile"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -61,6 +65,21 @@ type UE struct {
 	// AssociationUntil is the SIP-level lifetime shared by the old and
 	// newly authenticated associations until the latter is taken into use.
 	AssociationUntil time.Time `json:"association_until,omitzero"`
+	// RegDialog is the P-CSCF's own reg event subscription for this
+	// registration (subscribeReg): only NOTIFYs inside it are believed.
+	RegDialog *regDialog `json:"reg_dialog,omitempty"`
+	// regRetry is the next attempt at the subscription after one failed,
+	// and regBackoff the wait before the one after it (retryRegLocked).
+	// Guarded by the registration table lock; never persisted.
+	regRetry   *time.Timer
+	regBackoff time.Duration
+}
+
+// regDialog identifies a reg event subscription of the P-CSCF's by what
+// the S-CSCF's NOTIFYs carry: the Call-ID and the P-CSCF's own tag.
+type regDialog struct {
+	CallID string `json:"call_id"`
+	Tag    string `json:"tag"`
 }
 
 // Default returns the identity asserted for this UE.
@@ -141,10 +160,47 @@ type table struct {
 	byIP      map[netip.Addr][]*UE
 	byContact map[string]*UE
 	pending   map[netip.Addr]*registrationChallenge // one in-progress AKA negotiation per UE address
+	// regDialogs finds a registration by the Call-ID of the P-CSCF's reg
+	// event subscription for it (UE.RegDialog).
+	regDialogs map[string]*UE
 }
 
 func newTable() *table {
-	return &table{byIP: map[netip.Addr][]*UE{}, byContact: map[string]*UE{}, pending: map[netip.Addr]*registrationChallenge{}}
+	return &table{byIP: map[netip.Addr][]*UE{}, byContact: map[string]*UE{}, pending: map[netip.Addr]*registrationChallenge{},
+		regDialogs: map[string]*UE{}}
+}
+
+// detachLocked takes a registration out of the indexes (the table is
+// locked).
+func (t *table) detachLocked(u *UE) {
+	if t.byContact[u.ContactKey] == u {
+		delete(t.byContact, u.ContactKey)
+	}
+	t.unlistLocked(u)
+}
+
+// unlistLocked removes a registration from the list of its address.
+func (t *table) unlistLocked(u *UE) {
+	ip := u.Src.Addr()
+	list := t.byIP[ip]
+	keep := make([]*UE, 0, len(list))
+	for _, o := range list {
+		if o != u {
+			keep = append(keep, o)
+		}
+	}
+	if len(keep) == 0 {
+		delete(t.byIP, ip)
+	} else {
+		t.byIP[ip] = keep
+	}
+}
+
+// moveLocked lists a registration under a new address (the table is
+// locked; the caller then sets its Src).
+func (t *table) moveLocked(u *UE, ip netip.Addr) {
+	t.unlistLocked(u)
+	t.byIP[ip] = append(t.byIP[ip], u)
 }
 
 // contactKey normalises a contact URI to user@ip:port.
@@ -185,6 +241,18 @@ type PCSCF struct {
 	protS  map[string][]*transport.Listener // proto -> protected server port listeners (one per UE-facing address)
 	protC  map[string][]*transport.Listener // proto -> protected client port listeners
 	stop   chan struct{}
+	// routeKey signs the Record-Route entries handsets get for their
+	// dialogs (dialog_route.go).
+	routeKey atomic.Pointer[[32]byte]
+	// legacy lets handsets' dialogs begun before route signing carry on
+	// for a while after the first start with it (legacy_route.go); nil
+	// when there is no such window.
+	legacy atomic.Pointer[legacyWindow]
+	// unsignedRoutes counts what the legacy window lets through, by
+	// method; protectedDrops what the protected ports drop (AcceptProtected),
+	// by reason and kind. Both are nil in a P-CSCF built without New.
+	unsignedRoutes *metrics.Vec
+	protectedDrops *metrics.Vec
 }
 
 // New creates the P-CSCF.
@@ -198,6 +266,13 @@ func New(env *core.Env, dia *d.Node, sec *ipsec.Manager) *PCSCF {
 		p.N5 = n5.New(n5Config(c), env.Log)
 		p.N5.OnAbort, p.N5.OnReAuth = p.onAbort, p.onReAuth
 		p.Rx = p.N5
+	}
+	if env.M != nil && env.M.Reg != nil {
+		p.unsignedRoutes = env.M.Reg.Vec("ims_pcscf_unsigned_routes_accepted_total",
+			"Handsets' requests in dialogs begun before route signing, let through after the first start with it, by method", "method")
+		p.protectedDrops = env.M.Reg.Vec("ims_pcscf_protected_dropped_total",
+			"Messages dropped on the protected ports outside every security association, by reason (no_association, port_mismatch) and kind (request, response)",
+			"reason", "kind")
 	}
 	p.ServeDiameter(dia)
 	return p
@@ -369,18 +444,61 @@ func (p *PCSCF) Start(path string) {
 			}
 		}
 	}
-	if n, err := p.LoadFile(path); err != nil {
-		p.Log.Warn("P-CSCF snapshot not loaded", "err", err)
-	} else if n > 0 {
-		p.Log.Info("P-CSCF registrations restored", "ues", n)
-	}
+	p.restore(path)
 	if n := p.dropSuperseded(p.Cfg()); n > 0 {
 		p.Log.Info("P-CSCF registrations replaced by later ones removed (an address given to another handset, or a handset that registered anew)", "ues", n)
 	}
 	if n := p.sweepAssociations(); n > 0 {
 		p.Log.Info("security associations and policies no registration holds removed from the kernel", "removed", n)
 	}
+	if p.Cfg().PCSCF.Subscribe {
+		go p.resubscribe()
+	}
 	go p.housekeeping(path)
+}
+
+// restore reads the dialog route key and the registrations saved at the
+// last stop. The first start with route signing (no key yet) opens the
+// window for the dialogs the restored registrations began without it
+// (legacy_route.go).
+func (p *PCSCF) restore(path string) {
+	created := false
+	if path != "" {
+		created = p.loadRouteKey(filepath.Join(filepath.Dir(path), routeKeyFile))
+	}
+	restored, err := p.loadFile(path)
+	if err != nil {
+		p.Log.Warn("P-CSCF snapshot not loaded", "err", err)
+	} else if len(restored) > 0 {
+		p.Log.Info("P-CSCF registrations restored", "ues", len(restored))
+	}
+	if created {
+		p.openLegacyWindow(restored, time.Now(), time.Duration(p.Cfg().SCSCF.Registration.Max)*time.Second)
+	}
+}
+
+// resubscribe sets up the reg event subscription of every registration
+// restored without one: saved by an earlier version, which kept no dialog
+// to know the old subscription's NOTIFYs by (ownNotify refuses them), or
+// whose subscription had failed or ended (the attempts retryRegLocked
+// sets up do not outlive a restart).
+func (p *PCSCF) resubscribe() {
+	var owners, infos []*UE
+	p.ues.mu.RLock()
+	for _, u := range p.ues.byContact {
+		if u.RegDialog == nil && len(u.ServiceRoute) > 0 && time.Now().Before(u.Expires) {
+			owners, infos = append(owners, u), append(infos, copyUE(u))
+		}
+	}
+	p.ues.mu.RUnlock()
+	for i := range owners {
+		select {
+		case <-p.stop:
+			return
+		default:
+		}
+		p.subscribeReg(owners[i], infos[i])
+	}
 }
 
 // sweepAssociations removes from the kernel what earlier runs left of
@@ -525,19 +643,25 @@ func (p *PCSCF) SaveFile(path string) error {
 // LoadFile restores UEs whose registration has not expired and whose
 // security associations still exist in the kernel.
 func (p *PCSCF) LoadFile(path string) (int, error) {
+	restored, err := p.loadFile(path)
+	return len(restored), err
+}
+
+// loadFile is LoadFile returning copies of the registrations restored.
+func (p *PCSCF) loadFile(path string) ([]UE, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, nil
+			return nil, nil
 		}
-		return 0, err
+		return nil, err
 	}
 	var list []UE
 	if err := json.Unmarshal(b, &list); err != nil {
-		return 0, err
+		return nil, err
 	}
 	now := time.Now()
-	n := 0
+	var restored []UE
 	p.ues.mu.Lock()
 	defer p.ues.mu.Unlock()
 	for i := range list {
@@ -568,12 +692,15 @@ func (p *PCSCF) LoadFile(path string) (int, error) {
 		cp := u
 		p.ues.byContact[cp.ContactKey] = &cp
 		p.ues.byIP[cp.Src.Addr()] = append(p.ues.byIP[cp.Src.Addr()], &cp)
+		if cp.RegDialog != nil {
+			p.ues.regDialogs[cp.RegDialog.CallID] = &cp
+		}
 		if cp.RxSession != "" {
 			p.rxMap.Store(cp.RxSession, &cp)
 		}
-		n++
+		restored = append(restored, cp)
 	}
-	return n, nil
+	return restored, nil
 }
 
 func (p *PCSCF) housekeeping(path string) {
@@ -598,6 +725,11 @@ func (p *PCSCF) housekeeping(path string) {
 			for _, ch := range p.ues.pending {
 				if !now.Before(ch.expires) {
 					stale = append(stale, ch)
+				}
+			}
+			for id, u := range p.ues.regDialogs {
+				if p.ues.byContact[u.ContactKey] != u || u.RegDialog == nil || u.RegDialog.CallID != id {
+					delete(p.ues.regDialogs, id)
 				}
 			}
 			for ip, list := range p.ues.byIP {
@@ -875,8 +1007,14 @@ func (p *PCSCF) forUs(r *proxy.Request) bool {
 	return err == nil && p.Node.IsLocal(&u)
 }
 
-// isTerminating: the request came back through our Path (user "term").
+// isTerminating: the request came back through our Path (user "term")
+// from the core. Anyone can write the marker, so a request from anywhere
+// else, a handset above all, takes the originating path, where it is held
+// to its own registration and identity (TS 24.229 §5.2.6.3).
 func (p *PCSCF) isTerminating(r *proxy.Request) bool {
+	if !p.fromNetwork(r.In) {
+		return false
+	}
 	for _, a := range r.PoppedRoutes {
 		if a.URI.User == "term" || a.URI.HasParam("term") {
 			return true
@@ -896,7 +1034,34 @@ func (p *PCSCF) register(r *proxy.Request) {
 		r.Reply(403, "Forbidden (not allowed on this IMS)", nil)
 		return
 	}
-	protected := m.Recv != nil && p.isProtected(sockOf(m))
+	// A REGISTER on a protected port is protected only through a security
+	// association, and only for the private identity bound to it.
+	protected := false
+	boundIMPI, overPending := "", false
+	if m.Recv != nil && p.isProtected(sockOf(m)) {
+		impi, pending, ok := p.associationOf(m.Recv.Local, m.Recv.Src)
+		if !ok {
+			// Nothing reaches a protected port but through a security
+			// association (AcceptProtected): drop it unanswered.
+			r.Discard()
+			return
+		}
+		protected, boundIMPI, overPending = true, impi, pending
+	}
+	cred, credErr := sip.ParseAuth(out.Get(sip.HdrAuthorization))
+	if protected && credErr == nil && boundIMPI != "" && cred.Get("username") != boundIMPI {
+		// TS 24.229 §5.2.2.4: the private identity in a REGISTER that came
+		// through a security association is the one challenged or
+		// authenticated over it, or the request is refused.
+		p.M.Registrations.With("pcscf", "impi_mismatch").Inc()
+		r.Reply(403, "Forbidden (another private identity's security association)", nil)
+		return
+	}
+	if credErr == nil && p.contactTaken(m, cred.Get("username")) {
+		p.M.Registrations.With("pcscf", "contact_taken").Inc()
+		r.Reply(403, "Forbidden (contact registered by another subscriber)", nil)
+		return
+	}
 	var offer ipsec.Mechanism
 	secAgree := false
 	var current *ipsec.SA
@@ -949,17 +1114,34 @@ func (p *PCSCF) register(r *proxy.Request) {
 	if path := p.pathURI(); path != "" {
 		out.Prepend(sip.HdrPath, "<"+path+">")
 	}
+	// What the S-CSCF is told about the REGISTER's protection is the
+	// P-CSCF's to say (TS 24.229 §5.2.2), never the handset's: whatever
+	// the handset wrote is replaced. "yes" only over a security
+	// association bound to the private identity the REGISTER names (for a
+	// registration in progress, the one challenged, answering the
+	// challenge); "tls-yes" only over a TLS connection that identity
+	// registered on; any other REGISTER over TLS is "tls-pending".
 	ip := "no"
 	switch {
 	case protected:
-		ip = "yes"
+		if boundIMPI != "" && (!overPending || cred.Get("nonce") != "" && cred.Get("response") != "") {
+			ip = "yes"
+		}
 	case !cfg.PCSCF.IPsec.Enabled && m.Recv != nil && m.Recv.Secure:
-		ip = "tls-yes"
+		ip = "tls-pending"
+		if credErr == nil && p.tlsBound(m, cred.Get("username")) {
+			ip = "tls-yes"
+		}
 	}
-	if v := out.Get(sip.HdrAuthorization); v != "" {
-		if a, err := sip.ParseAuth(v); err == nil {
-			a.Set("integrity-protected", ip, true)
-			out.Set(sip.HdrAuthorization, a.String())
+	if out.Has(sip.HdrAuthorization) {
+		if credErr != nil {
+			// Unreadable here is unreadable at the S-CSCF too, but a claim
+			// of protection must not get through in any form.
+			out.Del(sip.HdrAuthorization)
+		} else {
+			cred.Del("integrity-protected")
+			cred.Set("integrity-protected", ip, true)
+			out.Set(sip.HdrAuthorization, cred.String())
 		}
 	}
 	out.Set(sip.HdrPChargingVector, p.chargingVector(m))
@@ -992,7 +1174,10 @@ func (p *PCSCF) register(r *proxy.Request) {
 		}
 		return true
 	}
-	if !r.ForwardOrFail(proxy.Target{NextHop: next, Listener: core}) {
+	toHandsetReplies(r)
+	// The I-CSCF (or the IMS domain's) is a server this node is
+	// configured to use, wherever it listens (proxy.Target.Vetted).
+	if !r.ForwardOrFail(proxy.Target{NextHop: next, Listener: core, Vetted: true}) {
 		return
 	}
 }
@@ -1285,14 +1470,14 @@ func (p *PCSCF) on200(r *proxy.Request, resp *sip.Message, protected bool, chall
 		a, err := sip.ParseAddr(c)
 		if err != nil || a.Wildcard {
 			if a.Wildcard {
-				p.removeUEs(src.Addr(), "")
+				p.removeUEsOf(src.Addr(), "", impi)
 			}
 			continue
 		}
 		key := contactKey(a.URI.String())
 		exp, ok := granted[key]
 		if !ok || exp == 0 {
-			p.removeUEs(src.Addr(), key)
+			p.removeUEsOf(src.Addr(), key, impi)
 			continue
 		}
 		if exp < 0 {
@@ -1303,6 +1488,15 @@ func (p *PCSCF) on200(r *proxy.Request, resp *sip.Message, protected bool, chall
 		}
 		p.ues.mu.Lock()
 		u := p.ues.byContact[key]
+		var displaced *UE
+		if u != nil && u.IMPI != "" && impi != "" && u.IMPI != impi {
+			// Another subscriber's registration of the contact, which
+			// register() let through only from the same flow (the address
+			// went to another handset): it goes whole, associations and
+			// sessions included, and nothing of it passes to this one.
+			p.ues.detachLocked(u)
+			displaced, u = u, nil
+		}
 		first := u == nil
 		if first {
 			u = &UE{Contact: a.URI.String(), ContactKey: key, Registered: time.Now()}
@@ -1321,6 +1515,11 @@ func (p *PCSCF) on200(r *proxy.Request, resp *sip.Message, protected bool, chall
 		u.UserAgent = m.Get(sip.HdrUserAgent)
 		u.Proto = m.Recv.Proto
 		if !protected || !u.Src.IsValid() {
+			if u.Src.IsValid() && u.Src.Addr() != src.Addr() {
+				// The handset registers from a new address: it is found
+				// there from now on (ueFrom), not at the old one.
+				p.ues.moveLocked(u, src.Addr())
+			}
 			u.Src, u.conn = src, conn
 		}
 		if protected {
@@ -1353,6 +1552,9 @@ func (p *PCSCF) on200(r *proxy.Request, resp *sip.Message, protected bool, chall
 		}
 		hasSA := u.SA != nil || u.NextSA != nil
 		p.ues.mu.Unlock()
+		if displaced != nil {
+			p.release(displaced, "contact registered by another subscriber from its address")
+		}
 		p.M.AccessSecurity.With(grantProtection(m, protected, hasSA)).Inc()
 		p.evictOthers(src.Addr(), u)
 		if first {
@@ -1460,19 +1662,33 @@ func (p *PCSCF) evictOthers(ip netip.Addr, keep *UE) {
 }
 
 func (p *PCSCF) removeUEs(ip netip.Addr, key string) {
+	p.removeUEsOf(ip, key, "")
+}
+
+// removeUEsOf removes the contacts a deregistration names (key, or all of
+// them when key is empty) at the address it came from, of the private
+// identity that deregistered when it is known: another subscriber's
+// registration from the same address (behind the same NAT) stays.
+func (p *PCSCF) removeUEsOf(ip netip.Addr, key, impi string) {
 	p.ues.mu.Lock()
-	gone := p.detachUEsLocked(ip, key)
+	gone := p.detachUEsOfLocked(ip, key, impi)
 	p.ues.mu.Unlock()
 	p.releaseAfterGrace(gone)
 }
 
 // detachUEsLocked removes the selected contacts while the caller holds the write lock.
 func (p *PCSCF) detachUEsLocked(ip netip.Addr, key string) []*UE {
+	return p.detachUEsOfLocked(ip, key, "")
+}
+
+// detachUEsOfLocked is detachUEsLocked for one private identity's
+// contacts (any when impi is empty).
+func (p *PCSCF) detachUEsOfLocked(ip netip.Addr, key, impi string) []*UE {
 	var gone []*UE
 	list := p.ues.byIP[ip]
 	keep := list[:0]
 	for _, u := range list {
-		if key == "" || u.ContactKey == key {
+		if (key == "" || u.ContactKey == key) && (impi == "" || u.IMPI == "" || u.IMPI == impi) {
 			gone = append(gone, u)
 			delete(p.ues.byContact, u.ContactKey)
 			continue
@@ -1550,35 +1766,183 @@ func (p *PCSCF) subscribeReg(owner, u *UE) {
 	scscf := sr.URI
 	scscf.User = ""
 	scscf.Params = sip.DelParam(scscf.Params, "orig")
-	from := "<" + core.URI("", false) + ">;tag=" + sip.NewTag()
-	req := proxy.NewRequest(sip.MethodSubscribe, impu, from, "<"+impu+">", sip.NewCallID(core.Host()), 1)
+	tag, callID := sip.NewTag(), sip.NewCallID(core.Host())
+	from := "<" + core.URI("", false) + ">;tag=" + tag
+	req := proxy.NewRequest(sip.MethodSubscribe, impu, from, "<"+impu+">", callID, 1)
 	req.Headers = append(req.Headers,
 		sip.Header{Name: sip.HdrEvent, Value: "reg"},
 		sip.Header{Name: sip.HdrExpires, Value: strconv.Itoa(int(time.Until(u.Expires).Seconds()) + 30)},
 		sip.Header{Name: sip.HdrContact, Value: "<" + core.URI("", false) + ">"},
 		sip.Header{Name: sip.HdrPAssertedIdentity, Value: "<" + core.URI("", false) + ">"},
 		sip.Header{Name: sip.HdrAccept, Value: reginfo.ContentType})
+	// The dialog is known before the SUBSCRIBE leaves: its first NOTIFY
+	// may come before the 2xx (RFC 6665 §4.1.2.4).
+	p.ues.mu.Lock()
+	if p.ues.byContact[owner.ContactKey] != owner {
+		p.ues.mu.Unlock()
+		return
+	}
+	if old := owner.RegDialog; old != nil {
+		delete(p.ues.regDialogs, old.CallID)
+	}
+	owner.RegDialog = &regDialog{CallID: callID, Tag: tag}
+	p.ues.regDialogs[callID] = owner
+	p.ues.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	res, err := p.Node.SendRequest(ctx, req, scscf.String(), 10*time.Second)
+	// The S-CSCF of the Service-Route the core gave the registration.
+	res, err := p.Node.SendRequestVetted(ctx, req, scscf.String(), 10*time.Second)
+	p.ues.mu.Lock()
+	defer p.ues.mu.Unlock()
 	if err == nil && res.StatusCode/100 == 2 {
-		p.ues.mu.Lock()
 		if p.ues.byContact[owner.ContactKey] == owner {
 			owner.Subscribed = true
 		}
-		p.ues.mu.Unlock()
+		return
+	}
+	p.endRegDialogLocked(owner, callID)
+	if err != nil || regRetryable(res.StatusCode) {
+		p.retryRegLocked(owner)
 	}
 }
 
-// ownNotify handles reg event NOTIFYs for our own subscriptions: a
-// terminated registration removes the UE here too.
+// RegRetryMin and RegRetryMax bound the wait before the P-CSCF subscribes
+// to a registration's state again after an attempt failed: it starts at
+// the first and doubles up to the second. Tests shorten them.
+var RegRetryMin, RegRetryMax = 30 * time.Second, 10 * time.Minute
+
+// regRetryable reports whether a failed reg event SUBSCRIBE is worth
+// sending again later: not when the S-CSCF takes neither the event
+// package (489, RFC 6665) nor the method (405 and 501, RFC 3261 §21.4.6
+// and §21.5.2).
+func regRetryable(code int) bool {
+	switch code {
+	case 405, 489, 501:
+		return false
+	}
+	return true
+}
+
+// retryRegLocked has the P-CSCF subscribe to a registration's state again
+// later, when its subscription failed or the S-CSCF ended it, rather than
+// never: until it does, the P-CSCF does not learn that the network ended
+// the registration (TS 24.229 §5.2.3). A refusal is often passing, such
+// as a core node this node does not count as core yet after a restart.
+// The table is locked.
+func (p *PCSCF) retryRegLocked(owner *UE) {
+	if owner.regRetry != nil || owner.RegDialog != nil || p.Node == nil || p.ues.byContact[owner.ContactKey] != owner {
+		return
+	}
+	wait := max(owner.regBackoff, RegRetryMin)
+	owner.regBackoff = min(2*wait, RegRetryMax)
+	wait += rand.N(wait/4 + 1) // spread out the attempts of many registrations
+	owner.regRetry = time.AfterFunc(wait, func() {
+		defer safe.Recover(p.Log, "pcscf reg event retry")
+		p.retryReg(owner)
+	})
+}
+
+// retryReg is the attempt retryRegLocked set up, made if the registration
+// still needs it.
+func (p *PCSCF) retryReg(owner *UE) {
+	select {
+	case <-p.stop:
+		return
+	default:
+	}
+	p.ues.mu.Lock()
+	owner.regRetry = nil
+	due := p.Cfg().PCSCF.Subscribe && p.ues.byContact[owner.ContactKey] == owner && owner.RegDialog == nil &&
+		len(owner.ServiceRoute) > 0 && time.Now().Before(owner.Expires)
+	info := copyUE(owner)
+	p.ues.mu.Unlock()
+	if due {
+		p.subscribeReg(owner, info)
+	}
+}
+
+// lostRegDialog follows a NOTIFY in one of the P-CSCF's own reg event
+// subscriptions that ownNotify refused (it came from outside the core,
+// such as from a core node this node does not count as core yet): a
+// notifier removes a subscription whose NOTIFY is answered 481 (RFC 6665
+// §4.2.2), so the P-CSCF forgets it too and subscribes again later.
+func (p *PCSCF) lostRegDialog(m *sip.Message) {
+	p.ues.mu.Lock()
+	defer p.ues.mu.Unlock()
+	u := p.ues.regDialogs[m.CallID()]
+	if u == nil || u.RegDialog == nil || u.RegDialog.Tag != m.ToTag() || p.ues.byContact[u.ContactKey] != u {
+		return
+	}
+	p.endRegDialogLocked(u, m.CallID())
+	p.retryRegLocked(u)
+}
+
+// endRegDialogLocked forgets a reg event subscription (the table is
+// locked).
+func (p *PCSCF) endRegDialogLocked(owner *UE, callID string) {
+	if owner.RegDialog != nil && owner.RegDialog.CallID == callID {
+		owner.RegDialog = nil
+	}
+	if p.ues.regDialogs[callID] == owner {
+		delete(p.ues.regDialogs, callID)
+	}
+}
+
+// regSubscriber is the registration a NOTIFY to the P-CSCF itself reports
+// on: one of its own reg event subscriptions, which the S-CSCF serves from
+// the core. Nothing else may tell the P-CSCF a registration has ended.
+func (p *PCSCF) regSubscriber(m *sip.Message) (owner *UE, impus []string) {
+	if !p.fromNetwork(m) {
+		return nil, nil
+	}
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	u := p.ues.regDialogs[m.CallID()]
+	if u == nil || u.RegDialog == nil || u.RegDialog.Tag != m.ToTag() || p.ues.byContact[u.ContactKey] != u {
+		return nil, nil
+	}
+	return u, slices.Clone(u.IMPUs)
+}
+
+// ownNotify handles reg event NOTIFYs for our own subscriptions (TS 24.229
+// §5.2.3): a terminated registration removes the UE here too. A NOTIFY in
+// no subscription of ours gets 481 (RFC 6665 §4.1.3), and a contact is
+// removed only when the registration it is reported under is one of the
+// subscription's own identities and of the contact's.
 func (p *PCSCF) ownNotify(r *proxy.Request) {
+	m := r.In
+	owner, impus := p.regSubscriber(m)
+	if owner == nil {
+		p.M.Registrations.With("pcscf", "notify_refused").Inc()
+		r.Reply(481, "Subscription Does Not Exist", nil)
+		p.lostRegDialog(m)
+		return
+	}
 	r.Reply(200, "OK", nil)
-	doc, err := reginfo.Parse(r.In.Body)
+	p.ues.mu.Lock()
+	owner.regBackoff = 0 // the subscription works
+	if state := strings.ToLower(strings.TrimSpace(m.Get(sip.HdrSubscriptionState))); strings.HasPrefix(state, "terminated") {
+		p.endRegDialogLocked(owner, m.CallID())
+		owner.Subscribed = false
+	}
+	p.ues.mu.Unlock()
+	doc, err := reginfo.Parse(m.Body)
 	if err != nil {
 		return
 	}
+	owns := func(have, ids []string) bool {
+		for _, id := range ids {
+			if slices.Contains(have, id) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, reg := range doc.Registrations {
+		ids := publicAORs([]string{reg.AOR})
+		if !owns(impus, ids) {
+			continue
+		}
 		for _, c := range reg.Contacts {
 			if c.State != "terminated" {
 				continue
@@ -1586,9 +1950,14 @@ func (p *PCSCF) ownNotify(r *proxy.Request) {
 			key := contactKey(c.URI)
 			p.ues.mu.RLock()
 			u := p.ues.byContact[key]
+			var src netip.Addr
+			mine := u != nil && owns(u.IMPUs, ids)
+			if mine {
+				src = u.Src.Addr()
+			}
 			p.ues.mu.RUnlock()
-			if u != nil {
-				p.removeUEs(u.Src.Addr(), key)
+			if mine {
+				p.removeUEs(src, key)
 				p.Emit("reg.terminated", "pcscf", reg.AOR, "S-CSCF reported the registration ended ("+c.Event+")", nil)
 			}
 		}

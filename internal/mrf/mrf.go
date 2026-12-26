@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/codec"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/video"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -58,6 +60,9 @@ func NewServer(bind, advertise string, portMin, portMax int) (*Server, error) {
 		return nil, fmt.Errorf("mrf: bad port range %d-%d", portMin, portMax)
 	}
 	s := &Server{bind: b, adv: adv, used: map[int]bool{}}
+	if host.set.Load() == nil {
+		host.read() // known before the first packet
+	}
 	if portMin%2 == 1 {
 		portMin++
 	}
@@ -104,27 +109,41 @@ func (s *Server) FreePorts() int {
 	return len(s.free)
 }
 
+// alloc opens an endpoint's ports: a pair from the free ones chosen at
+// random, so that which ports a call gets cannot be told from the ports
+// calls before it got.
 func (s *Server) alloc() (*net.UDPConn, *net.UDPConn, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for tries := len(s.free); tries > 0; tries-- {
-		p := s.free[0]
-		s.free = s.free[1:]
+	var busy []int // in use by something else for now: free again later
+	defer func() { s.free = append(s.free, busy...) }()
+	for len(s.free) > 0 {
+		i := randIndex(len(s.free))
+		p := s.free[i]
+		s.free[i] = s.free[len(s.free)-1]
+		s.free = s.free[:len(s.free)-1]
 		rtp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(s.bind, uint16(p))))
 		if err != nil {
-			s.free = append(s.free, p) // busy for now: try it again later
+			busy = append(busy, p)
 			continue
 		}
 		rtcp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(s.bind, uint16(p+1))))
 		if err != nil {
 			rtp.Close()
-			s.free = append(s.free, p)
+			busy = append(busy, p)
 			continue
 		}
 		s.used[p] = true
 		return rtp, rtcp, p, nil
 	}
 	return nil, nil, 0, errors.New("mrf: no free media ports")
+}
+
+// randIndex is a random number in [0, n) for n > 0.
+func randIndex(n int) int {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return int(binary.BigEndian.Uint64(b[:]) % uint64(n))
 }
 
 func (s *Server) release(p int) {
@@ -148,9 +167,8 @@ type Endpoint struct {
 	version   uint64
 
 	mu        sync.Mutex
-	remote    netip.AddrPort
-	sdpRemote netip.AddrPort // the address the party's SDP gave
-	latched   bool
+	remote    netip.AddrPort // where the party's media goes
+	lat       latch          // where its media comes from
 	format    codec.Format
 	info      codec.Info
 	pt        uint8
@@ -177,7 +195,8 @@ type Endpoint struct {
 	layout    []mline        // the media sections of the last offer, in order
 	raw       func(p []byte) // T.38: every packet goes here and no RTP is sent
 	rawRemote netip.AddrPort // where raw packets go (latched to the sender)
-	rawLatch  bool
+	rawLat    latch
+	pace      codec.Pace // how much audio the party may have decoded
 
 	digits  chan rune
 	closed  chan struct{}
@@ -334,7 +353,7 @@ func (e *Endpoint) Answer(offer []byte) ([]byte, error) {
 		}
 		for i := range offered {
 			c := &offered[i]
-			if c.Name == info.Name && (c.Rate == info.ClockRate || c.Rate == 0) && amrUsable(c) {
+			if c.Name == info.Name && (c.Rate == info.ClockRate || c.Rate == 0) && usable(c.Fmtp, info) {
 				pick, pickInfo = c, info
 				return true
 			}
@@ -446,13 +465,11 @@ func (e *Endpoint) answerOthers(s *sdp.Session, audio *sdp.Media) error {
 	return nil
 }
 
-// amrUsable rejects AMR options the codec package does not implement.
-func amrUsable(c *sdp.Codec) bool {
-	if c.Name != "AMR" && c.Name != "AMR-WB" {
-		return true
-	}
-	f := strings.ToLower(c.Fmtp)
-	return !strings.Contains(f, "crc=1") && !strings.Contains(f, "robust-sorting=1") && !strings.Contains(f, "interleaving")
+// usable reports whether the codec package can honour a format's
+// parameters: AMR options it does not implement leave the format out of
+// the answer.
+func usable(fmtp string, info codec.Info) bool {
+	return codec.Check(codec.Format{Name: info.Name, ClockRate: info.ClockRate, Fmtp: fmtp}) == nil
 }
 
 // Offer returns an SDP offer with every usable codec, for a call this
@@ -540,16 +557,19 @@ func (e *Endpoint) Accept(answer []byte) error {
 		if !ok || (c.Rate != info.ClockRate && c.Rate != 0) {
 			continue
 		}
+		fmtp := c.Fmtp
+		if fmtp == "" {
+			fmtp = info.Fmtp
+		}
+		if !usable(fmtp, info) {
+			continue
+		}
 		pt, _ := strconv.Atoi(c.PT)
 		te := -1
 		for _, t := range cs {
 			if t.Name == "TELEPHONE-EVENT" && t.Rate == info.ClockRate {
 				te, _ = strconv.Atoi(t.PT)
 			}
-		}
-		fmtp := c.Fmtp
-		if fmtp == "" {
-			fmtp = info.Fmtp
 		}
 		if err := e.configure(codec.Format{Name: info.Name, ClockRate: info.ClockRate, Fmtp: fmtp, MaxKbps: c.AS}, info, uint8(pt), te, fmtp, m.Proto, flip(s.Direction(m))); err != nil {
 			return err
@@ -623,15 +643,14 @@ func (e *Endpoint) setRemote(a netip.Addr, port int) {
 	if !a.IsValid() || port == 0 {
 		return
 	}
-	ap := netip.AddrPortFrom(a, uint16(port))
 	if a.IsUnspecified() { // RFC 3264 hold with c=0.0.0.0
 		e.dir = "inactive"
 		return
 	}
-	if ap != e.sdpRemote {
+	if e.lat.set(e.s, netip.AddrPortFrom(a, uint16(port)), time.Now()) {
 		// A new address (first SDP, or the party moved): send there and
 		// let symmetric RTP latch again.
-		e.sdpRemote, e.remote, e.latched = ap, ap, false
+		e.remote = e.lat.to()
 	}
 }
 
@@ -831,19 +850,42 @@ func (e *Endpoint) Prefer(names ...string) {
 
 // SetRaw switches the endpoint to another protocol on the same port
 // (T.38's UDPTL): every packet received goes to f and no RTP is sent.
-// remote is where SendRaw sends until the party's packets arrive. A nil f
-// returns to RTP.
+// remote is where SendRaw sends until the party's packets arrive. An SDP
+// that gives no address to send to (none, 0.0.0.0, port 0) leaves the
+// party where its audio is: its packets are taken from there, as the
+// audio's are, and sent there. A nil f returns to RTP.
 func (e *Endpoint) SetRaw(remote netip.AddrPort, f func(p []byte)) {
 	e.mu.Lock()
-	e.raw, e.rawRemote, e.rawLatch = f, remote, false
+	defer e.mu.Unlock()
+	e.raw, e.rawLat = f, latch{}
+	switch {
+	case f == nil:
+	case sendable(remote):
+		e.rawLat.set(e.s, remote, time.Now())
+	default:
+		e.rawLat = e.lat
+		if !e.lat.sdp.IsValid() {
+			slog.Warn("mrf: a raw stream (T.38) with no address for the party: nothing is taken until its SDP gives one", "remote", remote)
+		}
+	}
+	e.rawRemote = e.rawLat.to()
+}
+
+// SetRawRemote changes where raw packets go (a new offer); one that gives
+// no address to send to keeps the party where it is.
+func (e *Endpoint) SetRawRemote(remote netip.AddrPort) {
+	if !sendable(remote) {
+		return
+	}
+	e.mu.Lock()
+	e.rawLat.set(e.s, remote, time.Now())
+	e.rawRemote = e.rawLat.to()
 	e.mu.Unlock()
 }
 
-// SetRawRemote changes where raw packets go (a new offer).
-func (e *Endpoint) SetRawRemote(remote netip.AddrPort) {
-	e.mu.Lock()
-	e.rawRemote, e.rawLatch = remote, false
-	e.mu.Unlock()
+// sendable reports whether an SDP's address is one to send to.
+func sendable(ap netip.AddrPort) bool {
+	return ap.IsValid() && !ap.Addr().IsUnspecified() && ap.Port() != 0
 }
 
 // SendRaw sends one packet of the raw protocol.
@@ -886,7 +928,12 @@ func (e *Endpoint) SetSink(f func(pcm []int16)) {
 
 const dtmfChars = "0123456789*#ABCD"
 
+// receive takes the party's packets. A panic while handling them (a fault
+// in a codec, or in what the audio or digits are given to) ends this
+// endpoint only: it is logged and the endpoint closed, as when the call
+// ends, instead of the panic ending the process and every call with it.
 func (e *Endpoint) receive() {
+	defer safe.Handle(nil, "mrf endpoint", func(any) { e.Close() })
 	buf := make([]byte, 2048)
 	var pcm []int16
 	for {
@@ -902,64 +949,84 @@ func (e *Endpoint) receive() {
 			}
 			continue
 		}
-		p := buf[:n]
-		e.mu.Lock()
-		raw := e.raw
-		if raw != nil && !e.rawLatch && src.IsValid() {
-			e.rawRemote, e.rawLatch = src, true
-		}
-		e.mu.Unlock()
-		if raw != nil {
-			e.rx.Add(1)
-			e.lastRx.Store(time.Now().UnixNano())
-			raw(append([]byte(nil), p...))
-			continue
-		}
-		if n < 12 || p[0]>>6 != 2 {
-			continue
-		}
-		pt := p[1] & 0x7F
-		if pt >= 72 && pt <= 76 { // RTCP on the RTP port (rtcp-mux)
-			continue
-		}
-		ts := binary.BigEndian.Uint32(p[4:])
-		payload := rtpPayload(p)
-		e.rx.Add(1)
-		e.lastRx.Store(time.Now().UnixNano())
-		e.mu.Lock()
-		if !e.latched && src.IsValid() {
-			// Symmetric RTP: answer where the party actually sends from.
-			e.remote, e.latched = src, true
-		}
+		var in heard
+		in, pcm = e.take(buf[:n], src, pcm)
 		switch {
-		case e.tePT >= 0 && int(pt) == e.tePT:
-			if len(payload) >= 4 && (!e.haveTE || ts != e.lastTE) {
-				e.lastTE, e.haveTE = ts, true
-				if ev := int(payload[0]); ev < len(dtmfChars) {
-					select {
-					case e.digits <- rune(dtmfChars[ev]):
-					default:
-					}
-				}
+		case in.raw != nil:
+			in.raw(append([]byte(nil), buf[:n]...))
+		case in.audio:
+			if in.tap != nil {
+				in.tap(pcm)
 			}
-			e.mu.Unlock()
-		case pt == e.pt && e.dec != nil && (e.sink != nil || e.tap != nil) && payload != nil:
-			var err error
-			pcm, err = e.dec.Decode(payload, pcm[:0])
-			sink, tap := e.sink, e.tap
-			e.mu.Unlock()
-			if err == nil && len(pcm) > 0 {
-				if tap != nil {
-					tap(pcm)
-				}
-				if sink != nil {
-					sink(pcm)
-				}
+			if in.sink != nil {
+				in.sink(pcm)
 			}
-		default:
-			e.mu.Unlock()
 		}
 	}
+}
+
+// heard is what one of the party's packets gave: a packet of the raw
+// protocol and where it goes, or audio (decoded into the buffer take
+// returns) and who hears it.
+type heard struct {
+	raw       func(p []byte)
+	audio     bool
+	tap, sink func(pcm []int16)
+}
+
+// take handles one packet under the lock (released however it ends),
+// decoding audio into pcm's space. Only packets from where the party is
+// count (latch); digits go to Digits.
+func (e *Endpoint) take(p []byte, src netip.AddrPort, pcm []int16) (in heard, out []int16) {
+	out = pcm
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.raw != nil {
+		if e.rawLat.take(e.s, src, now) {
+			e.rawRemote = e.rawLat.to()
+			e.rx.Add(1)
+			e.lastRx.Store(now.UnixNano())
+			in.raw = e.raw
+		}
+		return in, out
+	}
+	if len(p) < 12 || p[0]>>6 != 2 {
+		return in, out
+	}
+	pt := p[1] & 0x7F
+	if pt >= 72 && pt <= 76 { // RTCP on the RTP port (rtcp-mux)
+		return in, out
+	}
+	if !e.lat.take(e.s, src, now) {
+		return in, out
+	}
+	// Symmetric RTP: answer where the party actually sends from.
+	e.remote = e.lat.to()
+	e.rx.Add(1)
+	e.lastRx.Store(now.UnixNano())
+	ts := binary.BigEndian.Uint32(p[4:])
+	payload := rtpPayload(p)
+	switch {
+	case e.tePT >= 0 && int(pt) == e.tePT:
+		if len(payload) >= 4 && (!e.haveTE || ts != e.lastTE) {
+			e.lastTE, e.haveTE = ts, true
+			if ev := int(payload[0]); ev < len(dtmfChars) {
+				select {
+				case e.digits <- rune(dtmfChars[ev]):
+				default:
+				}
+			}
+		}
+	case pt == e.pt && e.dec != nil && (e.sink != nil || e.tap != nil) && payload != nil && e.pace.Allow(now):
+		var err error
+		out, err = e.dec.Decode(payload, pcm[:0])
+		e.pace.Spend(len(out), e.dec.SampleRate())
+		if err == nil && len(out) > 0 {
+			in.audio, in.tap, in.sink = true, e.tap, e.sink
+		}
+	}
+	return in, out
 }
 
 // rtpPayload skips CSRCs, the extension and padding.

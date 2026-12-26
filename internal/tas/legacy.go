@@ -15,20 +15,7 @@ import (
 // application for the caller. Only sources in tas.legacy_sources may send
 // them. It reports whether it handled the request.
 func (t *TAS) legacy(r *proxy.Request) bool {
-	srcs := t.Cfg().TAS.LegacySources
-	if len(srcs) == 0 || r.In.Method != sip.MethodInvite || r.In.Recv == nil || r.In.Get(sip.HdrPServedUser) != "" {
-		return false
-	}
-	src := r.In.Recv.Src.Addr().Unmap()
-	trusted := false
-	for _, c := range srcs {
-		if p, err := netip.ParsePrefix(c); err == nil && p.Contains(src) {
-			trusted = true
-		} else if a, err := netip.ParseAddr(c); err == nil && a == src {
-			trusted = true
-		}
-	}
-	if !trusted {
+	if r.In.Method != sip.MethodInvite || r.In.Get(sip.HdrPServedUser) != "" || !t.legacySource(r.In) {
 		return false
 	}
 	u, err := sip.ParseURI(r.Out.RequestURI)
@@ -58,6 +45,24 @@ func (t *TAS) legacy(r *proxy.Request) bool {
 		caller := callerURI(r.In)
 		t.serviceCall(r, served{uri: caller, key: t.Key(caller), orig: true, reg: true}, num, user)
 		return true
+	}
+	return false
+}
+
+// legacySource reports whether a request came from one of
+// tas.legacy_sources.
+func (t *TAS) legacySource(m *sip.Message) bool {
+	srcs := t.Cfg().TAS.LegacySources
+	if len(srcs) == 0 || m.Recv == nil {
+		return false
+	}
+	src := m.Recv.Src.Addr().Unmap()
+	for _, c := range srcs {
+		if p, err := netip.ParsePrefix(c); err == nil && p.Contains(src) {
+			return true
+		} else if a, err := netip.ParseAddr(c); err == nil && a == src {
+			return true
+		}
 	}
 	return false
 }

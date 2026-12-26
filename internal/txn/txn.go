@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/gopool"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/stripe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/timerwheel"
@@ -52,6 +53,9 @@ type RequestHandler interface {
 // Stats counts transaction events.
 type Stats struct {
 	ServerCreated, ClientCreated, Retransmissions, RxRetransmissions, Timeouts, StrayResponses, Absorbed stripe.Counter
+	// DatagramAnswers are responses taken although they came as datagrams
+	// to requests sent over a connection (ClientTx.answers).
+	DatagramAnswers stripe.Counter
 }
 
 // wait returns the linger time replacing an RFC 3261 64*T1 wait.
@@ -73,12 +77,20 @@ type Layer struct {
 	srv shards[*ServerTx]
 	cli shards[*ClientTx]
 
-	// StrayResponse handles responses that match no client transaction
-	// (2xx retransmissions after the transaction ended): forward statelessly.
-	StrayResponse func(m *sip.Message)
 	// ServerHeader is added to locally generated responses when set.
 	ServerHeader atomic.Pointer[string]
+
+	// datagramPeers are the addresses whose datagram answers have been
+	// logged: the first from each is.
+	datagramPeers addrSet
+	// exported is done once the layer's counts are metrics (ExportOnce).
+	exported sync.Once
 }
+
+// ExportOnce runs f the first time it is called. f makes the layer's
+// counts metrics, which must happen once however often settings are
+// applied.
+func (l *Layer) ExportOnce(f func()) { l.exported.Do(f) }
 
 // NewLayer creates a transaction layer.
 func NewLayer(tm *transport.Manager, log *slog.Logger) *Layer {
@@ -154,22 +166,22 @@ func (s *shards[T]) get(key string) (T, bool) {
 	return v, ok
 }
 
-// getOrPut returns the existing value or stores the new one.
+// getOrPut returns the existing value or stores the new one. The shard
+// stays locked while mk runs, so it is unlocked by a deferred call: a
+// panic in mk must not leave a 256th of all transactions locked.
 func (s *shards[T]) getOrPut(key string, mk func() T) (T, bool) {
 	sh := s.of(key)
 	sh.mu.Lock()
+	defer sh.mu.Unlock()
 	if v, ok := sh.m[key]; ok {
-		sh.mu.Unlock()
 		return v, false
 	}
 	v := mk()
 	var zero T
 	if v == zero {
-		sh.mu.Unlock()
 		return zero, false
 	}
 	sh.m[key] = v
-	sh.mu.Unlock()
 	return v, true
 }
 
@@ -232,7 +244,9 @@ func (l *Layer) Receive(h RequestHandler, m *sip.Message) {
 		return
 	}
 	if err := m.Validate(); err != nil {
-		l.Log.Debug("invalid request dropped", "err", err, "src", m.Recv.Src.String())
+		if m.Recv != nil {
+			l.Log.Debug("invalid request dropped", "err", err, "src", m.Recv.Src.String())
+		}
 		if m.Method != sip.MethodAck && m.Get(sip.HdrVia) != "" {
 			l.respondStateless(m, 400, "Bad Request ("+err.Error()+")")
 		}
@@ -274,7 +288,20 @@ func (l *Layer) Receive(h RequestHandler, m *sip.Message) {
 		st.trying = after(200*time.Millisecond, st.autoTrying)
 		st.mu.Unlock()
 	}
-	gopool.Default.Go(func() { defer st.work.release(); h.HandleRequest(st) })
+	gopool.Default.Go(func() { defer st.work.release(); l.handle(h, st) })
+}
+
+// handle runs the transaction user for a new request. Should it panic, the
+// request is answered 500 unless it has had its final response, so that
+// the sender does not wait for one that never comes.
+func (l *Layer) handle(h RequestHandler, st *ServerTx) {
+	req := st.request()
+	defer safe.Handle(l.Log, "sip request handler", func(any) {
+		if req != nil && !st.FinalSent() {
+			_ = st.Respond(sip.NewResponse(req, 500, "Server Internal Error", st.ToTag()))
+		}
+	})
+	h.HandleRequest(st)
 }
 
 // fixVia adds received and fills rport on the top Via (RFC 3261 §18.2.1,
@@ -318,7 +345,7 @@ func (l *Layer) receiveCancel(h RequestHandler, m *sip.Message) {
 			return
 		}
 		if target, sock := ResponseTarget(m); sock != nil {
-			_, _ = l.TM.Send(sock, sip.NewResponse(m, 200, "", inv.ToTag()), target)
+			l.reply(sock, sip.NewResponse(m, 200, "", inv.ToTag()), target)
 		}
 		inv.cancelled(m)
 		return
@@ -344,7 +371,18 @@ func (l *Layer) respondStateless(req *sip.Message, code int, reason string) {
 	if sock == nil {
 		return
 	}
-	_, _ = l.TM.Send(sock, resp, t)
+	l.reply(sock, resp, t)
+}
+
+// reply sends a response from the goroutine of the transport reader that
+// delivered the request, which must not wait on the network: in memory to
+// a co-located function, otherwise with Post.
+func (l *Layer) reply(sock *transport.Listener, resp *sip.Message, t transport.Target) {
+	if l.TM.IsLoopback(t) {
+		_, _ = l.TM.Send(sock, resp, t)
+		return
+	}
+	_ = l.TM.Post(sock, resp.Bytes(), t)
 }
 
 // ResponseTarget computes where a response to req goes (RFC 3261 §18.2.2,
@@ -357,7 +395,22 @@ func ResponseTarget(req *sip.Message) (transport.Target, *transport.Listener) {
 	sock, _ = req.Recv.Socket.(*transport.Listener)
 	t := transport.Target{Proto: req.Recv.Proto, Addr: req.Recv.Src, Loopback: req.Recv.Loopback}
 	if c, ok := req.Recv.Conn.(*transport.Conn); ok {
+		// The response goes over the connection the request came on. Should
+		// that one have closed, RFC 3261 §18.2.2 has a new one opened to the
+		// received address and the Via's sent-by port (or the transport's
+		// default), where the peer listens; never to the source port, which
+		// was the peer's own end of the closed connection.
 		t.Conn = c
+		if via, ok := req.TopVia(); ok {
+			port := via.Port
+			if port == 0 {
+				port = 5060
+				if t.Proto == "TLS" || t.Proto == "WSS" {
+					port = 5061
+				}
+			}
+			t.Addr = netip.AddrPortFrom(req.Recv.Src.Addr(), uint16(port))
+		}
 		return t, sock
 	}
 	// IPsec-3GPP uses paired UE and P-CSCF ports. Sending a response
@@ -380,21 +433,57 @@ func ResponseTarget(req *sip.Message) (transport.Target, *transport.Listener) {
 	return t, sock
 }
 
+// receiveResponse hands a response to its client transaction. One that
+// matches none, or whose top Via is not the one the transaction's request
+// carried, is discarded (RFC 3261 §18.1.2 as RFC 6026 §8.10 has it: only a
+// stateless proxy forwards such a response). In particular it is never
+// sent on to the address its next Via names, which its sender chose.
 func (l *Layer) receiveResponse(m *sip.Message) {
 	via, ok := m.TopVia()
 	if !ok {
 		return
 	}
 	method := m.CSeqMethod()
-	ct, ok := l.cli.get(clientKey(via.Branch(), method))
+	ct, found := l.cli.get(clientKey(via.Branch(), method))
+	ok, dgram := false, false
+	if found {
+		ok, dgram = ct.answers(m, &via)
+	}
 	if !ok {
 		l.Stats.StrayResponses.Add(1)
-		if f := l.StrayResponse; f != nil {
-			f(m)
-		}
 		return
 	}
+	if dgram {
+		l.Stats.DatagramAnswers.Add(1)
+		if l.datagramPeers.add(m.Recv.Src.Addr().Unmap()) {
+			l.Log.Info("a response to a request sent over a connection came as a datagram from where the request went; taken",
+				"src", m.Recv.Src.String(), "local", m.Recv.Local.String(), "sent_over", ct.dst.Proto, "status", m.StatusCode, "method", method)
+		}
+	}
 	ct.receive(m)
+}
+
+// addrSet is a set of addresses that keeps to maxAddrs: once full, it
+// starts again.
+type addrSet struct {
+	mu sync.Mutex
+	m  map[netip.Addr]struct{}
+}
+
+const maxAddrs = 4096
+
+// add adds ip and reports whether it was new.
+func (s *addrSet) add(ip netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[ip]; ok {
+		return false
+	}
+	if s.m == nil || len(s.m) >= maxAddrs {
+		s.m = make(map[netip.Addr]struct{})
+	}
+	s.m[ip] = struct{}{}
+	return true
 }
 
 // after schedules a transaction timer on the shared timing wheel.

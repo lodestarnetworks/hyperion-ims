@@ -3,11 +3,13 @@ package tas
 import (
 	"fmt"
 	"html"
+	"log/slog"
 	"strconv"
 	"sync"
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -26,6 +28,7 @@ type cdivSub struct {
 	d       *dialog
 	key     string
 	entity  string
+	created time.Time
 	mu      sync.Mutex
 	expires time.Time
 }
@@ -35,16 +38,33 @@ type cdivTable struct {
 	subs map[string]map[string]*cdivSub // subscriber key -> dialog id -> subscription
 }
 
-func (c *cdivTable) add(s *cdivSub) {
+// cdivMaxEach is how many diversion notification subscriptions one
+// subscriber holds: a phone that subscribes afresh (after a restart, say)
+// instead of refreshing replaces its oldest one.
+const cdivMaxEach = 4
+
+// add keeps a subscription and returns the one it replaces, if any.
+func (c *cdivTable) add(s *cdivSub) (replaced *cdivSub) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.subs == nil {
 		c.subs = map[string]map[string]*cdivSub{}
 	}
-	if c.subs[s.key] == nil {
-		c.subs[s.key] = map[string]*cdivSub{}
+	subs := c.subs[s.key]
+	if subs == nil {
+		subs = map[string]*cdivSub{}
+		c.subs[s.key] = subs
 	}
-	c.subs[s.key][s.d.id] = s
-	c.mu.Unlock()
+	if len(subs) >= cdivMaxEach {
+		for _, x := range subs {
+			if replaced == nil || x.created.Before(replaced.created) {
+				replaced = x
+			}
+		}
+		delete(subs, replaced.d.id)
+	}
+	subs[s.d.id] = s
+	return replaced
 }
 
 func (c *cdivTable) remove(s *cdivSub) {
@@ -58,19 +78,81 @@ func (c *cdivTable) remove(s *cdivSub) {
 }
 
 func (c *cdivTable) of(key string) []*cdivSub {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	now := time.Now()
-	var out []*cdivSub
-	for _, s := range c.subs[key] {
+	var out, gone []*cdivSub
+	c.mu.Lock()
+	for id, s := range c.subs[key] {
 		s.mu.Lock()
 		live := s.expires.After(now)
 		s.mu.Unlock()
 		if live {
 			out = append(out, s)
+		} else {
+			delete(c.subs[key], id)
+			gone = append(gone, s)
 		}
 	}
+	if len(c.subs[key]) == 0 {
+		delete(c.subs, key)
+	}
+	c.mu.Unlock()
+	for _, s := range gone {
+		s.d.end("tas")
+	}
 	return out
+}
+
+// DiversionSubscriptions is how many diversion notification subscriptions
+// a subscriber holds.
+func (t *TAS) DiversionSubscriptions(key string) int {
+	return len(t.cdiv.of(key))
+}
+
+// expired takes out the subscriptions that were not refreshed in time,
+// each checked on its own: a panic over one (a subscription with no
+// proper record) is logged and counted, and that one is dropped, as it
+// would fail every round; the others are still checked, and every one
+// taken out is returned, to be ended.
+func (c *cdivTable) expired(now time.Time, log *slog.Logger) []*cdivSub {
+	var gone []*cdivSub
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, subs := range c.subs {
+		for id, s := range subs {
+			live := false
+			if !safe.Run(log, "tas diversion notification sweep", func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				live = s.expires.After(now)
+			}) {
+				delete(subs, id)
+				continue
+			}
+			if !live {
+				delete(subs, id)
+				gone = append(gone, s)
+			}
+		}
+		if len(subs) == 0 {
+			delete(c.subs, key)
+		}
+	}
+	return gone
+}
+
+// sweepCDIV ends the diversion notification subscriptions that expired,
+// with a last NOTIFY saying so (RFC 6665 §4.2.2).
+func (t *TAS) sweepCDIV(now time.Time) {
+	for _, s := range t.cdiv.expired(now, t.Log) {
+		safe.Go(t.Log, "tas diversion notification end", func() { t.endCDIVSub(s, "timeout") })
+	}
+}
+
+// endCDIVSub sends a subscription's last NOTIFY and ends its dialog, also
+// when the NOTIFY fails.
+func (t *TAS) endCDIVSub(s *cdivSub, reason string) {
+	defer s.d.end("tas")
+	t.notifyCDIVSub(s, nil, "terminated;reason="+reason)
 }
 
 // diversion is one diverted call, as its subscriber is told of it.
@@ -95,7 +177,7 @@ func (t *TAS) subscribeCDIV(r *proxy.Request) {
 	}
 	exp := subExpiry(r)
 	d := t.uasDialog(r, "cdivn")
-	sub := &cdivSub{d: d, key: s.key, entity: entity, expires: time.Now().Add(time.Duration(exp) * time.Second)}
+	sub := &cdivSub{d: d, key: s.key, entity: entity, created: time.Now(), expires: time.Now().Add(time.Duration(exp) * time.Second)}
 	d.onSub = func(rr *proxy.Request) {
 		e := subExpiry(rr)
 		resp := rr.Response(200, "OK")
@@ -103,16 +185,16 @@ func (t *TAS) subscribeCDIV(r *proxy.Request) {
 		resp.Add(sip.HdrExpires, strconv.Itoa(e))
 		rr.Send(resp)
 		if e == 0 {
-			go func() {
+			safe.Go(t.Log, "tas diversion notification end", func() {
+				defer t.cdiv.remove(sub) // also when the NOTIFY fails
 				t.notifyCDIVSub(sub, nil, "terminated;reason=timeout")
-				t.cdiv.remove(sub)
-			}()
+			})
 			return
 		}
 		sub.mu.Lock()
 		sub.expires = time.Now().Add(time.Duration(e) * time.Second)
 		sub.mu.Unlock()
-		go t.notifyCDIVSub(sub, nil, "")
+		safe.Go(t.Log, "tas diversion notification", func() { t.notifyCDIVSub(sub, nil, "") })
 	}
 	t.track(d)
 	resp := r.Response(200, "OK")
@@ -123,14 +205,16 @@ func (t *TAS) subscribeCDIV(r *proxy.Request) {
 	resp.Add(sip.HdrExpires, strconv.Itoa(exp))
 	r.Send(resp)
 	if exp == 0 {
-		go func() {
+		safe.Go(t.Log, "tas diversion notification end", func() {
+			defer d.end("tas") // also when the NOTIFY fails
 			t.notifyCDIVSub(sub, nil, "terminated;reason=timeout")
-			d.end("tas")
-		}()
+		})
 		return
 	}
-	t.cdiv.add(sub)
-	go t.notifyCDIVSub(sub, nil, "")
+	if old := t.cdiv.add(sub); old != nil {
+		safe.Go(t.Log, "tas diversion notification end", func() { t.endCDIVSub(old, "rejected") })
+	}
+	safe.Go(t.Log, "tas diversion notification", func() { t.notifyCDIVSub(sub, nil, "") })
 }
 
 // cdivBody is the notification document: empty when there is nothing to
@@ -178,6 +262,6 @@ func (t *TAS) notifyCDIVSub(sub *cdivSub, dv *diversion, state string) {
 // notifyCDIV tells a subscriber's phones of a call diverted for them.
 func (t *TAS) notifyCDIV(key string, dv diversion) {
 	for _, s := range t.cdiv.of(key) {
-		go t.notifyCDIVSub(s, &dv, "")
+		safe.Go(t.Log, "tas diversion notification", func() { t.notifyCDIVSub(s, &dv, "") })
 	}
 }

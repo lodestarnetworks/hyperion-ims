@@ -13,6 +13,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/pg"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // SourceSync marks accounts that came from the synced table.
@@ -215,7 +216,9 @@ func (a *Accounts) SyncNow(ctx context.Context) (st SyncStatus) {
 // LastSync is the last sync's status (nil before the first).
 func (a *Accounts) LastSync() *SyncStatus { return a.syncStatus.Load() }
 
-// syncLoop syncs at start and every interval while a database is set.
+// syncLoop syncs at start and every interval while a database is set. A
+// panic in one sync (the table's rows are input from the network) is
+// logged and counted, and the next sync goes on.
 func (a *Accounts) syncLoop() {
 	for {
 		s := a.Cfg().Accounts.Sync
@@ -224,7 +227,7 @@ func (a *Accounts) syncLoop() {
 			wait = time.Minute
 		}
 		if s.DSN != "" {
-			a.SyncNow(context.Background())
+			safe.Run(a.logger(), "accounts sync", func() { a.SyncNow(context.Background()) })
 		}
 		select {
 		case <-a.stop:

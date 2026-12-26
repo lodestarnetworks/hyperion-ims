@@ -155,7 +155,16 @@ type apiCall struct {
 	Type   string `json:"type,omitempty"`
 	Body   []byte `json:"body,omitempty"`
 	User   string `json:"user"`
+	// Scopes are those of the API key the request came with (none from
+	// the console).
+	Scopes []string `json:"scopes,omitempty"`
+	// Version is apiCallVersion from a node that sends a key's scopes
+	// (none from older nodes).
+	Version int `json:"version,omitempty"`
 }
+
+// apiCallVersion: calls with an API key carry its scopes.
+const apiCallVersion = 1
 
 type apiReply struct {
 	Status      int    `json:"status"`
@@ -185,7 +194,8 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, node string) {
 	}
 	q := r.URL.Query()
 	q.Del("node")
-	call := apiCall{Method: r.Method, Path: r.URL.Path, Query: q.Encode(), Type: r.Header.Get("Content-Type"), Body: body, User: userOf(r)}
+	call := apiCall{Method: r.Method, Path: r.URL.Path, Query: q.Encode(), Type: r.Header.Get("Content-Type"), Body: body, User: userOf(r), Version: apiCallVersion}
+	call.Scopes, _ = keyScopes(r)
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	var rep apiReply
@@ -234,10 +244,34 @@ func (s *Server) serveForwarded(ctx context.Context, from string, body json.RawM
 	if user == "" {
 		user = "cluster"
 	}
-	req = req.WithContext(context.WithValue(req.Context(), forwardedCtx{}, user+"@"+from))
+	ctx = context.WithValue(req.Context(), forwardedCtx{}, user+"@"+from)
+	if scopes := forwardedScopes(call); scopes != nil {
+		ctx = context.WithValue(ctx, scopesCtx{}, scopes)
+	}
+	req = req.WithContext(ctx)
 	rec := &replyRecorder{header: http.Header{}, status: 200}
 	s.handler.ServeHTTP(rec, req)
 	return apiReply{Status: rec.status, Type: rec.header.Get("Content-Type"), Disposition: rec.header.Get("Content-Disposition"), Body: rec.buf.Bytes()}, nil
+}
+
+// forwardedScopes returns the scopes a forwarded call has here: those of
+// the API key it came with, and nil for the console's administrator. A
+// call with a key but without its scopes comes from a node older than
+// scopes in forwarded calls, which let a read key make any GET: it may do
+// what the read scope allows now, and no more. One from a newer node
+// would have them (an empty list is not sent), so it may do nothing.
+// What a call may do is decided by its user, not by how many scopes it
+// has.
+func forwardedScopes(call apiCall) []string {
+	switch {
+	case call.Scopes != nil:
+		return call.Scopes
+	case !strings.HasPrefix(call.User, "key:"):
+		return nil
+	case call.Version == 0:
+		return []string{scopeRead}
+	}
+	return []string{}
 }
 
 type replyRecorder struct {

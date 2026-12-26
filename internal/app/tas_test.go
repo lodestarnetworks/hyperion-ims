@@ -185,7 +185,9 @@ func testVoicemail(t *testing.T, hangup bool) {
 					return
 				}
 			case <-deadline:
-				t.Fatalf("no message-summary NOTIFY with %q", want)
+				// An empty mailbox means no message was recorded; a message
+				// means the NOTIFY was lost or refused.
+				t.Fatalf("no message-summary NOTIFY with %q (mailbox %+v)", want, a.T.Boxes.List(bobPhone))
 			}
 		}
 	}
@@ -212,6 +214,9 @@ func testVoicemail(t *testing.T, hangup bool) {
 	} else {
 		bob.SetOnInvite(func(d *ua.Dialog, inv *sip.Message) (int, []byte) { return 0, nil }) // rings, never answers
 	}
+	// What the earlier call left unread must not pass for this call's beep.
+	for readUDP(aliceRTP, 20*time.Millisecond) != nil {
+	}
 	start := time.Now()
 	dlg, res, err := alice.Call(ctx, "tel:+"+bobPhone)
 	if err != nil {
@@ -224,10 +229,11 @@ func testVoicemail(t *testing.T, hangup bool) {
 	if !strings.Contains(string(res.Body), "PCMA/8000") {
 		t.Fatalf("voicemail answer:\n%s", res.Body)
 	}
-	// Greeting (a pip without speech) and the beep, then the message.
-	time.Sleep(1600 * time.Millisecond)
+	// Greeting (a pip without speech) and the beep, then the message: the
+	// recording starts as the beep ends, and the phone talks in real time.
 	pcma, _ := codec.New(codec.Format{Name: "PCMA", ClockRate: 8000})
-	sendCodecTone(t, aliceRTP, tasMedia, pcma, 8, 8000, 440, 75) // 1.5 s
+	waitBeepEnd(t, aliceRTP, tasMedia, pcma, 8*time.Second)
+	sendPacedTone(t, aliceRTP, tasMedia, pcma, 8, 440, 75) // 1.5 s
 	var seq uint16 = 500
 	if hangup {
 		if bye, err := alice.Hangup(ctx, dlg); err != nil || bye.StatusCode != 200 {
@@ -473,5 +479,64 @@ func TestTASLegacyEntry(t *testing.T) {
 	res, err := core.Do(ctx, inv, netip.MustParseAddrPort("127.0.0.1:27060"), nil)
 	if err != nil || res.StatusCode != 200 || !strings.Contains(string(res.Body), "PCMA") {
 		t.Fatalf("vm- request: %v %+v", err, res)
+	}
+}
+
+// waitBeepEnd waits for the end of the voicemail's beep, which conn receives
+// from the address from: the recording starts then. The greeting's pip has
+// the same pitch but is shorter (100 ms against 250 ms), so a run of at least
+// ten 20 ms packets of the tone, then one without it, is the beep.
+func waitBeepEnd(t *testing.T, conn *net.UDPConn, from netip.AddrPort, dec codec.Codec, within time.Duration) {
+	t.Helper()
+	buf := make([]byte, 2048)
+	deadline := time.Now().Add(within)
+	run := 0
+	for {
+		_ = conn.SetReadDeadline(deadline)
+		n, src, err := conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("no end of a beep from %v within %v", from, within)
+		}
+		if netip.AddrPortFrom(src.Addr().Unmap(), src.Port()) != from || n <= 12 || buf[1]&0x7F != 8 {
+			continue
+		}
+		pcm, _ := dec.Decode(buf[12:n], nil)
+		if goertzel(pcm, 8000, 1000) > 0.5 {
+			run++
+			continue
+		}
+		if run >= 10 {
+			return
+		}
+		run = 0
+	}
+}
+
+// sendPacedTone sends a tone as a phone does: a 20 ms PCMA packet every
+// 20 ms, on a fixed schedule.
+func sendPacedTone(t *testing.T, conn *net.UDPConn, to netip.AddrPort, c codec.Codec, pt uint8, hz, packets int) {
+	t.Helper()
+	rate := c.SampleRate()
+	per := rate / 50
+	start := time.Now()
+	for i := 0; i < packets; i++ {
+		pcm := make([]int16, per)
+		for j := range pcm {
+			pcm[j] = int16(8000 * math.Sin(2*math.Pi*float64(hz)*float64(i*per+j)/float64(rate)))
+		}
+		payload, err := c.Encode(pcm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := make([]byte, 12+len(payload))
+		p[0], p[1] = 0x80, pt
+		binary.BigEndian.PutUint16(p[2:], uint16(i))
+		binary.BigEndian.PutUint32(p[4:], uint32(i*per))
+		binary.BigEndian.PutUint32(p[8:], 0x5EED)
+		copy(p[12:], payload)
+		time.Sleep(time.Until(start.Add(time.Duration(i) * 20 * time.Millisecond)))
+		if _, err := conn.WriteToUDPAddrPort(p, to); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

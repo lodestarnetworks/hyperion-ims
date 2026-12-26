@@ -2,7 +2,10 @@ package txn
 
 import (
 	"errors"
+	"hash/maphash"
+	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
@@ -16,6 +19,21 @@ type Limits struct {
 	Handlers, Server, Client int64
 	EmergencyNumbers         []string
 	Callback                 func(string) bool
+	// PerSourceHandlers and PerSourceServer are the most handler and
+	// server slots one sender may hold at once, so that one sender cannot
+	// take a budget from everyone else; of those, it may borrow from a
+	// reserve only the part the reserve is of the budget (an eighth, a
+	// thirty-second for emergency calls), so that requests that only look
+	// like dialog requests or emergency calls cannot drain it. A sender is
+	// an IPv4 address or an IPv6 prefix of IPv6Prefix bits (64 when 0). 0
+	// is a sixteenth of the budget, at least 64 handlers and 1024 server
+	// transactions; negative is no limit. Requests built or handed over in
+	// this process, and those from loopback addresses or Exempt networks
+	// (the network's own nodes, trunks: each carries many users), are not
+	// counted.
+	PerSourceHandlers, PerSourceServer int64
+	IPv6Prefix                         int
+	Exempt                             []netip.Prefix
 }
 
 var ErrCapacity = errors.New("transaction capacity exhausted")
@@ -29,13 +47,23 @@ const (
 	classes
 )
 
+// bucket counts the slots of a class in use. A slot held by a sender with
+// a share is a bucket of its own, which gives back the class's slot (of)
+// and the sender's (src) when released.
 type bucket struct {
-	used atomic.Int64
-	_    [56]byte
+	used  atomic.Int64
+	of    *bucket
+	src   *share
+	class int
+	_     [32]byte
 }
 type budget struct {
 	live    [classes]bucket
 	refused [classes]atomic.Uint64
+	// The slots each sender holds, and the requests refused because their
+	// sender held its share.
+	senders senders
+	crowded atomic.Uint64
 }
 type admission struct {
 	limits                   atomic.Pointer[Limits]
@@ -58,7 +86,42 @@ func (l *Layer) SetLimits(v Limits) {
 		v.EmergencyNumbers = []string{"999", "112", "911"}
 	}
 	v.EmergencyNumbers = append([]string(nil), v.EmergencyNumbers...)
+	if v.PerSourceHandlers == 0 {
+		v.PerSourceHandlers = max(v.Handlers/16, 64)
+	}
+	if v.PerSourceServer == 0 {
+		v.PerSourceServer = max(v.Server/16, 1024)
+	}
+	if v.IPv6Prefix <= 0 || v.IPv6Prefix > 128 {
+		v.IPv6Prefix = 64
+	}
+	v.Exempt = append([]netip.Prefix(nil), v.Exempt...)
 	l.gate.limits.Store(&v)
+}
+
+// sender returns what a request's sender is counted as, and false when it
+// is not counted (see Limits.PerSourceServer).
+func (a *Limits) sender(m *sip.Message) (netip.Addr, bool) {
+	if m.Recv == nil || m.Recv.Loopback {
+		return netip.Addr{}, false
+	}
+	ip := m.Recv.Src.Addr().Unmap()
+	if !ip.IsValid() || ip.IsLoopback() {
+		return netip.Addr{}, false
+	}
+	for _, p := range a.Exempt {
+		if p.Contains(ip) {
+			return netip.Addr{}, false
+		}
+	}
+	// A host with an IPv6 prefix (a handset on the IMS APN has a /64) can
+	// send from any address in it.
+	if ip.Is6() {
+		if p, err := ip.Prefix(a.IPv6Prefix); err == nil {
+			return p.Addr(), true
+		}
+	}
+	return ip, true
 }
 func (a *Limits) reserve(m *sip.Message, loop bool) int {
 	switch m.Method {
@@ -115,22 +178,133 @@ func (b *bucket) try(limit int64) bool {
 		}
 	}
 }
-func (b *bucket) release() { b.used.Add(-1) }
+func (b *bucket) release() {
+	if b.of == nil {
+		b.used.Add(-1)
+		return
+	}
+	b.of.used.Add(-1)
+	b.src.release(b.class)
+}
 
 func (b *budget) acquire(a *Limits, size int64, m *sip.Message, loop bool) *bucket {
-	if b.live[ordinary].try(size) {
-		return &b.live[ordinary]
-	}
-	class := a.reserve(m, loop)
-	if class != ordinary && b.live[class].try(capacity(size, class)) {
+	if class := b.take(a, size, m, loop); class >= 0 {
 		return &b.live[class]
 	}
-	b.refused[class].Add(1)
 	return nil
 }
 
+// take takes a slot for a request and returns its class, or -1 when the
+// budget and the request's reserve are both used up.
+func (b *budget) take(a *Limits, size int64, m *sip.Message, loop bool) int {
+	if b.live[ordinary].try(size) {
+		return ordinary
+	}
+	class := a.reserve(m, loop)
+	if class != ordinary && b.live[class].try(capacity(size, class)) {
+		return class
+	}
+	b.refused[class].Add(1)
+	return -1
+}
+
+// acquireShare is acquire for a request whose sender may hold at most per
+// slots of the budget (any number when per is negative).
+func (b *budget) acquireShare(a *Limits, size, per int64, m *sip.Message, loop bool) *bucket {
+	if per < 0 {
+		return b.acquire(a, size, m, loop)
+	}
+	key, counted := a.sender(m)
+	if !counted {
+		return b.acquire(a, size, m, loop)
+	}
+	class := b.take(a, size, m, loop)
+	if class < 0 {
+		return nil
+	}
+	src := b.senders.take(key, class, per)
+	if src == nil {
+		b.live[class].release()
+		b.crowded.Add(1)
+		return nil
+	}
+	return &bucket{of: &b.live[class], src: src, class: class}
+}
+
+// senders counts the slots of a budget each sender holds.
+type senders struct {
+	shards [64]senderShard
+}
+
+type senderShard struct {
+	mu sync.Mutex
+	m  map[netip.Addr]*share
+	_  [48]byte
+}
+
+// share is what one sender holds of a budget, in all and by class.
+type share struct {
+	key   netip.Addr
+	shard *senderShard
+	held  int64
+	class [classes]int64
+}
+
+// senderSeed spreads senders over the shards: the low bits of every IPv6
+// prefix are zero.
+var senderSeed = maphash.MakeSeed()
+
+// take counts a slot of a class for a sender, unless it holds per slots
+// already, or the reserve's share of per in that reserve class.
+func (s *senders) take(key netip.Addr, class int, per int64) *share {
+	a := key.As16()
+	sh := &s.shards[maphash.Bytes(senderSeed, a[:])%uint64(len(s.shards))]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	p := sh.m[key]
+	if p != nil && (p.held >= per || class != ordinary && p.class[class] >= capacity(per, class)) {
+		return nil
+	}
+	if p == nil {
+		if sh.m == nil {
+			sh.m = map[netip.Addr]*share{}
+		}
+		p = &share{key: key, shard: sh}
+		sh.m[key] = p
+	}
+	p.held++
+	p.class[class]++
+	return p
+}
+
+func (p *share) release(class int) {
+	sh := p.shard
+	sh.mu.Lock()
+	p.held--
+	p.class[class]--
+	if p.held == 0 {
+		delete(sh.m, p.key)
+	}
+	sh.mu.Unlock()
+}
+
+// count is how many senders hold slots.
+func (s *senders) count() int64 {
+	var n int64
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		n += int64(len(sh.m))
+		sh.mu.Unlock()
+	}
+	return n
+}
+
 // Usage is one aggregate resource gauge and rejection counter, never
-// labelled by an address, identity, method or user-supplied field.
+// labelled by an address, identity, method or user-supplied field. Class
+// "sender" is the share of one sender: Used is how many senders hold
+// slots, Max how many one may hold, Refused how many requests were
+// refused because their sender held that many.
 type Usage struct {
 	Resource, Class string
 	Used, Max       int64
@@ -139,7 +313,7 @@ type Usage struct {
 
 func (l *Layer) Usage() []Usage {
 	a := l.gate.limits.Load()
-	out := make([]Usage, 0, 3*classes)
+	out := make([]Usage, 0, 3*classes+2)
 	add := func(k string, b *budget, limit int64) {
 		for i, name := range [...]string{"ordinary", "local", "dialog", "emergency"} {
 			out = append(out, Usage{k, name, b.live[i].used.Load(), capacity(limit, i), b.refused[i].Load()})
@@ -148,6 +322,13 @@ func (l *Layer) Usage() []Usage {
 	add("handlers", &l.gate.handlers, a.Handlers)
 	add("server", &l.gate.server, a.Server)
 	add("client", &l.gate.client, a.Client)
+	for _, x := range []struct {
+		k   string
+		b   *budget
+		per int64
+	}{{"handlers", &l.gate.handlers, a.PerSourceHandlers}, {"server", &l.gate.server, a.PerSourceServer}} {
+		out = append(out, Usage{x.k, "sender", x.b.senders.count(), max(x.per, 0), x.b.crowded.Load()})
+	}
 	return out
 }
 
@@ -155,13 +336,13 @@ func (l *Layer) acceptServer(key string, m *sip.Message) (*ServerTx, bool) {
 	return l.srv.getOrPut(key, func() *ServerTx {
 		a := l.gate.limits.Load()
 		loop := m.Recv != nil && m.Recv.Loopback
-		slot := l.gate.server.acquire(a, a.Server, m, loop)
+		slot := l.gate.server.acquireShare(a, a.Server, a.PerSourceServer, m, loop)
 		if slot == nil {
 			return nil
 		}
 		var work *bucket
 		if m.Method != sip.MethodCancel {
-			work = l.gate.handlers.acquire(a, a.Handlers, m, loop)
+			work = l.gate.handlers.acquireShare(a, a.Handlers, a.PerSourceHandlers, m, loop)
 			if work == nil {
 				slot.release()
 				return nil

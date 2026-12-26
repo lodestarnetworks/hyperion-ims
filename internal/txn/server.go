@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/timerwheel"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -91,7 +92,7 @@ func (st *ServerTx) OnCancel(f func(cancel *sip.Message)) {
 	c := st.cancelMsg
 	st.mu.Unlock()
 	if c != nil && f != nil {
-		go f(c)
+		safe.Go(st.l.Log, "sip cancel", func() { f(c) })
 	}
 }
 
@@ -100,6 +101,13 @@ func (st *ServerTx) Cancelled() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.cancelMsg != nil
+}
+
+// request returns the request until the final response lets go of it.
+func (st *ServerTx) request() *sip.Message {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.Req
 }
 
 // FinalSent reports whether a final response has been sent.
@@ -121,18 +129,24 @@ func (st *ServerTx) cancelled2(m *sip.Message) func(*sip.Message) {
 
 func (st *ServerTx) cancelled(m *sip.Message) {
 	if f := st.cancelled2(m); f != nil {
-		go f(m)
+		safe.Go(st.l.Log, "sip cancel", func() { f(m) })
 	}
 }
 
 func (st *ServerTx) autoTrying() {
-	st.mu.Lock()
-	need := st.lastCode == 0 && st.state == stProceeding
-	req := st.Req
-	st.mu.Unlock()
-	if need && req != nil {
+	if req := st.unanswered(); req != nil {
 		_ = st.Respond(sip.NewResponse(req, 100, "Trying", ""))
 	}
+}
+
+// unanswered returns the request while nothing has been sent for it.
+func (st *ServerTx) unanswered() *sip.Message {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.lastCode != 0 || st.state != stProceeding {
+		return nil
+	}
+	return st.Req
 }
 
 // Respond sends a response and advances the state machine. Responses after a
@@ -142,20 +156,38 @@ func (st *ServerTx) Respond(resp *sip.Message) error {
 	if s := st.l.ServerHeader.Load(); s != nil && resp.Get(sip.HdrServer) == "" && *s != "" && !st.quiet.Load() {
 		resp.Headers = append(resp.Headers, sip.Header{Name: sip.HdrServer, Value: *s})
 	}
+	b, pooled, target, sock, ok := st.advance(resp)
+	if !ok {
+		return nil
+	}
+	if sock == nil {
+		return transport.ErrNoListener
+	}
+	err := st.l.TM.SendBytes(sock, b, target)
+	if pooled != nil {
+		*pooled = b
+		if cap(b) <= 64<<10 {
+			respBufs.Put(pooled)
+		}
+	}
+	return err
+}
+
+// advance takes resp through the state machine and serialises it. It
+// reports false for a response that is not to be sent.
+func (st *ServerTx) advance(resp *sip.Message) (b []byte, pooled *[]byte, target transport.Target, sock *transport.Listener, ok bool) {
 	code := resp.StatusCode
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.state == stTerminated || st.state == stConfirmed || (st.lastCode >= 200 && !(st.invite && code/100 == 2 && st.state == stAccepted)) {
-		st.mu.Unlock()
-		return nil
+		return nil, nil, transport.Target{}, nil, false
 	}
 	if st.trying != nil && code >= 100 {
 		st.trying.Stop()
 		st.trying = nil
 	}
-	target, sock := st.target, st.sock
+	target, sock = st.target, st.sock
 	reliable := target.IsReliable()
-	var b []byte
-	var pooled *[]byte
 	if reliable || code < 200 {
 		// Not kept for retransmission: serialise into a pooled buffer.
 		pooled = respBufs.Get().(*[]byte)
@@ -205,18 +237,7 @@ func (st *ServerTx) Respond(resp *sip.Message) error {
 			st.endIn(timerJ(tm, reliable))
 		}
 	}
-	st.mu.Unlock()
-	if sock == nil {
-		return transport.ErrNoListener
-	}
-	err := st.l.TM.SendBytes(sock, b, target)
-	if pooled != nil {
-		*pooled = b
-		if cap(b) <= 64<<10 {
-			respBufs.Put(pooled)
-		}
-	}
-	return err
+	return b, pooled, target, sock, true
 }
 
 var respBufs = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
@@ -240,36 +261,44 @@ func (st *ServerTx) endIn(d time.Duration) {
 }
 
 func (st *ServerTx) terminate() {
+	st.stop()
+	if st.l.srv.del(st.key, st) {
+		st.slot.release()
+	}
+}
+
+func (st *ServerTx) stop() {
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	st.state = stTerminated
 	for _, t := range []*timerwheel.Timer{st.timerG, st.timerH, st.timerEnd, st.trying} {
 		if t != nil {
 			t.Stop()
 		}
 	}
-	st.mu.Unlock()
-	if st.l.srv.del(st.key, st) {
-		st.slot.release()
-	}
 }
 
 func (st *ServerTx) fireG() {
-	st.mu.Lock()
-	if st.state != stCompleted {
-		st.mu.Unlock()
-		return
+	b, target, sock := st.nextG()
+	if sock != nil && b != nil {
+		_ = st.l.TM.SendBytes(sock, b, target)
 	}
-	b, target, sock := st.last, st.target, st.sock
+}
+
+// nextG arms Timer G again and returns the final response to re-send.
+func (st *ServerTx) nextG() ([]byte, transport.Target, *transport.Listener) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.state != stCompleted {
+		return nil, transport.Target{}, nil
+	}
 	tm := st.l.Timers()
 	st.gInterval *= 2
 	if st.gInterval > tm.T2 {
 		st.gInterval = tm.T2
 	}
 	st.timerG = after(st.gInterval, st.fireG)
-	st.mu.Unlock()
-	if sock != nil {
-		_ = st.l.TM.SendBytes(sock, b, target)
-	}
+	return st.last, st.target, st.sock
 }
 
 func (st *ServerTx) fireH() {
@@ -278,14 +307,24 @@ func (st *ServerTx) fireH() {
 }
 
 // retransmission re-sends the last response for a retransmitted request.
+// It runs on the reader that delivered the request: Post, which does not
+// wait on the network.
 func (st *ServerTx) retransmission() {
-	st.mu.Lock()
-	b, target, sock, state := st.last, st.target, st.sock, st.state
-	st.mu.Unlock()
-	if b == nil || sock == nil || state == stAccepted || state == stConfirmed || state == stTerminated {
+	b, target, sock := st.lastResponse()
+	if b == nil || sock == nil {
 		return
 	}
-	_ = st.l.TM.SendBytes(sock, b, target)
+	_ = st.l.TM.Post(sock, b, target)
+}
+
+// lastResponse returns the response to repeat for a retransmitted request.
+func (st *ServerTx) lastResponse() ([]byte, transport.Target, *transport.Listener) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.state == stAccepted || st.state == stConfirmed || st.state == stTerminated {
+		return nil, transport.Target{}, nil
+	}
+	return st.last, st.target, st.sock
 }
 
 // ackAbsorbs handles an ACK matching this transaction: it consumes ACKs for

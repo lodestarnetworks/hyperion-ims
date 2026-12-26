@@ -61,6 +61,8 @@ type Accounts struct {
 	// without a challenge: an application server beside the node calling
 	// a subscriber back, as FreeSWITCH does through Kamailio's registrar.
 	Trusted []string `yaml:"trusted,omitempty" json:"trusted,omitempty"`
+	// Subscriptions bounds the subscription dialogs relayed.
+	Subscriptions AccountSubscriptions `yaml:"subscriptions,omitempty" json:"subscriptions"`
 }
 
 // AccountSync reads the accounts from a PostgreSQL table every interval:
@@ -79,6 +81,41 @@ type AccountSync struct {
 	PasswordFile string   `yaml:"password_file,omitempty" json:"password_file"`
 	Query        string   `yaml:"query,omitempty" json:"query"`
 	Interval     Duration `yaml:"interval,omitempty" json:"interval"`
+}
+
+// AccountSubscriptions bounds the subscription dialogs the accounts
+// function relays, and keeps a record of while they last: its phones'
+// own (message waiting, a busy lamp's dialog state, a transfer's REFER)
+// and the network's towards them.
+type AccountSubscriptions struct {
+	// Max is how many are kept in all: a new one beyond it is refused
+	// (503) until some end. 0: 16384.
+	Max int `yaml:"max,omitempty" json:"max,omitempty"`
+	// PerAccount is how many an account's phones keep, and apart from
+	// those how many the network keeps towards them. At the limit a new
+	// one takes the place of the one ending soonest that no 2xx has
+	// accepted yet. When a 2xx accepted them all, a new one of the
+	// phones' takes the place of their own ending soonest, and one
+	// towards them is refused (503). 0: 64.
+	PerAccount int `yaml:"per_account,omitempty" json:"per_account,omitempty"`
+}
+
+// The bounds of accounts.subscriptions when it says nothing.
+const (
+	DefaultAccountSubscriptions           = 1 << 14
+	DefaultAccountSubscriptionsPerAccount = 64
+)
+
+// Limits are the bounds in effect.
+func (s AccountSubscriptions) Limits() (total, perAccount int) {
+	total, perAccount = s.Max, s.PerAccount
+	if total <= 0 {
+		total = DefaultAccountSubscriptions
+	}
+	if perAccount <= 0 {
+		perAccount = DefaultAccountSubscriptionsPerAccount
+	}
+	return total, perAccount
 }
 
 func (c *Config) applyAccountsDefaults() {
@@ -206,5 +243,8 @@ func (c *Config) validateAccounts(add func(string, ...any)) {
 	r := a.Registration
 	if r.Min <= 0 || r.Max < r.Min || r.Default < r.Min || r.Default > r.Max {
 		add("accounts.registration: need 0 < min_expires <= default_expires <= max_expires")
+	}
+	if s := a.Subscriptions; s.Max < 0 || s.PerAccount < 0 {
+		add("accounts.subscriptions: max and per_account must not be negative (0 is the default)")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -547,6 +548,218 @@ func TestHoldAnnouncement(t *testing.T) {
 	_ = toB
 }
 
+func seqOf(p []byte) uint16 { return binary.BigEndian.Uint16(p[2:4]) }
+
+func tsOf(p []byte) uint32 { return binary.BigEndian.Uint32(p[4:8]) }
+
+// firstStream is a session's first stream (nil without the session).
+func firstStream(r *Relay, key string) *stream {
+	r.mu.Lock()
+	sess := r.sessions[key]
+	r.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.streams[0]
+}
+
+// ringbackGen is the generator playing to the caller of a session's first
+// stream (nil when none is).
+func ringbackGen(r *Relay, key string) *generator {
+	if st := firstStream(r, key); st != nil {
+		return st.gen[0].Load()
+	}
+	return nil
+}
+
+// toldToStop reports whether a generator has been told to stop.
+func toldToStop(g *generator) bool {
+	select {
+	case <-g.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// ringbackStops reports whether the audio the relay plays to the caller of
+// a session's first stream stops within a few seconds: its generator's
+// goroutine has then returned, so every packet it sent is at the caller's
+// socket already.
+func ringbackStops(r *Relay, key string) bool {
+	st := firstStream(r, key)
+	if st == nil {
+		return false
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if st.gen[0].Load() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// fakeGenClock stands in for the clocks of the generators the relay starts
+// (genAfter, genTicker): the test sees the wait and the interval each asks
+// for, and ends each wait and gives each turn itself.
+type fakeGenClock struct {
+	waits   chan time.Duration // the wait each generator asked for
+	start   chan time.Time     // ends a wait
+	every   chan time.Duration // the interval each generator's ticker was asked for
+	tick    chan time.Time     // a packet's turn
+	stopped chan struct{}      // closed once a ticker is stopped
+}
+
+func useFakeGenClock(t *testing.T) *fakeGenClock {
+	t.Helper()
+	c := &fakeGenClock{waits: make(chan time.Duration, 8), start: make(chan time.Time), every: make(chan time.Duration, 8),
+		tick: make(chan time.Time), stopped: make(chan struct{})}
+	stop := sync.OnceFunc(func() { close(c.stopped) })
+	after, ticker := genAfter, genTicker
+	genAfter = func(d time.Duration) <-chan time.Time {
+		select {
+		case c.waits <- d:
+		default:
+		}
+		return c.start
+	}
+	genTicker = func(d time.Duration) (<-chan time.Time, func()) {
+		select {
+		case c.every <- d:
+		default:
+		}
+		return c.tick, stop
+	}
+	t.Cleanup(func() { genAfter, genTicker = after, ticker })
+	return c
+}
+
+// within receives from c, failing the test when nothing comes within 5s.
+func within[T any](t *testing.T, c chan T, what string) (v T) {
+	t.Helper()
+	select {
+	case v = <-c:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: nothing within 5s", what)
+	}
+	return v
+}
+
+// give sends on c, failing the test when nothing takes it within 5s.
+func give(t *testing.T, c chan<- time.Time, what string) {
+	t.Helper()
+	select {
+	case c <- time.Now():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: not taken within 5s", what)
+	}
+}
+
+// TestRingbackPacedByItsClock: ringback for silent early media starts once
+// its wait (ringbackWait) has ended, then plays a packet of 20ms on each
+// turn of a 20ms clock: one packet a turn, in sequence, its timestamp 160
+// samples on each time, the first one marked. The carrier's early media
+// passes until it starts and is held back from then on, and the answer
+// ends it at once: it ends with no further turn, its clock stopped. The
+// test ends the wait and gives each turn itself, so none of this depends
+// on the host's speed; TestRingbackForSilentEarlyMedia plays it on the
+// real clocks.
+func TestRingbackPacedByItsClock(t *testing.T) {
+	clk := useFakeGenClock(t)
+	r := relay(t)
+	caller, carrier := newSRTPParty(t, 0xcccc), newSRTPParty(t, 0xdddd)
+	ctx := context.Background()
+	toCarrier, _ := r.Offer(ctx, SDP{Key: "k", CallID: "c", FromCaller: true, EarlyRingback: true, Body: plainSDP(caller, "sendrecv")})
+	r.Answer(ctx, SDP{Key: "k", CallID: "c", FromCaller: false, Provisional: true, Body: plainSDP(carrier, "sendrecv")})
+	to := target(t, toCarrier)
+	silence := bytes.Repeat([]byte{0xD5}, 160) // A-law zero
+	if d := within(t, clk.waits, "the ringback's wait"); d != ringbackWait {
+		t.Fatalf("ringback waits %v, want ringbackWait (%v)", d, ringbackWait)
+	}
+	// While it waits, the carrier's early media reaches the caller.
+	carrier.write(t, to, rtpPacket(carrier.ssrc, 1, silence))
+	if p := caller.recvRaw(5 * time.Second); p == nil || ssrcOf(p) != carrier.ssrc || seqOf(p) != 1 {
+		t.Fatalf("the carrier's early media while ringback waited did not reach the caller (got %x)", p)
+	}
+	give(t, clk.start, "the end of the ringback's wait")
+	if d := within(t, clk.every, "the ringback's clock"); d != 20*time.Millisecond {
+		t.Fatalf("ringback paced every %v, want 20ms", d)
+	}
+	const turns = 8
+	var ssrc, ts uint32
+	var seq uint16
+	for i := range turns {
+		give(t, clk.tick, "a turn of the ringback's clock")
+		p := caller.recvRaw(5 * time.Second)
+		switch {
+		case p == nil:
+			t.Fatalf("no ringback packet for turn %d of its clock", i+1)
+		case ssrcOf(p) == carrier.ssrc:
+			t.Fatalf("the carrier's packet %d reached the caller while ringback played", seqOf(p))
+		case len(p) != 12+160 || p[1]&0x7F != 8 || level(t, p) <= 1000:
+			t.Fatalf("ringback packet for turn %d: not 20ms of audible PCMA: %x", i+1, p)
+		case (p[1]&0x80 != 0) != (i == 0):
+			t.Fatalf("ringback packet for turn %d: marker %v", i+1, p[1]&0x80 != 0)
+		case i > 0 && (ssrcOf(p) != ssrc || seqOf(p) != seq+1 || tsOf(p) != ts+160):
+			t.Fatalf("ringback packet for turn %d: SSRC %x, sequence %d, timestamp %d after SSRC %x, sequence %d, timestamp %d",
+				i+1, ssrcOf(p), seqOf(p), tsOf(p), ssrc, seq, ts)
+		}
+		ssrc, seq, ts = ssrcOf(p), seqOf(p), tsOf(p)
+		if i == 0 {
+			// Ringback plays: the carrier's silence is held back from now on.
+			carrier.write(t, to, rtpPacket(carrier.ssrc, 2, silence))
+		}
+	}
+	g := ringbackGen(r, "k")
+	if g == nil {
+		t.Fatal("no ringback playing")
+	}
+	r.Answered("k")
+	if !toldToStop(g) {
+		t.Fatal("ringback not told to stop by the time Answered returned")
+	}
+	if !ringbackStops(r, "k") {
+		t.Fatal("ringback did not end after the answer without another turn of its clock")
+	}
+	select {
+	case <-clk.stopped:
+	default:
+		t.Fatal("the ringback's clock was not stopped")
+	}
+	// It played one packet a turn and no more, and the carrier's silence
+	// sent while it played never reached the caller: the carrier's early
+	// media passes again, after everything the relay sent before.
+	carrier.write(t, to, rtpPacket(carrier.ssrc, 3, alawTone(t, 950, 160)))
+	for {
+		p := caller.recvRaw(5 * time.Second)
+		switch {
+		case p == nil:
+			t.Fatal("the carrier's early media after the answer did not reach the caller")
+		case ssrcOf(p) != carrier.ssrc:
+			t.Fatalf("a ringback packet beyond the %d turns of its clock (sequence %d)", turns, seqOf(p))
+		case seqOf(p) == 2:
+			t.Fatal("the carrier's silence reached the caller while ringback played")
+		case seqOf(p) == 3:
+			return
+		}
+	}
+}
+
+// TestRingbackForSilentEarlyMedia: while the callee's early media is
+// silent, the relay plays ringback to the caller and holds the silence
+// back; the callee's audible audio ends it, a new silent early dialog
+// rings again, and the answer ends it. It runs on the real clocks. On a
+// loaded host the relay's ticker and this test both fall behind, so each
+// wait is bounded only, generously, for a relay that never does what is
+// awaited, and the ringback's pace is judged against the test's own
+// (TestRingbackPacedByItsClock checks the clocks it is given exactly).
+// That the audible audio and the answer stop the ringback is judged by
+// cause, not time: by the time the audio reaches the caller, and by the
+// time Answered returns, the relay has told the ringback to stop. Where it
+// is to have stopped, the test waits for its generator to have returned,
+// so that none of its packets is still on its way.
 func TestRingbackForSilentEarlyMedia(t *testing.T) {
 	old := ringbackWait
 	ringbackWait = 100 * time.Millisecond
@@ -557,46 +770,108 @@ func TestRingbackForSilentEarlyMedia(t *testing.T) {
 	toCarrier, _ := r.Offer(ctx, SDP{Key: "k", CallID: "c", FromCaller: true, EarlyRingback: true, Body: plainSDP(caller, "sendrecv")})
 	toCaller, _ := r.Answer(ctx, SDP{Key: "k", CallID: "c", FromCaller: false, Provisional: true, Body: plainSDP(carrier, "sendrecv")})
 	silence := bytes.Repeat([]byte{0xD5}, 160) // A-law zero
-	ring, silent := 0, 0
+	// The carrier sends silence, a packet each turn of this loop (20ms or
+	// more), until the caller has had 8 packets of ringback and the carrier
+	// has sent 4 more packets since the first. The relay forwards the
+	// silence until ringbackWait has passed (silent); once the first
+	// ringback packet has reached the caller it plays ringback, so none of
+	// the carrier's packets sent after that may reach the caller (leaked).
+	// It plays at its own pace, a packet each 20ms: a host that holds it up
+	// holds this loop up as well, so it is to keep up with the loop to
+	// within a factor of 4.
+	ring, silent, leaked, sentSince := 0, 0, 0, 0
+	var heldFrom uint16 // the carrier's first packet sent after ringback reached the caller (0: none yet)
 	seq := uint16(1)
-	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); seq++ {
+	for end := time.Now().Add(10 * time.Second); (ring < 8 || sentSince < 4) && time.Now().Before(end); seq++ {
+		if ring > 0 {
+			if heldFrom == 0 {
+				heldFrom = seq
+			}
+			sentSince++
+		}
 		carrier.write(t, target(t, toCarrier), rtpPacket(carrier.ssrc, seq, silence))
 		for p := caller.recvRaw(5 * time.Millisecond); p != nil; p = caller.recvRaw(5 * time.Millisecond) {
-			if ssrcOf(p) == carrier.ssrc {
+			switch {
+			case ssrcOf(p) != carrier.ssrc:
+				if level(t, p) > 1000 {
+					ring++
+				}
+			case heldFrom != 0 && seqOf(p) >= heldFrom:
+				leaked++
+			default:
 				silent++
-			} else if level(t, p) > 1000 {
-				ring++
 			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if ring < 8 {
-		t.Fatalf("ringback packets %d (silent early media passed: %d)", ring, silent)
+	if ring < 8 || leaked != 0 {
+		t.Fatalf("ringback packets %d; the carrier's silent packets let through before ringback reached the caller %d, after %d", ring, silent, leaked)
 	}
-	// The carrier's own announcement takes over.
+	if ring*4 < sentSince {
+		t.Fatalf("ringback plays too slowly: %d packets while the carrier sent %d", ring, sentSince)
+	}
+	t.Logf("ringback: %d packets while the carrier sent %d", ring, sentSince)
+	// The carrier's own announcement takes over: its second audible packet
+	// in a row ends the ringback. The relay tells the ringback to stop
+	// before it forwards that packet.
+	g := ringbackGen(r, "k")
+	if g == nil {
+		t.Fatal("no ringback playing")
+	}
+	audibleFrom := seq
 	for i := 0; i < 4; i++ {
 		carrier.write(t, target(t, toCarrier), rtpPacket(carrier.ssrc, seq, alawTone(t, 950, 160)))
 		seq++
 		time.Sleep(20 * time.Millisecond)
 	}
-	time.Sleep(50 * time.Millisecond)
+	for p := caller.recvRaw(5 * time.Second); ; p = caller.recvRaw(5 * time.Second) {
+		if p == nil {
+			t.Fatal("the carrier's audible early media did not reach the caller")
+		}
+		if ssrcOf(p) != carrier.ssrc {
+			continue // ringback, sent before it was told to stop
+		}
+		if seqOf(p) < audibleFrom {
+			t.Fatalf("the carrier's silent packet %d reached the caller after ringback had", seqOf(p))
+		}
+		if !toldToStop(g) {
+			t.Fatal("the carrier's audible early media reached the caller before the ringback was told to stop")
+		}
+		break
+	}
+	if !ringbackStops(r, "k") {
+		t.Fatal("the carrier's audible early media did not end the ringback")
+	}
 	for caller.recvRaw(10*time.Millisecond) != nil {
 	}
 	carrier.write(t, target(t, toCarrier), rtpPacket(carrier.ssrc, seq, alawTone(t, 950, 160)))
-	if p := caller.recvRaw(time.Second); p == nil || ssrcOf(p) != carrier.ssrc {
+	if p := caller.recvRaw(5 * time.Second); p == nil || ssrcOf(p) != carrier.ssrc {
 		t.Fatal("the carrier's audible early media did not replace the ringback")
 	}
 	if p := caller.recvRaw(100 * time.Millisecond); p != nil && ssrcOf(p) != carrier.ssrc {
 		t.Fatal("ringback went on after the carrier's audio")
 	}
-	// A new silent early dialog rings again until the call is answered.
+	// A new silent early dialog rings again, once its early media has been
+	// silent for ringbackWait, until the call is answered: by the time
+	// Answered returns, the ringback has been told to stop.
+	start := time.Now()
 	r.Answer(ctx, SDP{Key: "k", CallID: "c", FromCaller: false, Provisional: true, Body: plainSDP(carrier, "sendrecv")})
-	time.Sleep(250 * time.Millisecond)
-	if p := caller.recvRaw(200 * time.Millisecond); p == nil || ssrcOf(p) == carrier.ssrc {
+	if p := caller.recvRaw(5 * time.Second); p == nil || ssrcOf(p) == carrier.ssrc {
 		t.Fatal("no ringback for the second early dialog")
 	}
+	if waited := time.Since(start); waited < ringbackWait {
+		t.Fatalf("ringback for the second early dialog after %v, before its early media had been silent for %v", waited, ringbackWait)
+	}
+	if g = ringbackGen(r, "k"); g == nil {
+		t.Fatal("no ringback playing for the second early dialog")
+	}
 	r.Answered("k")
-	time.Sleep(60 * time.Millisecond)
+	if !toldToStop(g) {
+		t.Fatal("ringback not told to stop by the time Answered returned")
+	}
+	if !ringbackStops(r, "k") {
+		t.Fatal("ringback after the answer: it did not stop")
+	}
 	for caller.recvRaw(10*time.Millisecond) != nil {
 	}
 	if p := caller.recvRaw(100 * time.Millisecond); p != nil {

@@ -248,6 +248,7 @@ type identity struct {
 	issuer   *x509.Certificate
 	issuerFP string
 	expiry   time.Time
+	gen      uint64 // of the shared bundle last taken (generationFile)
 }
 
 // readCerts reads every certificate of a PEM file.
@@ -328,7 +329,7 @@ func loadIdentity(dir string) (*identity, error) {
 		return nil, errors.New("node certificate is not from the cluster authority")
 	}
 	id := &identity{name: leaf.Subject.CommonName, cas: cas, pool: x509.NewCertPool(), expiry: leaf.NotAfter, issuer: issuer,
-		issuerFP: Fingerprint(issuer.Raw), caPEM: bundlePEM(cas),
+		issuerFP: Fingerprint(issuer.Raw), caPEM: bundlePEM(cas), gen: readGeneration(dir),
 		cert: tls.Certificate{Certificate: [][]byte{certDER, issuer.Raw}, PrivateKey: key, Leaf: leaf}}
 	for _, ca := range cas {
 		id.pool.AddCert(ca)

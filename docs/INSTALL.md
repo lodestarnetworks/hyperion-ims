@@ -98,7 +98,7 @@ curl -fsS http://127.0.0.1:19080/readyz
 curl -fsS http://127.0.0.1:19080/metrics | grep '^ims_diameter_open_peers'
 ```
 
-Expect `configuration OK`, `enabled`, `active` and `ready`. With one HSS, look for at least one open peer on each of `icscf` and `scscf`. The console's Getting started page reports Cx connectivity. To reach a remote console, run `ssh -L 19080:127.0.0.1:19080 user@ims-host` from your computer, then open [the local address](http://127.0.0.1:19080). Closing this tunnel leaves IMS running.
+Expect `configuration OK`, `enabled`, `active` and `ready`. While the HSS connection is down, `/readyz` still answers exactly `ready` (registered phones keep working); `/readyz?verbose=1` adds a line under it naming each function without one, and a monitor that should treat that as not ready asks for `/readyz?diameter=1`. With one HSS, look for at least one open peer on each of `icscf` and `scscf`. The console's Getting started page reports Cx connectivity. To reach a remote console, run `ssh -L 19080:127.0.0.1:19080 user@ims-host` from your computer, then open [the local address](http://127.0.0.1:19080). Closing this tunnel leaves IMS running.
 
 Keep Diameter, internal CSCFs and management ports private. The default service runs with elevated privileges for Linux XFRM. Use a dedicated host and trusted configuration. Allow only the intended UE networks to reach the P-CSCF on UDP/TCP 5060 and the selected UDP relay ports. Handsets using IMS IPsec also require ESP and negotiated protected SIP ports. The default P-CSCF ports are 5100 and 5101. Consult `pcscf.ipsec` for overrides.
 

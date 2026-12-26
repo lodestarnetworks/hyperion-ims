@@ -17,7 +17,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -29,10 +31,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/netutil"
+
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sh"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
@@ -95,6 +100,28 @@ type TAS struct {
 	faxWake    chan struct{}
 	faxMu      sync.Mutex
 	faxSending map[string]bool
+
+	// scripts counts call script processes not yet reaped (scriptSlot);
+	// scriptsBusyLog paces the warning when they are many.
+	scripts        scriptPlaces
+	scriptsBusyLog atomic.Int64
+
+	// notPlainLog paces the warning about stored forwarding targets and
+	// alerting members skipped for not being plain URIs (plainTarget),
+	// notCoreLog the one about requests in a dialog not relayed for a next
+	// hop outside the IMS core (inDialogHop), ownNotCoreLog the one about
+	// the TAS's own requests towards a callee not sent for one (ownHop),
+	// and transferLog the one about REFERs not carried out as a Home Voice
+	// account's transfer (accountTransfer).
+	notPlainLog, notCoreLog, ownNotCoreLog, transferLog skipLog
+	// partyRouteLog paces the warning about requests with the tags of the
+	// party left in a call the TAS took over that came by another route
+	// than the party's (otherSide).
+	partyRouteLog skipLog
+	// olderPCSCF tells a P-CSCF of another cluster node that gives no
+	// proof of its handsets' transfers by the Path it puts in their
+	// registrations (SetOlderPCSCF); unset outside a cluster.
+	olderPCSCF atomic.Pointer[func(path string) bool]
 }
 
 // New creates the application server with its data under the data
@@ -179,22 +206,26 @@ func (t *TAS) Start() error {
 		return err
 	}
 	if addr := t.Cfg().TAS.Ut.Listen; addr != "" {
-		t.utSrv = &http.Server{Addr: addr, Handler: t.UtHandler(), ReadHeaderTimeout: 10 * time.Second}
-		go func() {
-			if err := t.utSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		t.utSrv = utServer(addr, t.UtHandler())
+		safe.Go(t.Log, "tas Ut server", func() {
+			ln, err := net.Listen("tcp", addr)
+			if err == nil {
+				err = t.utSrv.Serve(netutil.LimitListener(ln, utMaxConns))
+			}
+			if err != nil && err != http.ErrServerClosed {
 				t.Log.Error("Ut server failed", "addr", addr, "err", err)
 				t.Emit("tas.ut", "tas", addr, "Ut (XCAP) server failed: "+err.Error(), nil)
 			}
-		}()
+		})
 	}
 	t.startRating()
 	t.startEventSocket()
-	go t.ccLoop()
-	go t.faxLoop()
+	safe.Go(t.Log, "tas call completion loop", t.ccLoop)
+	safe.Go(t.Log, "tas fax loop", t.faxLoop)
 	if t.Voice.Kind() == "built-in" {
-		go builtin.load() // ready before the first caller needs it
+		safe.Go(t.Log, "tas built-in voice", builtin.load) // ready before the first caller needs it
 	}
-	go func() {
+	safe.Go(t.Log, "tas housekeeping", func() {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
 		for {
@@ -203,23 +234,40 @@ func (t *TAS) Start() error {
 				t.last.save()
 				return
 			case now := <-tick.C:
-				t.busy.sweep(now, 6*time.Hour)
-				t.proxied.sweep(now, 12*time.Hour)
-				t.ut.sweep(now)
-				t.last.save()
-				t.mwi.sweep(now)
-				if now.Minute() == 0 && now.Second() < 30 {
-					if n := t.Boxes.Expire(t.Cfg().TAS.Voicemail.RetentionDays); n > 0 {
-						t.Log.Info("voicemail retention", "removed", n)
-					}
-					if n := t.Faxes.Expire(t.Cfg().TAS.Fax.RetentionDays); n > 0 {
-						t.Log.Info("fax retention", "removed", n)
-					}
-				}
+				t.housekeeping(now)
 			}
 		}
-	}()
+	})
 	return nil
+}
+
+// housekeeping runs one round of the TAS's sweeps. Each runs on its own:
+// a panic in one ends that sweep only, logged and counted, and the others
+// still run, this round and the next. The sweeps whose work for an entry
+// calls other code (the cluster's and call completion's hooks, a
+// dialog's end, a last NOTIFY) or reads a record a fault could spoil go
+// on with the next entry after a panic over one as well: the busy,
+// message waiting, diversion notification and conference sweeps.
+func (t *TAS) housekeeping(now time.Time) {
+	safe.Run(t.Log, "tas busy sweep", func() { t.busy.sweep(now, 6*time.Hour, t.Log) })
+	safe.Run(t.Log, "tas proxied call sweep", func() { t.proxied.sweep(now, 12*time.Hour) })
+	safe.Run(t.Log, "tas Ut sweep", func() { t.ut.sweep(now) })
+	safe.Run(t.Log, "tas last callers save", t.last.save)
+	safe.Run(t.Log, "tas message waiting sweep", func() { t.mwi.sweep(now, t.Log) })
+	safe.Run(t.Log, "tas diversion notification sweep", func() { t.sweepCDIV(now) })
+	safe.Run(t.Log, "tas conference sweep", func() { t.sweepConferences(now) })
+	if now.Minute() == 0 && now.Second() < 30 {
+		safe.Run(t.Log, "tas voicemail retention", func() {
+			if n := t.Boxes.Expire(t.Cfg().TAS.Voicemail.RetentionDays); n > 0 {
+				t.Log.Info("voicemail retention", "removed", n)
+			}
+		})
+		safe.Run(t.Log, "tas fax retention", func() {
+			if n := t.Faxes.Expire(t.Cfg().TAS.Fax.RetentionDays); n > 0 {
+				t.Log.Info("fax retention", "removed", n)
+			}
+		})
+	}
 }
 
 // Close ends every call the TAS is a party to.
@@ -237,14 +285,18 @@ func (t *TAS) Close() {
 				cancel()
 			}
 		}
+		// A panic in one hang-up (in an end hook, say) ends that one only,
+		// logged and counted; its wg.Done still runs, so Close does not
+		// wait out its two seconds for it.
 		var wg sync.WaitGroup
 		t.dialogs.Range(func(_, v any) bool {
 			wg.Add(1)
-			go func(d *dialog) { defer wg.Done(); d.hangup("") }(v.(*dialog))
+			d := v.(*dialog)
+			safe.Go(t.Log, "tas shutdown hang-up", func() { defer wg.Done(); d.hangup("") })
 			return true
 		})
 		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
+		safe.Go(t.Log, "tas shutdown wait", func() { wg.Wait(); close(done) })
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -273,7 +325,7 @@ func (t *TAS) Status() Status {
 	cfg := t.Cfg()
 	s := Status{Rating: t.RatingStatus(), Enabled: cfg.TAS.Enabled, Name: cfg.TAS.Name, Attach: cfg.TAS.Attach, Speech: t.Voice.CanSpeak(), Voice: t.Voice.Kind(), Explicit: t.Store.Count()}
 	t.dialogs.Range(func(_, v any) bool {
-		if d := v.(*dialog); d.kind != "mwi" {
+		if d := v.(*dialog); !d.subscription() {
 			s.Calls++
 		}
 		return true
@@ -303,15 +355,24 @@ func (t *TAS) Key(identity string) string { return NumberingOf(t.Cfg()).Key(iden
 func (t *TAS) OnRequest(r *proxy.Request) {
 	t.M.Requests.With("tas", r.In.Method).Inc()
 	if r.In.Method == sip.MethodRefer && t.AccountCallForwardingBlocked(r.In.CallID()) {
-		r.Reply(403, core.ForwardingUnavailable, nil)
-		return
-	}
-	if c := t.conferenceFor(r.Out); c != nil {
-		t.conferenceRequest(r, c)
+		r.Reply(403, t.blockedReferReason(r.In), nil)
 		return
 	}
 	if d := t.dialogFor(r.Out); d != nil {
 		t.uaRequest(r, d)
+		return
+	}
+	if !t.fromCore(r.In) {
+		// Not from an S-CSCF (trust.go): nothing it says about the served
+		// user is believed, and nothing it sends is relayed.
+		if !r.IsInDialog() && t.legacy(r) {
+			return
+		}
+		t.refuseOutsideCore(r)
+		return
+	}
+	if c := t.conferenceFor(r.Out); c != nil {
+		t.conferenceRequest(r, c)
 		return
 	}
 	if r.IsInDialog() {
@@ -319,38 +380,77 @@ func (t *TAS) OnRequest(r *proxy.Request) {
 			r.Reply(481, "Call/Transaction Does Not Exist", nil)
 			return
 		}
-		if pc := t.proxied.get(r.In.CallID() + "|" + hopOf(r.PoppedRoutes)); pc != nil {
+		if !t.routedOn(r.Out) {
+			r.Reply(481, "Call/Transaction Does Not Exist", nil)
+			return
+		}
+		pc := t.proxied.get(r.In.CallID() + "|" + hopOf(r.PoppedRoutes))
+		if pc != nil {
 			if r.In.Method == sip.MethodRefer && t.transfer(r, pc) {
 				return
 			}
 			if pc.taken.Load() {
-				// The call has been transferred: the transferor's late
-				// requests end here.
-				switch r.In.Method {
-				case sip.MethodBye, sip.MethodNotify:
-					r.Reply(200, "OK", nil)
-				default:
-					r.Reply(481, "Call/Transaction Does Not Exist", nil)
+				// The call has been transferred: the party left in it is the
+				// TAS's own dialog's to answer (takeover.go), unless the
+				// transfer failed meanwhile and the call is proxied again;
+				// the transferor's late requests end here.
+				if tk := t.takeoverOf(r.Out, r.PoppedRoutes, pc); tk != nil {
+					if t.takenRequest(r, tk) {
+						return
+					}
+				} else {
+					t.otherSide(r.Out, r.PoppedRoutes, pc)
+					switch r.In.Method {
+					case sip.MethodBye, sip.MethodNotify:
+						r.Reply(200, "OK", nil)
+					default:
+						r.Reply(481, "Call/Transaction Does Not Exist", nil)
+					}
+					return
 				}
-				return
 			}
 			pc.pd.Seen(r.In, r.Out)
 			if t.mcidInCall(r, pc) {
 				return
 			}
-			if r.In.Method == sip.MethodBye {
-				t.aocEnd(r, pc)
-			}
+		} else if tk := t.takeoverOf(r.Out, r.PoppedRoutes, nil); tk != nil && t.takenRequest(r, tk) {
+			return
 		}
-		rc := t.ratedDialog(r)
-		if r.In.Method == sip.MethodBye {
-			if rc != nil {
-				t.finishRatedCall(rc)
-			}
+		// Where it goes on to is checked before the call's records change:
+		// a BYE that is not relayed ends nothing here.
+		next, err := t.inDialogHop(r.Ctx, r.Node, r.Out)
+		if errors.Is(err, errNotCore) {
+			r.Reply(403, "Forbidden", nil)
+			return
+		} else if err != nil {
+			r.Fail(err)
+			return
+		}
+		// A BYE ends the call's records only in the dialog the call's record
+		// here was made for (ofDialog): the BYE of another dialog of the
+		// call, as a second device's answer to a forked INVITE makes (the
+		// TAS's own fork, a caller's RFC 3261 §13.2.2.4 hang-up), ends
+		// nothing of the call that goes on.
+		ends := r.In.Method == sip.MethodBye && pc.ofDialog(r.In)
+		if pc != nil && ends {
+			t.aocEnd(r, pc)
+		}
+		// The rated call is settled by a BYE in its own dialog (ratedDialog),
+		// one the rating helper has revoked by its revocation (isRevoked).
+		if rc := t.ratedDialog(r); rc != nil && r.In.Method == sip.MethodBye && !rc.isRevoked() {
+			t.finishRatedCall(rc)
+		}
+		if ends {
 			t.busy.end(r.In.CallID())
 			t.proxied.drop(r.In.CallID())
 		}
-		r.ForwardOrFail(proxy.Target{})
+		// The network's word for an account in a dialog is for the TAS
+		// alone: the proof the accounts function gives an account's REFER
+		// (accountTransfer) goes no further, whether the TAS carries the
+		// transfer out or relays the REFER (tas.transfer off, the other
+		// party's own transfer).
+		r.Out.Del(core.HdrAccount)
+		r.ForwardOrFail(next)
 		return
 	}
 	if t.legacy(r) {
@@ -393,12 +493,58 @@ func (t *TAS) OnAck(a *proxy.Ack) {
 		d.onAck(a.In)
 		return
 	}
-	_ = a.Forward(proxy.Target{})
+	if !t.fromCore(a.In) {
+		return // never relayed for a sender outside the core (trust.go)
+	}
+	if !t.routedOn(a.Out) {
+		return
+	}
+	// The ACK of the party left in a call the TAS took over, for its own
+	// dialog's 2xx (takenRequest), which it retransmits until the ACK comes
+	// (RFC 3261 §13.3.1.4).
+	pc := t.proxied.get(a.In.CallID() + "|" + hopOf(a.PoppedRoutes))
+	tk := t.takeoverOf(a.Out, a.PoppedRoutes, pc)
+	if tk != nil && tk.ready() {
+		tk.d.onAck(a.In)
+		return
+	}
+	if tk == nil {
+		t.otherSide(a.Out, a.PoppedRoutes, pc)
+	}
+	if next, err := t.inDialogHop(context.Background(), a.Node, a.Out); err == nil {
+		_ = a.Forward(next)
+	}
 }
 
-// relay sends a request back along its route (to the S-CSCF).
+// routedOn reports whether a request in a dialog the TAS proxies, its own
+// Route entry taken off, still has a route to go by, and counts those
+// that have none. Every route set the TAS is in goes on past its entry:
+// the S-CSCF record-routes the request it hands an application server
+// (toAS) and every request it sends on afterwards, the odi return
+// included. A request with no Route left belongs to no dialog of the
+// TAS's, and by its Request-URI it would go wherever its sender wrote:
+// it ends here, as one outside a dialog does (relay: the TAS is no
+// general proxy).
+func (t *TAS) routedOn(m *sip.Message) bool {
+	if m.First(sip.HdrRoute) != "" {
+		return true
+	}
+	if t.M != nil {
+		kind := "no_route"
+		if m.Method == sip.MethodAck {
+			kind = "ack_no_route"
+		}
+		t.M.Sessions.With("tas", "dialog", kind).Inc()
+	}
+	return false
+}
+
+// relay sends a request the TAS does not serve back along its route, to
+// the S-CSCF that sent it (TS 24.229 §5.7.4: an AS acting as a proxy).
+// Without a route back it is not forwarded to its Request-URI: the TAS is
+// no general proxy.
 func (t *TAS) relay(r *proxy.Request) {
-	if t.addressedToUs(r) {
+	if t.addressedToUs(r) || r.Out.First(sip.HdrRoute) == "" {
 		r.Reply(404, "Not Found", nil)
 		return
 	}
@@ -418,6 +564,12 @@ func (t *TAS) dialogFor(m *sip.Message) *dialog {
 	if m.First(sip.HdrRoute) != "" {
 		return nil
 	}
+	return t.dialogNamed(m)
+}
+
+// dialogNamed finds the dialog a request's Request-URI names, whatever
+// route it has left (dialogFor, takeoverOf).
+func (t *TAS) dialogNamed(m *sip.Message) *dialog {
 	u, err := sip.ParseURI(m.RequestURI)
 	if err != nil || !strings.HasPrefix(u.User, "as") || !t.Node.IsLocal(&u) {
 		return nil
@@ -445,7 +597,9 @@ type served struct {
 
 // servedOf reads the served user and session case: P-Served-User (RFC
 // 5502, sent by Hyperion's S-CSCF and others), Kamailio's ISC mark Route,
-// or the request itself.
+// or the request itself. OnRequest calls it only for requests from inside
+// the IMS core (trust.go), the only senders these markers are believed
+// from.
 func (t *TAS) servedOf(r *proxy.Request) served {
 	s := served{reg: true}
 	sescase := ""
@@ -539,9 +693,30 @@ func withheld(m *sip.Message) bool {
 // the URI.
 // SaveServices stores a subscriber's services, with forwarding numbers
 // written in E.164 with their '+'.
+//
+// The operator's barring (Barring.Operator) is replaced only when v has
+// one (an empty one lifts it): the console, which does not show it, saves
+// a subscriber's services without it.
 func (t *TAS) SaveServices(key string, v Services) error {
+	return t.saveServices(key, v, v.Barring.Operator != nil)
+}
+
+// saveServices stores a subscriber's services, keeping the stored
+// operator barring unless operator is set.
+func (t *TAS) saveServices(key string, v Services, operator bool) error {
 	t.normalizeForwarding(&v)
-	return t.Store.Set(key, v)
+	_, err := t.Store.update(key, Services{}, func(cur *Services) error {
+		stored := cur.Barring.Operator
+		*cur = v
+		if !operator {
+			cur.Barring.Operator = stored
+		}
+		if cur.Barring.Operator.empty() {
+			cur.Barring.Operator = nil
+		}
+		return nil
+	})
+	return err
 }
 
 func (t *TAS) normalizeForwarding(v *Services) {
@@ -715,6 +890,7 @@ func dropPrivacy(m *sip.Message, value string) {
 
 // outgoingBarred applies outgoing barring (TS 24.611) and says why.
 func (t *TAS) outgoingBarred(b Barring, ruri, dialled string) string {
+	b = b.Effective()
 	if b.AllOutgoing {
 		return "all outgoing calls"
 	}
@@ -749,6 +925,13 @@ func (t *TAS) outgoingBarred(b Barring, ruri, dialled string) string {
 // proceed sends the request back to the S-CSCF, record-routing so the
 // call's BYE passes here (call counting for call waiting and busy).
 func (t *TAS) proceed(r *proxy.Request, s served, target *proxy.Target) bool {
+	if r.Out.First(sip.HdrRoute) == "" {
+		// The S-CSCF hands a request over with the route back to it (its
+		// odi entry, toAS). Without one it would go to its Request-URI,
+		// wherever its sender wrote: the TAS is no general proxy (relay).
+		r.Reply(404, "Not Found", nil)
+		return true
+	}
 	tg := proxy.Target{RecordRoute: true, RRParams: ";tas=" + hopName(s)}
 	if target != nil {
 		tg = *target
@@ -768,8 +951,8 @@ func (t *TAS) watchAnswer(r *proxy.Request, s served) {
 		if resp.StatusCode/100 == 2 {
 			t.busy.start(r.In.CallID(), s.key)
 			if r.In.Method == sip.MethodInvite && t.proxied.get(r.In.CallID()+"|"+hopName(s)) == nil {
-				t.proxied.put(r.In.CallID()+"|"+hopName(s), &proxiedCall{pd: r.CaptureDialog(b, resp), s: s, caller: s.orig,
-					peer: callerURI(r.In), hidden: withheld(r.In), since: time.Now()})
+				t.proxied.put(r.In.CallID()+"|"+hopName(s), &proxiedCall{pd: t.capture(r, b, resp), s: s, caller: s.orig,
+					account: t.servedAccount(r.In, s), peer: callerURI(r.In), hidden: withheld(r.In), since: time.Now()})
 			}
 		}
 		if prev != nil {
@@ -825,7 +1008,7 @@ func (t *TAS) terminating(r *proxy.Request, s served) {
 		return
 	}
 
-	b := svc.Barring
+	b := svc.Barring.Effective()
 	switch {
 	case b.AllIncoming:
 		r.Reply(603, "Decline", nil)
@@ -938,7 +1121,12 @@ func (t *TAS) terminating(r *proxy.Request, s served) {
 		case code >= 300 && code < 400 && best.First(sip.HdrContact) != "":
 			// Deflection by the handset (CD, TS 24.604 §4.5.2.6.5).
 			if a, err := sip.ParseAddr(best.First(sip.HdrContact)); err == nil {
-				return t.divert(r, s, a.URI.String(), 480)
+				if !t.divert(r, s, a.URI.String(), 480) {
+					// A deflection refused (forwarding.go) is not passed
+					// on as a redirect for the caller's side to follow.
+					r.Reply(480, "Temporarily Unavailable", nil)
+				}
+				return true
 			}
 		case (code == 486 || code == 600) && f.Busy != "":
 			return t.divert(r, s, f.Busy, 486)
@@ -983,6 +1171,13 @@ func (t *TAS) divert(r *proxy.Request, s served, target string, cause int) bool 
 		return true
 	}
 	to := t.targetURI(target)
+	leg := "cdiv"
+	if cause == 480 {
+		leg = "cd" // the callee's handset named the target
+	}
+	if !t.plainTarget(leg, s.key, target, to) || !t.forwardAllowed(r, s, to) {
+		return false
+	}
 	orig := r.Out.RequestURI
 	t.Emit("tas.cdiv", "tas", s.key, fmt.Sprintf("Call forwarded (%s) to %s", causeName(cause), target), nil)
 	dv := diversion{from: orig, to: to, cause: cause, at: time.Now()}
@@ -1006,6 +1201,55 @@ func (t *TAS) divert(r *proxy.Request, s served, target string, cause int) bool 
 	r.OnFailure = nil
 	tg := proxy.Target{URI: to, RecordRoute: true, RRParams: ";tas=t"}
 	return t.proceed(r, s, &tg)
+}
+
+// plainTarget reports whether a forwarding target's Request-URI (uri) is
+// plain, as the parser takes one from the wire (sip.PlainRequestURI):
+// forwarding reads the URI between a '<' and the next '>' wherever they
+// stand, so another would send the call somewhere nobody checked.
+// Services.validate refuses such targets now; one stored before, or
+// replicated from an older node, is skipped, and the subscriber's other
+// services work on. Every skip is counted
+// (ims_sessions_total{function="tas",result="target_not_plain"}) by leg:
+// cdiv for forwarding, fa for a flexible alerting member, cd for a call
+// deflection (TS 24.604 §4.5.2.6.5), whose target the callee's handset
+// wrote in a 3xx Contact. A stored one is logged for the operator to set
+// again, at most once every ten seconds with the number skipped since the
+// line before; a deflection's is not, so a handset can neither fill the
+// log nor hide the stored ones. Nothing of either is kept.
+func (t *TAS) plainTarget(leg, key, target, uri string) bool {
+	if sip.PlainRequestURI(uri) {
+		return true
+	}
+	if t.M != nil {
+		t.M.Sessions.With("tas", leg, "target_not_plain").Inc()
+	}
+	if leg == "cd" {
+		t.Log.Debug("call deflection not followed: the handset's target is not a plain URI", "subscriber", key)
+		return false
+	}
+	if n, ok := t.notPlainLog.skip(time.Now()); ok {
+		t.Log.Warn("forwarding target not used: not a plain URI (set it again)", "leg", leg, "subscriber", key, "target", target, "skipped", n)
+	}
+	return false
+}
+
+// skipLog paces a warning about things skipped: at most one line every
+// ten seconds, which says how many were skipped since the line before. It
+// keeps two numbers however many distinct things come up.
+type skipLog struct {
+	last, skipped atomic.Int64
+}
+
+// skip counts one skipped at now and reports whether to log it, with the
+// number skipped since the last line, this one included.
+func (l *skipLog) skip(now time.Time) (int64, bool) {
+	l.skipped.Add(1)
+	at, last := now.UnixNano(), l.last.Load()
+	if at-last < int64(10*time.Second) || !l.last.CompareAndSwap(last, at) {
+		return 0, false
+	}
+	return l.skipped.Swap(0), true
 }
 
 // targetURI turns a forwarding target into a Request-URI.
@@ -1362,7 +1606,10 @@ func (b *busyTable) users() int {
 	return len(b.byUser)
 }
 
-func (b *busyTable) sweep(now time.Time, max time.Duration) {
+// sweep forgets the calls older than max, and tells the hooks (the
+// cluster's, call completion's) of each, call by call: a panic in them
+// for one is logged and counted, and the others are still told.
+func (b *busyTable) sweep(now time.Time, max time.Duration, log *slog.Logger) {
 	var gone []busyEntry
 	var ids []string
 	b.mu.Lock()
@@ -1376,12 +1623,14 @@ func (b *busyTable) sweep(now time.Time, max time.Duration) {
 	local, change := b.onLocal, b.onChange
 	b.mu.Unlock()
 	for i, e := range gone {
-		if local != nil && e.node == "" {
-			local(ids[i], e.key, false)
-		}
-		if change != nil {
-			change(e.key, false)
-		}
+		safe.Run(log, "tas busy sweep", func() {
+			if local != nil && e.node == "" {
+				local(ids[i], e.key, false)
+			}
+			if change != nil {
+				change(e.key, false)
+			}
+		})
 	}
 }
 

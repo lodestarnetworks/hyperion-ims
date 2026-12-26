@@ -19,6 +19,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/routing"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -83,13 +84,19 @@ func (t *TAS) destination(dialled string) (string, routing.DestinationClass) {
 // its directory entry. A missing fixed account must never become a
 // mobile-originated uncharged call.
 func (t *TAS) offnetPolicy(s served, req *sip.Message) (allowed, charge bool) {
-	r := t.Cfg().TAS.Rating
 	acc := t.VerifyAccount(req)
 	if acc == "" {
 		acc = t.AccountNumber(s.key)
 	} else if strings.TrimPrefix(s.key, "+") != acc {
 		return false, false
 	}
+	return t.accountPolicy(acc)
+}
+
+// accountPolicy is offnetPolicy for an account number ("": a subscriber
+// without a SIP account).
+func (t *TAS) accountPolicy(acc string) (allowed, charge bool) {
+	r := t.Cfg().TAS.Rating
 	if acc == "" {
 		return true, r.For == "all"
 	}
@@ -154,20 +161,42 @@ func runRating(ctx context.Context, cmd []string, args ...string) (string, error
 // replies itself (an announcement or an error) and returns false when the
 // call must not go on.
 func (t *TAS) authorizeCall(r *proxy.Request, s served, target string) bool {
+	no := t.authorize(r, s, target)
+	switch {
+	case no == nil:
+		return true
+	case no.code != 0:
+		r.Reply(no.code, no.text, no.headers)
+	default:
+		t.refuse(r, s, no.text)
+	}
+	return false
+}
+
+// ratingRefusal is why the rating program did not let a call go on: a
+// status to answer with, or (code 0) the reason whose announcement plays.
+type ratingRefusal struct {
+	code    int
+	text    string
+	headers []sip.Header
+}
+
+// authorize asks the rating program before an off-net call by s and,
+// when it allows the call, follows it to settle its charge. It answers
+// nothing itself: it says why the call may not go on (nil when it may).
+func (t *TAS) authorize(r *proxy.Request, s served, target string) *ratingRefusal {
 	cfg := t.Cfg().TAS.Rating
 	q := &t.rating.queue
 	if !q.admit(cfg) {
 		// Do not consume media ports or speech workers for overload.
-		r.Reply(503, "Rating temporarily unavailable", []sip.Header{{Name: "Retry-After", Value: "1"}})
-		return false
+		return &ratingRefusal{code: 503, text: "Rating temporarily unavailable", headers: []sip.Header{{Name: "Retry-After", Value: "1"}}}
 	}
 	id, callID := uuid(), r.In.CallID()
 	rc := &ratedCall{id: id, callID: callID, command: cfg.Command, pending: r}
 	// A second, concurrent INVITE cannot replace an outstanding reservation.
 	if _, loaded := t.rating.m.LoadOrStore(callID, rc); loaded {
 		q.authorized(false, false)
-		r.Reply(482, "Duplicate rated call", nil)
-		return false
+		return &ratingRefusal{code: 482, text: "Duplicate rated call"}
 	}
 	granted, failed := false, false
 	defer func() {
@@ -180,26 +209,22 @@ func (t *TAS) authorizeCall(r *proxy.Request, s served, target string) bool {
 	if err != nil {
 		failed = true
 		t.Log.Warn("rating unavailable", "call", id, "err", err)
-		t.refuse(r, s, "unavailable")
-		return false
+		return &ratingRefusal{text: "unavailable"}
 	}
 	if m := denyRe.FindStringSubmatch(grant); m != nil {
 		t.Emit("tas.rating", "tas", s.key, "Call to +"+target+" refused: "+m[1], nil)
-		t.refuse(r, s, m[1])
-		return false
+		return &ratingRefusal{text: m[1]}
 	}
 	m := allowRe.FindStringSubmatch(grant)
 	if m == nil {
 		failed = true
 		t.Log.Warn("rating answer not understood", "call", id)
-		t.refuse(r, s, "unavailable")
-		return false
+		return &ratingRefusal{text: "unavailable"}
 	}
 	secs, _ := strconv.Atoi(m[2])
 	if m[3] != "" && secs == 0 {
 		failed = true
-		t.refuse(r, s, "unavailable")
-		return false
+		return &ratingRefusal{text: "unavailable"}
 	}
 	granted = true
 	rc.max = secs
@@ -211,12 +236,16 @@ func (t *TAS) authorizeCall(r *proxy.Request, s served, target string) bool {
 			if rc.answered.IsZero() && !rc.done.Load() {
 				rc.answered = time.Now()
 				rc.fromTag, rc.toTag = r.In.FromTag(), resp.ToTag()
-				d := r.CaptureDialog(b, resp)
+				d := t.capture(r, b, resp)
 				rc.pending = nil
 				rc.dialog = d
 
 				if secs > 0 && !rc.done.Load() {
 					rc.cut = time.AfterFunc(time.Duration(secs)*time.Second, func() {
+						// A panic here ends this cut-off only, logged and
+						// counted: a call it did not end goes on, and is
+						// settled when it ends.
+						defer safe.Recover(t.Log, "tas rating cut-off")
 						t.Emit("tas.rating", "tas", s.key, "Call cut off: its time allowance is used", nil)
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
@@ -245,7 +274,7 @@ func (t *TAS) authorizeCall(r *proxy.Request, s served, target string) bool {
 			prevDone(final)
 		}
 	}
-	return true
+	return nil
 }
 
 // Track dialog CSeq for a possible future cutoff. A late BYE for an earlier
@@ -266,6 +295,51 @@ func (t *TAS) ratedDialog(r *proxy.Request) *ratedCall {
 		return nil
 	}
 	rc.dialog.Seen(r.In, r.Out)
+	return rc
+}
+
+// isRevoked reports whether the rating helper has revoked rc
+// (revokeRatedCall). A revoked reservation is its revocation's to settle,
+// once both legs confirm its BYE (2xx or 481), or the helper's next pass
+// when they do not; or by its cut-off at the allowance. The end of the
+// call seen anywhere else settles it no more: a BYE in the call that
+// passes the TAS's entry (OnRequest) says only that its sender's leg is
+// over, as the BYE has yet to reach the other, and the end of a dialog of
+// the TAS's own in the call (placedOver, release) only that the TAS's
+// leg is. Settled there while the leg the revocation's BYE did not reach
+// may still be up, the reservation would be gone from uuid_exists, and
+// that leg never revoked again.
+func (rc *ratedCall) isRevoked() bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.revoked
+}
+
+// ratedCallIn is the reservation of the rated call in the dialog of a
+// Call-ID whose INVITE had From tag from and whose answer at the TAS's
+// entry had To tag to, once answered there, or nil. One not yet answered
+// is settled by its INVITE's outcome (authorize), and one of another
+// dialog with the same Call-ID is not this dialog's to settle
+// (ratedDialog).
+//
+// Nor is one the rating helper has revoked (isRevoked): its revocation
+// settles it once both legs confirm their BYE, and leaves it for the
+// helper's next pass when they do not, the TAS answering 481 for its own
+// leg, which has gone. The revocation's BYE to the TAS's leg ends that
+// leg, and its end (placedOver) may run while the revocation is
+// releasing the reservation or just after: the TAS's dialog answers the
+// BYE before it ends, and its end hooks run first.
+func (t *TAS) ratedCallIn(callID, from, to string) *ratedCall {
+	v, ok := t.rating.m.Load(callID)
+	if !ok {
+		return nil
+	}
+	rc := v.(*ratedCall)
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.dialog == nil || rc.done.Load() || rc.revoked || rc.fromTag != from || rc.toTag != to {
+		return nil
+	}
 	return rc
 }
 

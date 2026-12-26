@@ -3,6 +3,7 @@ package transport
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -14,7 +15,56 @@ import (
 	"sync/atomic"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+)
+
+// streamTimeouts are the time limits of stream connections. A sender waits
+// at most dial for a connection to open, TLS handshake included: a peer
+// that accepts TCP and then says nothing does not hold it longer. A
+// connection a peer opens has handshake for its TLS handshake and then
+// firstMessage (StreamLimits.FirstMessage) to deliver a complete first
+// message. Between messages a connection may stay silent for the idle
+// timeout; once a message has begun, it has message to arrive whole.
+type streamTimeouts struct {
+	dial, handshake, firstMessage, message time.Duration
+}
+
+var defaultTimeouts = streamTimeouts{
+	dial:      5 * time.Second,
+	handshake: 10 * time.Second,
+	message:   30 * time.Second,
+}
+
+// timeouts returns the manager's stream time limits (tests shorten them).
+func (m *Manager) timeouts() *streamTimeouts {
+	if m.tmo != nil {
+		return m.tmo
+	}
+	return &defaultTimeouts
+}
+
+// firstMessage returns how long a connection a peer opened has to deliver
+// its first complete message.
+func (m *Manager) firstMessage() time.Duration {
+	if d := m.timeouts().firstMessage; d > 0 {
+		return d
+	}
+	if l := m.limits.cfg.Load(); l != nil && l.FirstMessage > 0 {
+		return l.FirstMessage
+	}
+	return DefaultFirstMessage
+}
+
+const writeTimeout = 5 * time.Second
+
+// maxBacklog bounds what Post queues for one connection: a peer that reads
+// nothing is sent nothing more.
+const maxBacklog = 256 << 10
+
+var (
+	errBacklog    = errors.New("transport: peer is not reading; message dropped")
+	errDialFailed = errors.New("transport: connection attempt failed")
 )
 
 // Conn is a stream connection (TCP, TLS or WebSocket).
@@ -33,6 +83,18 @@ type Conn struct {
 	wmu      sync.Mutex
 	closed   atomic.Bool
 	done     chan struct{}
+
+	// What Post queued, written in order by one writer goroutine at a
+	// time (flush).
+	qmu      sync.Mutex
+	queue    [][]byte
+	queued   int
+	flushing bool
+
+	// limit is this inbound connection's place in connLimits.
+	limit limitSlot
+	// spoke is set once a message from the peer has been parsed.
+	spoke atomic.Bool
 }
 
 // Remote returns the peer address.
@@ -52,6 +114,7 @@ func (c *Conn) Close() {
 	if c.closed.CompareAndSwap(false, true) {
 		c.nc.Close()
 		c.mgr.conns.CompareAndDelete(streamCacheKey(c.l, c.proto, c.remote), c)
+		c.mgr.limits.release(c.limit)
 		if c.done != nil {
 			close(c.done)
 		}
@@ -64,7 +127,7 @@ func (c *Conn) write(b []byte) error {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_ = c.nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	var err error
 	if c.ws {
 		err = writeWSFrame(c.nc, 0x1, b)
@@ -80,6 +143,60 @@ func (c *Conn) write(b []byte) error {
 	return nil
 }
 
+// post queues b (copied) to be written by the connection's writer, and
+// returns at once.
+func (c *Conn) post(b []byte) error {
+	if c.closed.Load() {
+		return ErrClosed
+	}
+	c.qmu.Lock()
+	if c.queued+len(b) > maxBacklog {
+		c.qmu.Unlock()
+		return errBacklog
+	}
+	c.queue = append(c.queue, append([]byte(nil), b...))
+	c.queued += len(b)
+	start := !c.flushing
+	c.flushing = true
+	c.qmu.Unlock()
+	if start {
+		go c.flush()
+	}
+	return nil
+}
+
+// flush writes what post queued until the queue is empty or the
+// connection has closed.
+func (c *Conn) flush() {
+	defer safe.Handle(c.mgr.log, "sip stream writer", func(any) {
+		c.Close()
+		c.dequeue() // empties the queue of a closed connection
+	})
+	for {
+		b, ok := c.dequeue()
+		if !ok {
+			return
+		}
+		_ = c.write(b) // a failed write closes the connection
+	}
+}
+
+// dequeue takes the next queued message; at the end (or once the
+// connection has closed) it ends the writer's turn.
+func (c *Conn) dequeue() ([]byte, bool) {
+	c.qmu.Lock()
+	defer c.qmu.Unlock()
+	if len(c.queue) == 0 || c.closed.Load() {
+		c.queue, c.queued, c.flushing = nil, 0, false
+		return nil, false
+	}
+	b := c.queue[0]
+	c.queue[0] = nil
+	c.queue = c.queue[1:]
+	c.queued -= len(b)
+	return b, true
+}
+
 func addrPortOf(a net.Addr) netip.AddrPort {
 	switch v := a.(type) {
 	case *net.TCPAddr:
@@ -93,15 +210,16 @@ func addrPortOf(a net.Addr) netip.AddrPort {
 	return ap
 }
 
-func (m *Manager) newConn(l *Listener, nc net.Conn, proto string, inbound bool) *Conn {
+// newConn makes an accepted connection the one used for its peer. Every
+// field is set before the connection is published, since senders may
+// pick it up at once.
+func (m *Manager) newConn(l *Listener, nc net.Conn, proto string, ws bool, lim limitSlot) *Conn {
 	c := &Conn{mgr: m, done: make(chan struct{}), l: l, nc: nc, proto: proto, local: addrPortOf(nc.LocalAddr()), remote: addrPortOf(nc.RemoteAddr()),
-		inbound: inbound, opened: time.Now()}
+		inbound: true, ws: ws, opened: time.Now(), limit: lim}
 	c.lastUsed.Store(time.Now().UnixNano())
-	if old, loaded := m.conns.Swap(streamCacheKey(c.l, c.proto, c.remote), c); loaded && old.(*Conn) != c {
-		// A new connection from the same address replaces the old one; the
-		// old one stays usable until it closes but is no longer preferred.
-		_ = old
-	}
+	// A new connection from the same address replaces the old one; the old
+	// one stays usable until it closes but is no longer preferred.
+	m.conns.Store(streamCacheKey(c.l, c.proto, c.remote), c)
 	return c
 }
 
@@ -146,30 +264,83 @@ func (m *Manager) ConnTo(a netip.AddrPort) *Conn {
 
 func (m *Manager) acceptLoop(l *Listener) {
 	defer m.wg.Done()
+	var backoff acceptBackoff
 	for {
 		nc, err := l.stream.Accept()
 		if err != nil {
 			if l.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			m.log.Warn("accept", "err", err)
-			time.Sleep(50 * time.Millisecond)
+			backoff.wait(m.log, l.Cfg.Name, err)
 			continue
 		}
-		if tc, ok := nc.(*net.TCPConn); ok {
-			_ = tc.SetKeepAlive(true)
-			_ = tc.SetKeepAlivePeriod(30 * time.Second)
-			_ = tc.SetNoDelay(true)
-		}
-		c := m.newConn(l, nc, l.Cfg.Proto, true)
-		m.wg.Add(1)
-		go m.serveConn(c)
+		backoff.reset()
+		m.accepted(l, nc)
 	}
 }
 
+// accepted starts serving a connection a peer opened, if the limits allow.
+func (m *Manager) accepted(l *Listener, nc net.Conn) {
+	defer safe.Handle(m.log, "sip stream accept", func(any) { nc.Close() })
+	lim := m.limits.admit(m.log, addrPortOf(nc.RemoteAddr()).Addr())
+	if !lim.ok {
+		nc.Close()
+		return
+	}
+	raw := nc
+	if tc, ok := nc.(*tls.Conn); ok {
+		raw = tc.NetConn()
+	}
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		_ = tc.SetNoDelay(true)
+	}
+	c := m.newConn(l, nc, l.Cfg.Proto, false, lim)
+	m.wg.Add(1)
+	go m.serveConn(c)
+}
+
+// dialCall is a connection attempt that concurrent senders share.
+type dialCall struct {
+	done chan struct{}
+	c    *Conn
+	err  error
+}
+
+// dialShared opens a connection for t, or waits for the attempt another
+// sender to the same destination has already started: a destination that
+// does not answer costs one attempt, not one per message.
+func (m *Manager) dialShared(l *Listener, t Target) (*Conn, error) {
+	key := streamCacheKey(l, t.Proto, t.Addr)
+	call := &dialCall{done: make(chan struct{}), err: errDialFailed}
+	if v, busy := m.dials.LoadOrStore(key, call); busy {
+		other := v.(*dialCall)
+		select {
+		case <-other.done:
+		case <-m.ctx.Done():
+			return nil, ErrClosed
+		}
+		if other.err != nil {
+			return nil, other.err
+		}
+		return other.c, nil
+	}
+	defer func() {
+		m.dials.Delete(key)
+		close(call.done)
+	}()
+	c, err := m.dial(l, t)
+	call.c, call.err = c, err
+	return c, err
+}
+
 func (m *Manager) dial(l *Listener, t Target) (*Conn, error) {
+	// One deadline for the whole attempt: connect and TLS handshake.
+	ctx, cancel := context.WithTimeout(m.ctx, m.timeouts().dial)
+	defer cancel()
 	if t.Proto == "SCTP" {
-		nc, err := dialSCTP(m.ctx, l.Cfg.Addr.Addr(), t.Addr, 3*time.Second)
+		nc, err := dialSCTP(ctx, l.Cfg.Addr.Addr(), t.Addr, 3*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -183,18 +354,13 @@ func (m *Manager) dial(l *Listener, t Target) (*Conn, error) {
 			d.Control = reusePortControl(l.Cfg.DSCP)
 		}
 	}
-	nc, err := d.DialContext(m.ctx, "tcp", t.Addr.String())
+	nc, err := d.DialContext(ctx, "tcp", t.Addr.String())
 	if err != nil {
 		return nil, err
 	}
 	if t.Proto == "TLS" {
-		conf := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} // peers are identified at the SIP layer
-		if l.Cfg.TLS != nil {
-			conf = l.Cfg.TLS.Clone()
-			conf.InsecureSkipVerify = true
-		}
-		tc := tls.Client(nc, conf)
-		if err := tc.HandshakeContext(m.ctx); err != nil {
+		tc := tls.Client(nc, m.clientTLS(l, t))
+		if err := tc.HandshakeContext(ctx); err != nil {
 			nc.Close()
 			return nil, err
 		}
@@ -227,6 +393,33 @@ const maxStreamHeader = 64 << 10
 
 var errTooLarge = errors.New("transport: message too large")
 
+// firstPending reports whether this is a connection a peer opened that has
+// not yet delivered a SIP message (its first-message limit runs). A WebSocket
+// client, whose handshake had its own deadline, may connect long before it
+// has anything to say.
+func (c *Conn) firstPending() bool { return c.inbound && !c.ws && !c.spoke.Load() }
+
+// begun notes that a message has started to arrive: it has the message
+// timeout to arrive whole.
+func (c *Conn) begun() {
+	if !c.firstPending() {
+		_ = c.nc.SetReadDeadline(time.Now().Add(c.mgr.timeouts().message))
+	}
+}
+
+// kept notes a keepalive: the peer is there. Between messages it may stay
+// silent for the idle timeout again. A connection a peer opened that has
+// not yet delivered a message has the first-message time again: RFC 5626
+// §3.5.1 keepalives keep a flow, and a peer (a liveness check, say) may
+// send them before it has anything to say.
+func (c *Conn) kept() {
+	d := c.mgr.idleTimeout()
+	if c.firstPending() {
+		d = c.mgr.firstMessage()
+	}
+	_ = c.nc.SetReadDeadline(time.Now().Add(d))
+}
+
 // readStreamMessage reads one Content-Length framed message. It answers
 // RFC 5626 double-CRLF pings with a single CRLF pong.
 func (c *Conn) readStreamMessage(r *bufio.Reader) ([]byte, error) {
@@ -253,12 +446,16 @@ func (c *Conn) readStreamMessage(r *bufio.Reader) ([]byte, error) {
 					if err := c.writeRaw([]byte("\r\n")); err != nil {
 						return nil, err
 					}
+					c.kept()
 				}
 				pendingCRLF = !pendingCRLF
 				continue
 			}
 			hdr.Write(line)
 			break
+		}
+		if hdr.Len() == 0 {
+			c.begun()
 		}
 		if hdr.Len()+len(line) > maxStreamHeader {
 			return nil, errTooLarge
@@ -301,7 +498,7 @@ func headerValue(line []byte, name string) (string, bool) {
 func (c *Conn) writeRaw(b []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if err := c.nc.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := c.nc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 		return err
 	}
 	_, err := c.nc.Write(b)
@@ -311,9 +508,40 @@ func (c *Conn) writeRaw(b []byte) error {
 func (m *Manager) serveConn(c *Conn) {
 	defer m.wg.Done()
 	defer c.Close()
-	r := bufio.NewReaderSize(c.nc, 64<<10)
+	defer safe.Recover(m.log, "sip stream reader")
+	// Closing the manager closes the connection, even one published after
+	// Close went through the table.
+	stop := context.AfterFunc(m.ctx, c.Close)
+	defer stop()
+	if tc, ok := c.nc.(*tls.Conn); ok && c.inbound {
+		// tls.Server would shake hands on the first read, under the idle
+		// timeout; a peer that stalls it is let go sooner.
+		ctx, cancel := context.WithTimeout(m.ctx, m.timeouts().handshake)
+		err := tc.HandshakeContext(ctx)
+		cancel()
+		if err != nil {
+			m.log.Debug("tls handshake failed", "remote", c.remote.String(), "err", err)
+			return
+		}
+	}
+	var r *bufio.Reader
 	for {
-		_ = c.nc.SetReadDeadline(time.Now().Add(m.idle))
+		wait := m.idleTimeout()
+		if c.firstPending() {
+			wait = m.firstMessage()
+		}
+		_ = c.nc.SetReadDeadline(time.Now().Add(wait))
+		if r == nil {
+			// The read buffer is made once the peer has sent something: a
+			// connection opened and left silent costs little.
+			var first [1]byte
+			n, err := c.nc.Read(first[:])
+			if err != nil {
+				c.readFailed(err)
+				return
+			}
+			r = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(first[:n]), c.nc), 64<<10)
+		}
 		var data []byte
 		var err error
 		if c.ws {
@@ -322,29 +550,41 @@ func (m *Manager) serveConn(c *Conn) {
 			data, err = c.readStreamMessage(r)
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !c.closed.Load() {
-				m.log.Debug("stream closed", "remote", c.remote.String(), "err", err)
-			}
+			c.readFailed(err)
 			return
 		}
 		if len(data) == 0 || isKeepalive(data) {
 			continue
 		}
-		c.rx.Add(1)
-		c.lastUsed.Store(time.Now().UnixNano())
-		m.Stats.RxMessages.Add(1)
-		m.Stats.RxBytes.Add(uint64(len(data)))
-		m.traceIt(false, c.proto, c.local, c.remote, data)
-		msg, err := sip.ParseOwned(data)
-		if err != nil {
-			m.Stats.ParseErrors.Add(1)
-			continue
-		}
-		msg.Recv = &sip.RecvInfo{Proto: c.proto, Src: c.remote, Local: c.local, Conn: c, Socket: c.l,
-			Secure: c.proto == "TLS" || c.proto == "WSS"}
-		if c.l != nil && c.l.Handler != nil {
-			c.l.Handler(msg)
-		}
+		m.deliverStream(c, data)
+	}
+}
+
+func (c *Conn) readFailed(err error) {
+	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !c.closed.Load() {
+		c.mgr.log.Debug("stream closed", "remote", c.remote.String(), "err", err)
+	}
+}
+
+// deliverStream parses and hands on one message read from c. A panic while
+// doing so ends that message only.
+func (m *Manager) deliverStream(c *Conn, data []byte) {
+	defer safe.Recover(m.log, "sip stream message")
+	c.rx.Add(1)
+	c.lastUsed.Store(time.Now().UnixNano())
+	m.Stats.RxMessages.Add(1)
+	m.Stats.RxBytes.Add(uint64(len(data)))
+	m.traceIt(false, c.proto, c.local, c.remote, data)
+	msg, err := sip.ParseOwned(data)
+	if err != nil {
+		m.Stats.ParseErrors.Add(1)
+		return
+	}
+	c.spoke.Store(true)
+	msg.Recv = &sip.RecvInfo{Proto: c.proto, Src: c.remote, Local: c.local, Conn: c, Socket: c.l,
+		Secure: c.proto == "TLS" || c.proto == "WSS"}
+	if c.l != nil && c.l.Handler != nil {
+		c.l.Handler(msg)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/codec"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/video"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -62,9 +64,50 @@ func keepCarrierCodecs(m *sdp.Media, allowed []string, offer bool) error {
 	return nil
 }
 
+// transcodable reports whether the relay can decode and encode a format.
 func transcodable(c sdp.Codec) bool {
-	_, ok := codec.Lookup(c.Name)
+	_, ok := asTranscoded(c)
 	return ok
+}
+
+// asTranscoded returns a format as the relay decodes or encodes it, and
+// whether it can: a codec this host has, at an RTP clock rate it can
+// translate, with parameters it can honour (codec.Check). An rtpmap
+// without a rate, or with 0 or a value that is not a number, means the
+// codec's own. G.722's RTP clock is 8000 although it samples at 16 kHz
+// (RFC 3551 section 4.5.2); a party that writes G722/16000 keeps the clock
+// it wrote, which is the one its stack times packets with. Any other rate
+// is not the codec this host implements, and only that payload type is
+// left out. The translation divides by the clock rate.
+func asTranscoded(c sdp.Codec) (sdp.Codec, bool) {
+	info, ok := codec.Lookup(c.Name)
+	if !ok {
+		return c, false
+	}
+	switch {
+	case c.Rate == 0:
+		c.Rate = info.ClockRate
+	case c.Rate == info.ClockRate:
+	case strings.EqualFold(info.Name, "G722") && c.Rate == 16000:
+	default:
+		return c, false
+	}
+	return c, codec.Check(codec.Format{Name: info.Name, ClockRate: info.ClockRate, Fmtp: c.Fmtp}) == nil
+}
+
+// codecList describes a media line's formats for a log: "9 G722/16000".
+func codecList(m *sdp.Media) string {
+	var b strings.Builder
+	for i, c := range m.Codecs() {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%s %s/%d", c.PT, c.Name, c.Rate)
+		if c.Fmtp != "" {
+			fmt.Fprintf(&b, " (%s)", c.Fmtp)
+		}
+	}
+	return b.String()
 }
 
 // lacks reports whether an audio offer has none of the named codecs.
@@ -283,21 +326,34 @@ func (st *stream) negotiateAnswer(s *sdp.Session, m *sdp.Media, fromCaller bool)
 		n.answered, n.transcodes = true, false
 		return nil
 	}
+	// The answerer's codec is one the relay added, at the rate it wrote;
+	// an answer that changes the rate to one the codec does not have, or
+	// names none, gets the codec's own: the payload type is the relay's,
+	// and its mapping does not change in an answer (RFC 3264 section 8.3.2).
+	theirs, ok := asTranscoded(*chosen)
+	if !ok {
+		own := *chosen
+		own.Rate = 0
+		theirs, ok = asTranscoded(own)
+	}
+	if !ok {
+		return ErrNoCodec
+	}
+	chosen = &theirs
 	// Transcoding: the offerer's own best codec that this host handles
 	// (EVS in AMR-WB IO mode only when nothing else is; with an EVS
-	// plug-in, EVS like any other codec).
+	// plug-in, EVS like any other codec), at the codec's clock rate.
 	evsFull := codec.EVSFull()
 	var mine *sdp.Codec
-	for i := range n.offered {
-		c := n.offered[i]
-		if isAudioCodec(c) && transcodable(c) && (evsFull || !strings.EqualFold(c.Name, "EVS")) {
-			mine = &n.offered[i]
+	for _, c := range n.offered {
+		if c, ok := asTranscoded(c); ok && isAudioCodec(c) && (evsFull || !strings.EqualFold(c.Name, "EVS")) {
+			mine = &c
 			break
 		}
 	}
-	for i := range n.offered {
-		if mine == nil && strings.EqualFold(n.offered[i].Name, "EVS") && transcodable(n.offered[i]) {
-			mine = &n.offered[i]
+	for _, c := range n.offered {
+		if c, ok := asTranscoded(c); ok && mine == nil && strings.EqualFold(c.Name, "EVS") {
+			mine = &c
 		}
 	}
 	if mine == nil {
@@ -418,6 +474,7 @@ type xcoder struct {
 	evIn     uint32 // input timestamp of the DTMF event being relayed
 	evOut    uint32
 	evActive bool
+	pace     codec.Pace // how much audio the stream may have decoded
 
 	video *video.Transcoder // a video stream's translation instead
 	spec  XcodeSpec         // how it was made (to make it again on another node)
@@ -472,6 +529,12 @@ func (s XcodeSpec) make() (*xcoder, error) {
 }
 
 func newXcoder(from, to sdp.Codec, fromTE, toTE *sdp.Codec, ptime int) (*xcoder, error) {
+	// Timestamps are converted between the two clocks (negotiation gives
+	// every format its codec's rate; a snapshot from another node might
+	// not).
+	if from.Rate <= 0 || to.Rate <= 0 {
+		return nil, fmt.Errorf("media: no RTP clock rate to translate %s/%d to %s/%d", from.Name, from.Rate, to.Name, to.Rate)
+	}
 	dec, err := codec.New(codec.Format{Name: from.Name, ClockRate: from.Rate, Fmtp: from.Fmtp})
 	if err != nil {
 		return nil, err
@@ -539,7 +602,16 @@ func rtpPayload(p []byte) (int, int, bool) {
 }
 
 // process translates one input packet into zero or more output packets.
-func (x *xcoder) process(p []byte) [][]byte {
+// A panic while translating (a fault in a codec or depacketizer) ends this
+// translation only: it is logged, the codecs are closed and this
+// direction's packets are dropped from then on, instead of the panic
+// ending the process and every call with it.
+func (x *xcoder) process(p []byte) (out [][]byte) {
+	defer safe.Handle(nil, "media transcoder", func(any) {
+		out = nil
+		x.close()
+		slog.Warn("media translation stopped after a panic", "from", x.inName, "to", x.outName)
+	})
 	if len(p) >= 12 && x.pass[p[1]&0x7F] {
 		x.passed.Store(time.Now().UnixNano())
 		return [][]byte{p}
@@ -567,17 +639,27 @@ func (x *xcoder) process(p []byte) [][]byte {
 	return nil // comfort noise, unknown formats, DTMF the far end cannot take
 }
 
+// maxPacketAudio is the most audio one input packet may give: more than
+// the codecs' own bounds on a payload (240 ms), so it only stops what
+// none of them should give.
+const maxPacketAudio = 300 * time.Millisecond
+
 func (x *xcoder) audio(payload []byte, ts uint32) [][]byte {
+	if !x.pace.Allow(time.Now()) {
+		return nil // faster than any call's audio plays
+	}
 	pcm, err := x.dec.Decode(payload, nil)
-	if err != nil || len(pcm) == 0 {
+	rate := x.dec.SampleRate()
+	x.pace.Spend(len(pcm), rate)
+	if err != nil || len(pcm) == 0 || time.Duration(len(pcm))*time.Second > maxPacketAudio*time.Duration(rate) {
 		return nil
 	}
-	ticks := uint32(len(pcm) * x.inClock / x.dec.SampleRate()) // input duration in its RTP clock
+	ticks := uint32(len(pcm) * x.inClock / rate) // input duration in its RTP clock
 	if x.started {
 		// A gap (silence suppression, a lost burst) moves the output clock
 		// on by the same time and starts a new talkspurt.
 		if gap := int32(ts - x.lastIn); gap > 0 && gap < int32(x.inClock)*10 {
-			x.outTS += uint32(int64(gap) * int64(x.outClock) / int64(x.inClock))
+			x.outTS += uint32(int64(gap) * int64(x.outClock) / int64(max(x.inClock, 1)))
 			x.marker = true
 			x.pcm = x.pcm[:0]
 		}
@@ -609,7 +691,7 @@ func (x *xcoder) dtmf(p, payload []byte, ts uint32) [][]byte {
 		x.evIn, x.evActive = ts, true
 		x.evOut = x.outTS
 		if x.started {
-			x.evOut = x.outTS + uint32(int64(int32(ts-x.lastIn))*int64(x.outClock)/int64(x.inClock))
+			x.evOut = x.outTS + uint32(int64(int32(ts-x.lastIn))*int64(x.outClock)/int64(max(x.inClock, 1)))
 		}
 	}
 	ev := append([]byte(nil), payload[:4]...)

@@ -23,6 +23,27 @@ func isSMS(m *sip.Message) bool {
 	return ct == SMSType
 }
 
+// refuseSMS answers a request carrying an SMS relay message that did not
+// come from the network's SMS service. Only a service centre (an SMS
+// application server, or the IP-SM-GW of TS 24.341 §5.3.2) sends relay
+// messages to handsets: one from anywhere else would reach them with
+// whatever sender and content its author chose, past the service
+// centre's checks, charging and records. A 415 carries the body types a
+// MESSAGE may have instead (RFC 3261 §21.4.13).
+func (s *SCSCF) refuseSMS(r *proxy.Request, from string, code int, reason string) {
+	s.M.Sessions.With("scscf", "sms", "refused").Inc()
+	src := ""
+	if r.In.Recv != nil {
+		src = r.In.Recv.Src.String()
+	}
+	s.Log.Debug("SMS relay message refused", "from", from, "source", src, "call_id", r.In.CallID())
+	var extra []sip.Header
+	if code == 415 {
+		extra = []sip.Header{{Name: sip.HdrAccept, Value: "text/plain"}}
+	}
+	r.Reply(code, reason, extra)
+}
+
 // builtinSMS sends a subscriber's SMS (a MESSAGE with an RP message: the
 // SMS-SUBMIT, or a report on one delivered to it) to this node's SMS
 // application server when it serves every subscriber (sms.attach: all),
@@ -61,7 +82,7 @@ func (s *SCSCF) smsRegister(rec *registrar.Record, expires int) {
 	timeout := cfg.SCSCF.ISC.Timeout.Duration
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	res, err := s.Node.SendRequest(ctx, reg, "", timeout)
+	res, err := s.Node.SendRequestVetted(ctx, reg, "", timeout) // sms.name, configured
 	if err == nil && res.StatusCode/100 == 2 {
 		s.M.ISC.With("register_ok").Inc()
 		return

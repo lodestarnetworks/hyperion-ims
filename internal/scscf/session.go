@@ -87,7 +87,14 @@ func (s *SCSCF) odiState(r *proxy.Request) *iscState {
 
 // session handles initial requests outside REGISTER and reg SUBSCRIBE.
 func (s *SCSCF) session(r *proxy.Request) {
-	if st := s.odiState(r); st != nil {
+	fromCore := s.Node.E.FromCore(r.In)
+	// An application server sends the request back with the token of the
+	// Route this node gave it (TS 24.229 §5.4.3.2, §5.4.3.3), and the
+	// served user's session resumes where it left off. Only the network's
+	// own servers are given one, so only a request from the core resumes a
+	// session: from anywhere else a token is believed no more than the
+	// Service-Route marker is (below).
+	if st := s.odiState(r); st != nil && fromCore {
 		if st.SessionCase == ifc.Originating || st.SessionCase == ifc.OriginatingUnregistered {
 			s.originating(r, st)
 		} else {
@@ -95,13 +102,36 @@ func (s *SCSCF) session(r *proxy.Request) {
 		}
 		return
 	}
+	t := s.inboundTrunk(r)
 	if s.isOriginating(r) {
-		s.originating(r, nil)
-		return
+		// The originating case is the network's decision, taken from where
+		// the request came from (TS 24.229 §5.4.3.1): the Service-Route
+		// marker is believed only from inside the core (a P-CSCF, the
+		// accounts function, an application server of this network), never
+		// from a carrier, whose requests stay terminating, or from anyone
+		// else, such as a handset that reaches the S-CSCF directly. A
+		// function of this node hands its requests over in memory, whatever
+		// a trunk's addresses say.
+		if fromCore && (t == nil || r.In.Recv.Loopback) {
+			s.originating(r, nil)
+			return
+		}
+		if t == nil {
+			s.refuseOutside(r, "originating request from outside the IMS core")
+			r.Reply(403, "Forbidden (originating request from outside the IMS core)", nil)
+			return
+		}
 	}
-	if t := s.inboundTrunk(r); t != nil {
+	if t != nil {
 		s.fromTrunk(r, t)
 		return
+	}
+	if !fromCore {
+		if isSMS(r.In) {
+			s.refuseSMS(r, "from outside the IMS core", 403, "Forbidden (SMS relay messages come from the service centre)")
+			return
+		}
+		stripOutside(r.Out)
 	}
 	s.terminating(r, nil)
 }
@@ -120,6 +150,9 @@ func servedOriginating(m *sip.Message) string {
 
 // toAS forwards the request to an application server with an ODI route back
 // to us, applying the iFC default handling when the AS does not answer.
+// Our Record-Route there carries ;as: in a dialog the server answers
+// itself, it is the last entry of the caller's route set (asDialog,
+// watchAS).
 func (s *SCSCF) toAS(r *proxy.Request, f *ifc.IFC, st iscState, resume func(st *iscState)) {
 	st.SentURI = r.Out.RequestURI
 	tok := s.odi.put(st)
@@ -145,8 +178,12 @@ func (s *SCSCF) toAS(r *proxy.Request, f *ifc.IFC, st iscState, resume func(st *
 	}
 	r.Out.Set(sip.HdrPServedUser, "<"+st.ServedUser+">;sescase="+sescase+";regstate="+regstate)
 	timeout := s.Cfg().SCSCF.ISC.Timeout.Duration
+	hop := asParties(r, st)
+	// The server is one the iFC (or tas.name) names, which may run on this
+	// node at a port of its own or on loopback: the egress guard lets this
+	// request go there (proxy.Target.Vetted).
 	_, err = r.Forward(proxy.Target{Routes: []string{"<" + asURI.String() + ">", "<" + s.selfURI("", ";odi="+tok) + ">"},
-		RecordRoute: true, NoResponse: timeout})
+		RecordRoute: true, RRParams: ";" + legAS, NoResponse: timeout, Data: hop, Vetted: true})
 	if err != nil {
 		s.M.ISC.With("unreachable").Inc()
 		if f.AS.DefaultHandling == 0 {
@@ -158,6 +195,7 @@ func (s *SCSCF) toAS(r *proxy.Request, f *ifc.IFC, st iscState, resume func(st *
 		return
 	}
 	s.M.ISC.With("forwarded").Inc()
+	s.watchAS(r, hop)
 	r.OnFailure = func(best *sip.Message) bool {
 		if best.StatusCode != 408 && (best.StatusCode < 500 || best.StatusCode > 599) {
 			return false // the AS answered: its decision stands
@@ -189,6 +227,9 @@ func (s *SCSCF) toAS(r *proxy.Request, f *ifc.IFC, st iscState, resume func(st *
 // ---------------------------------------------------------------- originating
 
 func (s *SCSCF) originating(r *proxy.Request, st *iscState) {
+	if st == nil {
+		dropPortability(r.Out)
+	}
 	// Emergency calls before anything else (the E-CSCF role).
 	if st == nil && r.In.Method == sip.MethodInvite {
 		if dialled, ok := s.emergencyDialled(r.Out.RequestURI); ok {
@@ -417,6 +458,13 @@ func (s *SCSCF) dialledNumber(u *sip.URI) string {
 }
 
 func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served string) {
+	if isSMS(r.In) {
+		// No service centre took this SMS relay message (none serves the
+		// sender, as for a SIP account): it is not delivered as if the
+		// network's SMS service had sent it.
+		s.refuseSMS(r, "from "+served+", which no service centre took", 415, "Unsupported Media Type")
+		return
+	}
 	cfg := s.Cfg()
 	ru, err := sip.ParseURI(r.Out.RequestURI)
 	if err != nil {
@@ -425,12 +473,22 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 	}
 	rt := s.Routing()
 	number := s.dialledNumber(&ru)
+	// A global number is that number in any domain's SIP URI: it is
+	// unambiguous everywhere (RFC 3966 §5.1.4), so the directory, the home
+	// network and the rules see it as they see a tel URI. A subscriber's
+	// number stays on-net, and barring a number takes more than writing it
+	// as a SIP URI of a carrier. Another network's number that no rule
+	// takes is still routed by the URI's domain.
+	called := number
+	if called == "" && ru.IsSIP() && !cfg.IsHomeDomain(ru.Host) {
+		called = globalNumber(&ru, rt.Nums)
+	}
 	src := netip.Addr{}
 	if r.In.Recv != nil {
 		src = r.In.Recv.Src.Addr()
 	}
-	q := &routing.Request{Direction: "originating", Method: r.In.Method, Number: number, From: served, Source: src}
-	if acc := s.AccountNumber(number); acc != "" && number != "" {
+	q := &routing.Request{Direction: "originating", Method: r.In.Method, Number: called, From: served, Source: src}
+	if acc := s.AccountNumber(called); acc != "" && called != "" {
 		// A SIP account of this node: its terminating side is served here.
 		r.Out.RequestURI = "tel:+" + acc
 		s.terminating(r, nil)
@@ -439,8 +497,8 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 	// A GRUU addresses a specific registered device independently of number routing.
 	gruu := ru.IsSIP() && ru.HasParam("gr") && cfg.IsHomeDomain(ru.Host)
 	class := routing.External
-	if !gruu && number != "" {
-		class = rt.Classify(r.In.Method, number)
+	if !gruu && called != "" {
+		class = rt.Classify(r.In.Method, called)
 		if code, reason := class.Rejection(); code != 0 {
 			r.Reply(code, reason, nil)
 			return
@@ -459,13 +517,13 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 			s.toHome(r, "", leg, q)
 		}
 	case class.Local():
-		if charged(false, calledParty(number)) {
+		if charged(false, calledParty(called)) {
 			home := q
 			if class == routing.Owned {
 				// A 404 from the HSS for an owned number must stay local.
 				home = nil
 			}
-			s.toHome(r, "tel:+"+number, leg, home)
+			s.toHome(r, "tel:+"+called, leg, home)
 		}
 	case number != "":
 		if rn, npdi := portability(&ru, rt.Nums); npdi {
@@ -482,12 +540,19 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 				}
 				return
 			case res.Service == "sip":
-				// The number's own network takes it over IP.
-				if charged(true, calledParty(number)) {
-					stripInternal(r.Out)
-					s.forwardTracked(r, proxy.Target{URI: res.URI, RecordRoute: true, RRParams: ";orig"}, leg)
+				// The number's own network takes it over IP, at the URI
+				// ENUM gave, where the request is pinned (enumHop). One it
+				// may not go to leaves the number to the routing rules, as
+				// an answer that is no URI does.
+				if dsts, ok := s.enumHop(r, number, res.URI, &eu); ok {
+					if charged(true, calledParty(number)) {
+						stripInternal(r.Out)
+						tg := proxy.Target{URI: res.URI, RecordRoute: true, RRParams: ";orig"}
+						pin(&tg, dsts, false)
+						s.forwardTracked(r, tg, leg)
+					}
+					return
 				}
-				return
 			default:
 				q.RoutingNumber, _ = portability(&eu, rt.Nums)
 				q.NPDI = true
@@ -506,17 +571,29 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 			s.toHome(r, "", leg, q)
 		}
 	case ru.IsSIP():
+		// Another domain's SIP URI, with another network's number (in
+		// q.Number, for the rules) or none.
 		d := rt.Decide(q)
 		if d.Action != "none" {
 			s.applyDecision(r, d, served, leg)
 			return
 		}
+		dsts, code, reason := s.offnetHop(r.Ctx, r.Out)
+		if code != 0 {
+			s.M.Sessions.With("scscf", "orig", "offnet_refused").Inc()
+			s.Log.Debug("off-net request refused", "method", r.In.Method, "ruri", r.Out.RequestURI, "served", served, "reason", reason)
+			s.refuseLeg(r, leg, code, reason)
+			return
+		}
 		if !charged(true, ru.AOR()) {
 			return
 		}
-		// Another SIP domain: route by DNS (RFC 3263).
+		// Another SIP domain: route by DNS (RFC 3263), to the addresses
+		// checked.
 		stripInternal(r.Out)
-		s.forwardTracked(r, proxy.Target{RecordRoute: true, RRParams: ";orig"}, leg)
+		tg := proxy.Target{RecordRoute: true, RRParams: ";orig"}
+		pin(&tg, dsts, false)
+		s.forwardTracked(r, tg, leg)
 	default:
 		r.Reply(416, "Unsupported URI Scheme", nil)
 	}
@@ -534,7 +611,8 @@ func (s *SCSCF) icscfHop() string {
 // falling back to the routing rules for numbers the HSS does not know.
 func (s *SCSCF) toHome(r *proxy.Request, ruri string, leg string, q *routing.Request) {
 	cfg := s.Cfg()
-	t := proxy.Target{URI: ruri, NextHop: s.icscfHop(), RecordRoute: true, RRParams: ";orig"}
+	// The I-CSCF configured (proxy.Target.Vetted).
+	t := proxy.Target{URI: ruri, NextHop: s.icscfHop(), RecordRoute: true, RRParams: ";orig", Vetted: true}
 	if !s.forwardTracked(r, t, leg) {
 		return
 	}
@@ -673,15 +751,33 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 	cli := nums.Format(callerE164, t.CLIFormat)
 	fromDomain := t.FromDomain
 	if fromDomain == "" {
-		fromDomain = strings.Split(addr, ":")[0]
+		fromDomain = trunkDomain(*t)
+	}
+	// The From and To the carrier gets, checked before anything is sent:
+	// an address no URI can be written for fails this trunk, and the call
+	// goes on to the next one.
+	toURI, err := sip.ParseURI("sip:" + dial + "@" + trunkDomain(*t))
+	var fromURI sip.URI
+	if err == nil && cli != "" {
+		fromURI, err = sip.ParseURI("sip:" + cli + "@" + fromDomain)
+	}
+	if err != nil {
+		s.Log.Warn("trunk skipped: its address or from_domain makes no SIP URI", "trunk", t.ID, "address", t.Address, "from_domain", t.FromDomain, "err", err)
+		s.Emit("trunk.invalid", "scscf", t.ID, "Trunk "+t.Name+" has an address no SIP URI can be made of; trying the next trunk", nil)
+		return false
 	}
 	// Emergency calls always present the caller's number.
 	privacy := sip.Withheld(r.In) && !d.Emergency
 	tl := &trunkLeg{Trunk: t.ID, OrigFrom: r.In.Get(sip.HdrFrom), FromTag: r.In.FromTag()}
 	body := r.Out.SDP()
 	if len(t.Codecs) > 0 && len(body) > 0 && !t.Transcode {
-		filtered, ok := filterCodecs(body, t.Codecs)
-		if !ok {
+		filtered, err := filterCodecs(body, t.Codecs)
+		if core.TooLarge(err) {
+			// Every trunk would refuse it the same way.
+			r.Reply(488, core.TooLargeReason, nil)
+			return true
+		}
+		if err != nil {
 			r.Reply(488, "Not Acceptable Here (no codec allowed on "+t.Name+")", nil)
 			return true
 		}
@@ -702,15 +798,21 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 		}
 		if ml != nil {
 			if !lateOffer {
+				// From the core's side (carrierSignal).
 				ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
 				out, err := ml.Pass(ctx, core.SDPOffer, true, r.In.FromTag(), body)
 				cancel()
 				if errors.Is(err, media.ErrNoCodec) {
-					r.Reply(488, "Not Acceptable Here (no codec "+t.Name+" accepts, even transcoded)", nil)
+					s.refuseLeg(r, leg, 488, "Not Acceptable Here (no codec "+t.Name+" accepts, even transcoded)")
+					return true
+				}
+				if core.TooLarge(err) {
+					// Every trunk would refuse it the same way.
+					s.refuseLeg(r, leg, 488, core.TooLargeReason)
 					return true
 				}
 				if err != nil {
-					s.Log.Warn("media anchor offer failed", "trunk", t.ID, "err", err)
+					ml.Unanchored(err)
 				}
 				body = out
 			}
@@ -733,13 +835,13 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 				from.Display = "Anonymous"
 				from.URI = sip.MustURI("sip:anonymous@anonymous.invalid")
 			} else if cli != "" {
-				from.URI = sip.MustURI("sip:" + cli + "@" + fromDomain)
+				from.URI = fromURI
 			}
 			tl.TrunkFrom = from.String()
 			m.Set(sip.HdrFrom, tl.TrunkFrom)
 		}
 		if to, err := sip.ParseAddr(m.Get(sip.HdrTo)); err == nil {
-			to.URI = sip.MustURI("sip:" + dial + "@" + strings.Split(addr, ":")[0])
+			to.URI = toURI
 			m.Set(sip.HdrTo, to.String())
 		}
 		m.Del(sip.HdrPAssertedIdentity)
@@ -765,11 +867,8 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 			}
 		}
 	}
-	target := proxy.Target{URI: ruri, RecordRoute: true, RRParams: ";trunk=" + t.ID, Proto: strings.ToUpper(t.Transport), Modify: build, Data: tl,
-		Hide: t.TopologyHiding, ExternalDown: true}
-	if l := s.trunkListener(t); l != nil {
-		target.Listener = l
-	}
+	target := s.trunkCall(t, ruri)
+	target.Modify, target.Data = build, tl
 	st := s.Routing().Trunk(t.ID)
 	if ov := s.Node.E.Overload.Load(); ov != nil && ov.Holding(r, target) {
 		// This carrier asked for fewer requests (RFC 7339) and this call
@@ -837,8 +936,12 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 			if lateOffer {
 				kind = core.SDPOffer
 			}
+			// From the carrier's side (carrierSignal).
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			b, _ := ml.Pass(ctx, core.KindOf(kind, resp), false, resp.ToTag(), resp.SDP())
+			b, err := ml.PassFrom(ctx, core.KindOf(kind, resp), false, resp.ToTag(), resp.SDP(), s.SignalOf(resp))
+			if err != nil {
+				ml.Unanchored(err)
+			}
 			resp.SetSDP(b)
 			cancel()
 		}
@@ -903,11 +1006,55 @@ func (s *SCSCF) trunkListener(t *config.Trunk) *transport.Listener {
 	return nil
 }
 
-// filterCodecs keeps only the allowed audio codecs (plus DTMF and CN).
-func filterCodecs(body []byte, allowed []string) ([]byte, bool) {
+// trunkCall is the target of a call to trunk t whose Request-URI is ruri
+// (toTrunk): the trunk's own address is the next hop, whatever Route the
+// request has left (toTrunk's Modify removes it), and it resolves as the
+// Request-URI's host part does, transport parameter included (trunkHop).
+// This node's Record-Route names the trunk.
+func (s *SCSCF) trunkCall(t *config.Trunk, ruri string) proxy.Target {
+	target := proxy.Target{URI: ruri, RecordRoute: true, RRParams: ";trunk=" + t.ID, Hide: t.TopologyHiding}
+	s.trunkHop(&target, t)
+	return target
+}
+
+// trunkHop sends a request to a trunk's own address, as configured,
+// whatever Route it has left: a call to the trunk (trunkCall), one diverted
+// to voicemail through it (voicemailTarget), and a request of the trunk's
+// dialog for no target it knows (dialogHop). The next hop is the address
+// as the Request-URI's host part writes it, with the trunk's transport
+// parameter (trunkURI), which is how routing resolves the trunk's address
+// (trunkDest): a transport the URI names is used without a NAPTR lookup
+// (RFC 3263 §4.1), and a hosts entry's protocol does not replace it. The
+// trunk's transport is the default protocol (for UDP, which the URI does
+// not name), and its listener the source, where a carrier that knows this
+// node by its address expects it. A trunk is outside the network: this
+// node's Record-Route facing it keeps the node's own address, not a
+// pool's, which only the network's own nodes can resolve
+// (proxy.Target.ExternalDown). The egress guard lets the request go there
+// on loopback or at a port of this node's address too (a gateway beside
+// this node: proxy.Target.Vetted).
+func (s *SCSCF) trunkHop(t *proxy.Target, tr *config.Trunk) {
+	t.NextHop, t.Proto, t.Vetted, t.ExternalDown = trunkURI(*tr, ""), strings.ToUpper(tr.Transport), true, true
+	if l := s.trunkListener(tr); l != nil {
+		t.Listener = l
+	}
+}
+
+// errNoCodecAllowed: none of an offer's audio codecs is on the trunk's list.
+var errNoCodecAllowed = errors.New("no audio codec the trunk allows")
+
+// filterCodecs keeps only the allowed audio codecs (plus DTMF and CN). A
+// description beyond the SDP parser's limits is refused (sdp.ErrLimit) rather
+// than sent on unfiltered with codecs the trunk does not allow. One the
+// parser cannot read for another reason still goes on as it was written, as
+// it always has.
+func filterCodecs(body []byte, allowed []string) ([]byte, error) {
 	sess, err := sdp.Parse(body)
+	if errors.Is(err, sdp.ErrLimit) {
+		return nil, err
+	}
 	if err != nil {
-		return body, true
+		return body, nil
 	}
 	anyAudio := false
 	for _, m := range sess.Media {
@@ -921,9 +1068,9 @@ func filterCodecs(body []byte, allowed []string) ([]byte, bool) {
 		}
 	}
 	if !anyAudio {
-		return nil, false
+		return nil, errNoCodecAllowed
 	}
-	return sess.Bytes(), true
+	return sess.Bytes(), nil
 }
 
 // applyHeaders runs add/set/remove operations. In values, {caller} is the
@@ -1275,26 +1422,28 @@ func (s *SCSCF) voicemailOn(cond string) bool {
 	return false
 }
 
-// toVoicemail diverts the call to the voicemail platform, keeping the
-// original target in History-Info / Diversion for the mailbox selection.
+// toVoicemail diverts the call to the voicemail platform (voicemailTarget),
+// keeping the original target in History-Info / Diversion for the mailbox
+// selection.
 func (s *SCSCF) toVoicemail(r *proxy.Request, leg string) {
-	vm := s.Cfg().Routing.Voicemail
+	cfg := s.Cfg()
 	orig := r.Out.RequestURI
-	t := proxy.Target{URI: vm.URI, RecordRoute: true, RRParams: ";vm", CanSend: r.MayFork}
-	if vm.Trunk != "" {
-		if tr := s.Cfg().Trunk(vm.Trunk); tr != nil {
-			t.NextHop = "sip:" + strings.TrimPrefix(tr.Address, "sip:")
-		}
-	}
-	t.Modify = func(m *sip.Message) {
-		stripInternal(m)
-		sip.ToPlainSIP(m)
-		m.Del(sip.HdrRoute)
-		m.Set(sip.HdrDiversion, "<"+orig+">;reason=unconditional;counter=1")
-		m.Add(sip.HdrHistoryInfo, "<"+orig+">;index=1")
-	}
+	t, ok := s.voicemailTarget(cfg, orig)
+	t.CanSend = r.MayFork
 	r.OnFailure = nil
-	if _, err := r.Forward(t); err != nil {
+	var err error
+	switch {
+	case ok:
+		_, err = r.Forward(t)
+	case r.Cancelled():
+		err = proxy.ErrCancelled
+	default:
+		// A URI that is not one, or none and no trunk, reaches no
+		// platform: the call fails as when the platform cannot be reached.
+		s.warnVoicemailURI(cfg.Routing.Voicemail.URI)
+		err = proxy.ErrUnresolvable
+	}
+	if err != nil {
 		if errors.Is(err, proxy.ErrCancelled) {
 			r.Reply(487, "", nil)
 			s.Calls.End(leg, 487, sip.ReasonPhrase(487), "network")
@@ -1306,6 +1455,79 @@ func (s *SCSCF) toVoicemail(r *proxy.Request, leg string) {
 	}
 	s.Emit("call.voicemail", "scscf", orig, "Call diverted to voicemail", nil)
 	s.watchLeg(r, leg) // no-op when the leg is already watched (no answer)
+}
+
+// voicemailTarget is where a call to orig diverted to voicemail goes, and
+// whether it goes anywhere. The platform is the one routing.voicemail.uri
+// names, reached through the trunk routing.voicemail.trunk names if it
+// names one, as a call to that trunk is (trunkHop: its address, transport
+// and listener). With no URI, the call keeps its Request-URI and goes to
+// that trunk, where the platform picks the mailbox from it, Diversion or
+// History-Info; with neither, it goes nowhere. Either way the next hop is
+// the one configured, whatever Route the request has left (Modify removes
+// it): the egress guard lets the request go there on loopback or at a port
+// of this node's address too (proxy.Target.Vetted).
+func (s *SCSCF) voicemailTarget(cfg *config.Config, orig string) (proxy.Target, bool) {
+	vm := cfg.Routing.Voicemail
+	t := proxy.Target{RecordRoute: true, RRParams: ";vm", Vetted: true}
+	ok := true
+	if strings.TrimSpace(vm.URI) != "" {
+		t.URI, ok = voicemailURI(vm.URI)
+		t.NextHop = t.URI
+	}
+	if vm.Trunk != "" {
+		if tr := cfg.Trunk(vm.Trunk); tr != nil {
+			s.trunkHop(&t, tr)
+		}
+	}
+	t.Modify = func(m *sip.Message) {
+		stripInternal(m)
+		sip.ToPlainSIP(m)
+		m.Del(sip.HdrRoute)
+		m.Set(sip.HdrDiversion, "<"+orig+">;reason=unconditional;counter=1")
+		m.Add(sip.HdrHistoryInfo, "<"+orig+">;index=1")
+	}
+	return t, ok && t.NextHop != ""
+}
+
+// voicemailURI is the Request-URI of the calls diverted to the voicemail
+// platform whose URI is configured as v: written bare (the whole value is
+// the URI, its parameters too) or as a name-addr (the URI between angle
+// brackets, after a display name), the URI alone, as a Request-URI is
+// written (RFC 3261 §25.1: no angle brackets, no display name). A value
+// that is no URI gives none.
+func voicemailURI(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	var u sip.URI
+	if strings.ContainsAny(v, "<\"") {
+		a, err := sip.ParseAddr(v)
+		if err != nil {
+			return "", false
+		}
+		u = a.URI
+	} else {
+		var err error
+		if u, err = sip.ParseURI(v); err != nil {
+			return "", false
+		}
+	}
+	uri := u.String()
+	return uri, sip.PlainRequestURI(uri)
+}
+
+// warnVoicemailURI says, once for each value, that the voicemail URI
+// configured is no URI, or that none is (with no trunk to keep the
+// Request-URI on), so that calls are not diverted to voicemail.
+func (s *SCSCF) warnVoicemailURI(v string) {
+	if last := s.vmWarned.Swap(&v); last != nil && *last == v {
+		return
+	}
+	if strings.TrimSpace(v) == "" {
+		s.Log.Warn("routing.voicemail.uri is not set, and routing.voicemail.trunk names no trunk: calls are not diverted to voicemail",
+			"trunk", s.Cfg().Routing.Voicemail.Trunk)
+		return
+	}
+	s.Log.Warn("routing.voicemail.uri is not a URI: calls are not diverted to voicemail", "uri", v)
 }
 
 // ---------------------------------------------------------------- inbound trunks
@@ -1329,38 +1551,46 @@ func (s *SCSCF) CarrierOnListener(listener string, peer netip.AddrPort) bool {
 	return false
 }
 
+// trunkFrom is the first enabled trunk a request from peer came from: the
+// trunk a new call came in by.
 func (s *SCSCF) trunkFrom(peer netip.AddrPort) *config.Trunk {
-	src := peer.Addr().Unmap()
 	cfg := s.Cfg()
 	for i := range cfg.Routing.Trunks {
-		t := &cfg.Routing.Trunks[i]
-		if !t.Enabled {
-			continue
-		}
-		for _, c := range t.InboundIPs {
-			// ip:port names one peer on a host this node shares (an
-			// application server beside it): its address alone would
-			// take in everything else from there.
-			if ap, err := netip.ParseAddrPort(c); err == nil {
-				if ap.Addr().Unmap() == src && ap.Port() == peer.Port() {
-					return t
-				}
-				continue
-			}
-			if p, err := netip.ParsePrefix(config.CIDR(c)); err == nil && p.Contains(src) {
-				return t
-			}
-		}
-		if len(t.InboundIPs) == 0 {
-			host := strings.Split(strings.TrimPrefix(t.Address, "sip:"), ";")[0]
-			if h, _, err := splitHost(host); err == nil {
-				if ip, err := netip.ParseAddr(h); err == nil && ip == src {
-					return t
-				}
-			}
+		if t := &cfg.Routing.Trunks[i]; t.Enabled && trunkSource(*t, peer) {
+			return t
 		}
 	}
 	return nil
+}
+
+// trunkSource reports whether a request from peer came from trunk t's
+// carrier: from one of its inbound addresses, or, when it lists none, from
+// the address of the trunk itself, on any port.
+func trunkSource(t config.Trunk, peer netip.AddrPort) bool {
+	src := peer.Addr().Unmap()
+	for _, c := range t.InboundIPs {
+		// ip:port names one peer on a host this node shares (an
+		// application server beside it): its address alone would take in
+		// everything else from there.
+		if ap, err := netip.ParseAddrPort(c); err == nil {
+			if ap.Addr().Unmap() == src && ap.Port() == peer.Port() {
+				return true
+			}
+			continue
+		}
+		if p, err := netip.ParsePrefix(config.CIDR(c)); err == nil && p.Contains(src) {
+			return true
+		}
+	}
+	if len(t.InboundIPs) == 0 {
+		host := strings.Split(strings.TrimPrefix(t.Address, "sip:"), ";")[0]
+		if h, _, err := splitHost(host); err == nil {
+			if ip, err := netip.ParseAddr(h); err == nil && ip == src {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var ukCarrierDID = regexp.MustCompile("^44[1-9][0-9]{8,9}$")
@@ -1368,6 +1598,15 @@ var ukCarrierDID = regexp.MustCompile("^44[1-9][0-9]{8,9}$")
 // fromTrunk handles a call from a carrier: the dialled DID maps to a
 // subscriber, inbound rules apply, then terminating processing runs.
 func (s *SCSCF) fromTrunk(r *proxy.Request, t *config.Trunk) {
+	// A carrier's request goes where this network routes it: the route it
+	// brought beyond this node is dropped, or the I-CSCF and the S-CSCF
+	// after it would follow it (a Service-Route marker there would make it
+	// an originating request, TS 24.229 §5.4.3.1).
+	r.Out.Del(sip.HdrRoute)
+	if isSMS(r.In) {
+		s.refuseSMS(r, "from trunk "+t.ID, 415, "Unsupported Media Type")
+		return
+	}
 	// Our Record-Route facing the carrier keeps this node's address.
 	r.ExternalUpstream = true
 	if t.TopologyHiding {
@@ -1444,8 +1683,9 @@ func (s *SCSCF) fromTrunk(r *proxy.Request, t *config.Trunk) {
 		s.terminating(r, nil)
 		return
 	}
-	// Not served here: let the home network find the user.
-	hop := proxy.Target{NextHop: s.icscfHop(), RecordRoute: true}
+	// Not served here: let the home network find the user, through the
+	// I-CSCF configured (proxy.Target.Vetted).
+	hop := proxy.Target{NextHop: s.icscfHop(), RecordRoute: true, Vetted: true}
 	if r.IngressRRParams != "" {
 		r.ForwardOrFail(hop)
 		return
@@ -1464,7 +1704,57 @@ func (s *SCSCF) trackLeg(r *proxy.Request, leg, caller, callee string) string {
 	}
 	s.Calls.Start(&calls.Call{Key: key, CallID: r.In.CallID(), Function: "scscf", Leg: leg, Caller: caller, Callee: callee,
 		FromTag: r.In.FromTag(), ICID: icidOf(r.In)})
+	s.watchPeers(r, key)
 	return key
+}
+
+// asBranch marks the branches of a request sent to an application server
+// (toAS), with the parties of the leg watchAS starts when the server
+// answers on one itself.
+type asBranch struct{ caller, callee string }
+
+// asParties are the caller and callee of a request to an application
+// server, in the served user's session case.
+func asParties(r *proxy.Request, st iscState) *asBranch {
+	if st.SessionCase == ifc.Originating || st.SessionCase == ifc.OriginatingUnregistered {
+		return &asBranch{caller: st.ServedUser, callee: st.SentURI}
+	}
+	return &asBranch{caller: servedOriginating(r.Out), callee: st.ServedUser}
+}
+
+// watchAS tracks the dialog of an INVITE an application server answers
+// itself (a voicemail or script number, USSI, a conference) as a leg of
+// this node: this node's entry ends the caller's route set, so the
+// caller's requests leave here by their Request-URI, which Rule L then
+// holds to the server's Contact (RFC 3261 §12.2.1.1). Only a 2xx whose
+// Record-Route is the one the branch sent counts: one with more entries
+// came through hops beyond this node (the server sent the call on), and
+// their legs track it. A carrier's call whose media this node anchors is
+// left to its inbound leg, as its route names the trunk (Rule T).
+func (s *SCSCF) watchAS(r *proxy.Request, hop *asBranch) {
+	if r.In.Method != sip.MethodInvite || r.IngressRRParams != "" {
+		return
+	}
+	beyond := false
+	for _, rr := range r.In.Values(sip.HdrRecordRoute) {
+		if !s.ownEntry(rr) {
+			beyond = true
+		}
+	}
+	key := calls.Key("scscf", r.In.CallID(), legAS)
+	prev := r.OnReply
+	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
+		if tag := resp.ToTag(); b.Data == hop && tag != "" && resp.StatusCode/100 == 2 &&
+			len(resp.Values(sip.HdrRecordRoute)) == len(b.Req.Values(sip.HdrRecordRoute)) {
+			s.Calls.Start(&calls.Call{Key: key, CallID: r.In.CallID(), Function: "scscf", Leg: legAS, Caller: hop.caller, Callee: hop.callee,
+				FromTag: r.In.FromTag(), ICID: icidOf(r.In)})
+			s.notePeer(key, peerCaller, true, beyond, contactOf(r.In))
+			s.notePeer(key, peerCallee+tag, true, false, contactOf(resp))
+			s.Calls.Answer(key, tag)
+			s.KeepDialog(key, r, b, resp, nil)
+		}
+		return prev == nil || prev(b, resp)
+	}
 }
 
 // forwardTracked forwards and wires call tracking into the request.

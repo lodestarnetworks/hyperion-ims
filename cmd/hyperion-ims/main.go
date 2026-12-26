@@ -17,9 +17,12 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/api"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/app"
@@ -54,7 +57,7 @@ func main() {
 			runImportVoicemail(os.Args[2:])
 			return
 		case "cluster":
-			runCluster(os.Args[2:])
+			runClusterCommand(os.Args[2:])
 			return
 		case "lua":
 			// A call script written for FreeSWITCH's mod_lua, started by
@@ -73,6 +76,9 @@ func main() {
 	path := flag.String("config", envOr("HIMS_CONFIG", "/etc/hyperion-ims/hyperion-ims.yaml"), "configuration file")
 	check := flag.Bool("check", false, "validate the configuration and exit")
 	flag.Parse()
+	if clusterAfterFlags(*path) {
+		return
+	}
 
 	cfg, err := config.Load(*path)
 	if err != nil {
@@ -101,6 +107,16 @@ func main() {
 	if err := os.MkdirAll(cfg.Data.Dir, 0o750); err != nil {
 		log.Error("data directory", "err", err)
 		os.Exit(1)
+	}
+	switch lock, err := lockInstance(cfg.Data.Dir); {
+	case errors.Is(err, errInstanceRunning):
+		log.Error("startup", "err", err)
+		os.Exit(1)
+	case err != nil:
+		// A file system without locks, say: start all the same.
+		log.Warn("instance lock not taken: nothing stops a second process from sharing the SIP ports", "err", err)
+	default:
+		defer lock.Close()
 	}
 	a, err := app.New(cfg, log)
 	if err != nil {
@@ -174,6 +190,34 @@ func main() {
 	_ = srv.Shutdown(sctx)
 	scancel()
 	a.Close()
+}
+
+var errInstanceRunning = errors.New("another hyperion-ims is running")
+
+// lockInstance takes the lock that one hyperion-ims process at a time holds
+// on its data directory, before any listener opens. The SIP UDP ports are
+// opened with SO_REUSEPORT so that several sockets of the process read
+// them, and a second process would join them unnoticed: the kernel would
+// spread the subscribers' traffic over both. The lock goes with the
+// process, however it ends; the caller keeps the file open until then.
+func lockInstance(dir string) (*os.File, error) {
+	path := filepath.Join(dir, "hyperion-ims.lock")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o640)
+	if err != nil {
+		return nil, fmt.Errorf("instance lock: %w", err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			holder, _ := os.ReadFile(path)
+			return nil, fmt.Errorf("%w (pid %s) with the data directory %s", errInstanceRunning, strings.TrimSpace(string(holder)), dir)
+		}
+		return nil, fmt.Errorf("instance lock %s: %w", path, err)
+	}
+	if err := f.Truncate(0); err == nil {
+		_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+	}
+	return f, nil
 }
 
 // adminPassword is HIMS_ADMIN_PASSWORD, from the environment or else from

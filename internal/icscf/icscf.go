@@ -47,8 +47,12 @@ func NodeConfig(c *config.Config) proxy.NodeConfig {
 // OnRequest implements proxy.Function.
 func (i *ICSCF) OnRequest(r *proxy.Request) {
 	i.M.Requests.With("icscf", r.In.Method).Inc()
+	outside := !i.Node.E.FromCore(r.In)
 	switch {
 	case r.In.Method == sip.MethodRegister:
+		if outside {
+			stripOutside(r.Out)
+		}
 		i.register(r)
 	case r.In.Method == sip.MethodOptions && i.forUs(r):
 		// Asked of the I-CSCF itself (RFC 3261 §11), as monitoring does to
@@ -56,8 +60,31 @@ func (i *ICSCF) OnRequest(r *proxy.Request) {
 		// where a user is.
 		r.Reply(200, "OK", []sip.Header{{Name: sip.HdrAllow, Value: "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PRACK, UPDATE, MESSAGE, INFO, REFER, PUBLISH"}})
 	case r.IsInDialog():
+		if outside {
+			// The I-CSCF never record-routes (TS 24.229 §5.3.2.1), so no
+			// dialog brings a request from outside the core back through
+			// it: relaying one would hand the core a request nobody
+			// checked (RFC 3261 §12.2.2).
+			r.Reply(481, "Call/Transaction Does Not Exist", nil)
+			return
+		}
+		if r.Out.First(sip.HdrRoute) == "" {
+			// Nor does a dialog's route set end here: with no Route left
+			// the request would go to its Request-URI, wherever whoever
+			// wrote it chose, a handset or a phone whose request a core
+			// node relayed.
+			r.Reply(481, "Call/Transaction Does Not Exist", nil)
+			return
+		}
 		r.ForwardOrFail(proxy.Target{})
 	default:
+		if outside {
+			if smsRelay(r.In) {
+				r.Reply(403, "Forbidden (SMS relay messages come from the service centre)", nil)
+				return
+			}
+			stripOutside(r.Out)
+		}
 		i.terminating(r)
 	}
 }
@@ -72,8 +99,16 @@ func (i *ICSCF) forUs(r *proxy.Request) bool {
 	return err == nil && i.Node.IsLocal(&u)
 }
 
-// OnAck implements proxy.Function.
-func (i *ICSCF) OnAck(a *proxy.Ack) { _ = a.Forward(proxy.Target{}) }
+// OnAck implements proxy.Function. An ACK from outside the core is for no
+// dialog the I-CSCF is part of (it never record-routes) and is dropped,
+// like the other requests of such a dialog, as is one from inside it with
+// no Route left (OnRequest).
+func (i *ICSCF) OnAck(a *proxy.Ack) {
+	if !i.Node.E.FromCore(a.In) || a.Out.First(sip.HdrRoute) == "" {
+		return
+	}
+	_ = a.Forward(proxy.Target{})
+}
 
 // select picks S-CSCFs for the given capabilities, best first.
 func (i *ICSCF) selectSCSCF(caps *cx.Capabilities, exclude string) []string {
@@ -234,7 +269,9 @@ func (i *ICSCF) forwardTo(r *proxy.Request, targets []string, idx int, register 
 	}
 	for ; idx < len(targets); idx++ {
 		next := idx + 1
-		_, err := r.Forward(proxy.Target{NextHop: targets[idx], NoResponse: timeout})
+		// The S-CSCF the HSS or the configuration names: a server this
+		// node is configured to use, wherever it listens.
+		_, err := r.Forward(proxy.Target{NextHop: targets[idx], NoResponse: timeout, Vetted: true})
 		if err != nil {
 			i.Log.Debug("S-CSCF unreachable", "scscf", targets[idx], "err", err)
 			continue

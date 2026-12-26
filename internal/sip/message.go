@@ -7,6 +7,7 @@ package sip
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -20,6 +21,26 @@ var (
 	ErrHeader        = errors.New("sip: malformed header")
 	ErrMissingHeader = errors.New("sip: missing mandatory header")
 	ErrBodyLength    = errors.New("sip: body shorter than Content-Length")
+	ErrLimit         = errors.New("sip: too many or too long header fields")
+
+	// errBareCR is a carriage return inside the start line or a header
+	// field (see hasBareCR).
+	errBareCR = fmt.Errorf("%w (carriage return inside a line)", ErrHeader)
+)
+
+// Limits on the header section of a received message. They are far above
+// what a SIP stack sends (an INVITE that has crossed every hop of an IMS
+// core has well under a hundred fields), and they bound the work a crafted
+// message causes: messages are parsed before the flood guard sees them.
+const (
+	// MaxHeaders is the most header fields a message may have.
+	MaxHeaders = 256
+	// MaxLine is the longest start line or header field, with its folded
+	// continuation lines joined.
+	MaxLine = 16 << 10
+	// MaxFolds is the most continuation lines one header field may span
+	// (obsolete line folding, RFC 3261 §7.3.1).
+	MaxFolds = 32
 )
 
 // Header is one header field. Name is canonical (see CanonicalName); Value is
@@ -97,6 +118,12 @@ func parseOwned(buf []byte) (*Message, error) {
 	}
 	line := trimCR(s[off : off+eol])
 	off += eol + 1
+	if len(line) > MaxLine {
+		return nil, ErrLimit
+	}
+	if hasBareCR(line) {
+		return nil, errBareCR
+	}
 	m := &Message{}
 	if err := m.parseStartLine(line); err != nil {
 		return nil, err
@@ -104,29 +131,24 @@ func parseOwned(buf []byte) (*Message, error) {
 	m.Headers = make([]Header, 0, 20)
 	bodyStart := -1
 	for off < len(s) {
-		eol = strings.IndexByte(s[off:], '\n')
 		var line string
-		if eol < 0 {
-			line = trimCR(s[off:])
-			off = len(s)
-		} else {
-			line = trimCR(s[off : off+eol])
-			off += eol + 1
-		}
+		line, off = nextLine(s, off)
 		if line == "" {
 			bodyStart = off
 			break
 		}
+		if len(line) > MaxLine || len(m.Headers) == MaxHeaders {
+			return nil, ErrLimit
+		}
+		if hasBareCR(line) {
+			return nil, errBareCR
+		}
 		// Obsolete line folding (RFC 3261 §7.3.1): rare, so join with a copy.
-		for off < len(s) && (s[off] == ' ' || s[off] == '\t') {
-			e2 := strings.IndexByte(s[off:], '\n')
-			var cont string
-			if e2 < 0 {
-				cont, off = s[off:], len(s)
-			} else {
-				cont, off = s[off:off+e2], off+e2+1
+		if off < len(s) && (s[off] == ' ' || s[off] == '\t') {
+			var err error
+			if line, off, err = unfold(s, line, off); err != nil {
+				return nil, err
 			}
-			line = line + " " + strings.TrimSpace(trimCR(cont))
 		}
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 {
@@ -190,10 +212,35 @@ func (m *Message) parseStartLine(line string) error {
 	}
 	m.Method = line[:sp1]
 	m.RequestURI = line[sp1+1 : sp2]
-	if strings.IndexByte(m.RequestURI, ' ') >= 0 {
+	if !PlainRequestURI(m.RequestURI) {
 		return ErrStartLine
 	}
 	return nil
+}
+
+// PlainRequestURI reports whether a Request-URI has none of the characters
+// that RFC 3261 never lets one carry unescaped (§25.1: Request-URI =
+// SIP-URI / SIPS-URI / absoluteURI) and that would let two readers take it
+// for different URIs: white space and control characters, which one
+// reader trims or ends a URI at and another keeps, and '<', '>' and '"',
+// which belong to a name-addr or a quoted string. Forwarding takes the URI
+// between a '<' and the next '>' wherever they stand (StripAngle in
+// proxy.Node.nextHops), so a function that checked ":<sip:127.0.0.1>" as
+// written would send the request somewhere it never checked. The parser
+// refuses a request line whose Request-URI is not plain; a function that
+// routes on a Request-URI handed to it in memory checks it with this.
+//
+// The other characters the grammar leaves out ('\\', '^', '`', '{', '}',
+// '|' and bytes above 0x7f) mean nothing to this stack's parsers, and a
+// sloppy client may write them in a user part: the function that serves
+// the request judges them.
+func PlainRequestURI(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == '"' {
+			return false
+		}
+	}
+	return true
 }
 
 // Validate checks the headers every request and response must carry
@@ -577,12 +624,63 @@ func (m *Message) Summary() string {
 
 // ---------------------------------------------------------------- helpers
 
-func trimCR(s string) string {
-	if n := len(s); n > 0 && s[n-1] == '\r' {
-		return s[:n-1]
+// nextLine returns the line that starts at off, without its line ending,
+// and the offset of the line after it.
+func nextLine(s string, off int) (string, int) {
+	if eol := strings.IndexByte(s[off:], '\n'); eol >= 0 {
+		return trimCR(s[off : off+eol]), off + eol + 1
 	}
-	return s
+	return trimCR(s[off:]), len(s)
 }
+
+// unfold joins a header line with the continuation lines that follow it
+// at off, each line break and the white space around it becoming one
+// space, and returns the joined field and the offset after it. The
+// continuation lines are measured before the field is copied, once: joining
+// them one by one would copy the field again for every line, and a
+// datagram folded into thousands of lines would cost the square of its
+// length.
+func unfold(s, line string, off int) (string, int, error) {
+	n, end := len(line), off
+	for folds := 0; end < len(s) && (s[end] == ' ' || s[end] == '\t'); folds++ {
+		if folds == MaxFolds {
+			return "", 0, ErrLimit
+		}
+		var cont string
+		cont, end = nextLine(s, end)
+		if n += 1 + len(strings.TrimSpace(cont)); n > MaxLine {
+			return "", 0, ErrLimit
+		}
+		if hasBareCR(cont) {
+			return "", 0, errBareCR
+		}
+	}
+	var b strings.Builder
+	b.Grow(n)
+	b.WriteString(line)
+	for p := off; p < end; {
+		var cont string
+		cont, p = nextLine(s, p)
+		b.WriteByte(' ')
+		b.WriteString(strings.TrimSpace(cont))
+	}
+	return b.String(), end, nil
+}
+
+// hasBareCR reports whether a line (without its line ending) has a
+// carriage return with anything but white space after it. RFC 3261 §25.1
+// allows a carriage return only in a line ending; a next hop that ends
+// lines at one would read what follows it as another line, such as a
+// header field this node never saw. One followed by white space only is
+// trimmed with it.
+func hasBareCR(line string) bool {
+	i := strings.IndexByte(line, '\r')
+	return i >= 0 && strings.TrimRight(line[i:], " \t\r") != ""
+}
+
+// trimCR removes the carriage returns that end a line: one in CRLF, and
+// all of them in the CRCRLF of a sender that writes text in text mode.
+func trimCR(s string) string { return strings.TrimRight(s, "\r") }
 
 func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
 

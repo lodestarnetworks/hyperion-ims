@@ -2,9 +2,12 @@ package txn
 
 import (
 	"errors"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/gopool"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/timerwheel"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -47,6 +50,8 @@ type ClientTx struct {
 	invite   bool
 	sock     *transport.Listener
 	dst      transport.Target
+	loop     bool    // the request went in memory to a co-located function
+	via      sip.Via // the request's top Via, which its responses carry on top
 	ev       ClientEvents
 	created  time.Time
 	mu       sync.Mutex
@@ -67,54 +72,123 @@ type ClientTx struct {
 // Send starts a client transaction for req, whose top Via must carry branch.
 func (l *Layer) Send(req *sip.Message, branch string, sock *transport.Listener, dst transport.Target, ev ClientEvents) (*ClientTx, error) {
 	ct := &ClientTx{l: l, key: clientKey(branch, req.Method), Req: req, Branch: branch, invite: req.Method == sip.MethodInvite,
-		sock: sock, dst: dst, ev: ev, created: time.Now()}
-	// A response can reach a receive worker as soon as the request is sent.
-	// Publish under the transaction lock so a fast final cannot release
-	// the request before we finish installing its transport and timers.
+		sock: sock, dst: dst, ev: ev, created: time.Now(), loop: l.TM.IsLoopback(dst)}
+	ct.via, _ = req.TopVia()
+	raw, err := ct.start()
+	if err != nil {
+		return nil, err
+	}
+	// The transaction is in place with its timers running before the
+	// request goes out, and its lock is not held while it does: a response
+	// that comes at once finds everything installed, a send that waits for
+	// a connection to open holds up nobody else, and Timer B bounds the
+	// transaction whatever the send does.
+	if ct.loop {
+		_, err = l.TM.Send(sock, req, dst)
+	} else {
+		err = l.TM.SendBytes(sock, raw, dst)
+	}
+	if err != nil {
+		ct.abort()
+		return nil, err
+	}
+	return ct, nil
+}
+
+// start admits and publishes the transaction and arms its timers. It
+// returns the request's bytes, unless the request goes in memory.
+func (ct *ClientTx) start() ([]byte, error) {
+	l := ct.l
 	ct.mu.Lock()
+	defer ct.mu.Unlock()
 	a := l.gate.limits.Load()
-	loop := l.TM.IsLoopback(dst)
-	ct.slot = l.gate.client.acquire(a, a.Client, req, loop)
+	ct.slot = l.gate.client.acquire(a, a.Client, ct.Req, ct.loop)
 	if ct.slot == nil {
-		ct.mu.Unlock()
 		return nil, ErrCapacity
 	}
 	if _, created := l.cli.getOrPut(ct.key, func() *ClientTx { return ct }); !created {
 		ct.slot.release()
-		ct.mu.Unlock()
 		return nil, ErrDuplicate
 	}
 	l.Stats.ClientCreated.Add(1)
-	var reliable bool
-	var err error
-	if loop {
-		reliable, err = l.TM.Send(sock, req, dst)
-	} else {
+	var raw []byte
+	if !ct.loop {
 		// Serialise once: the same bytes go out now and on retransmission.
-		ct.raw = req.Bytes()
-		reliable = dst.IsReliable()
-		err = l.TM.SendBytes(sock, ct.raw, dst)
-	}
-	if err != nil {
-		ct.state = ctTerminated
-		ct.mu.Unlock()
-		ct.remove()
-		return nil, err
+		raw = ct.Req.Bytes()
 	}
 	tm := l.Timers()
-	ct.reliable = reliable
-	if !reliable {
+	ct.reliable = ct.loop || ct.dst.IsReliable()
+	if !ct.reliable {
+		ct.raw = raw // nothing to retransmit on a reliable path
 		ct.interval = tm.T1
 		ct.timerA = after(ct.interval, ct.retransmit)
-	} else {
-		ct.raw = nil // nothing to retransmit on a reliable path
 	}
-	if ev.NoResponse > 0 {
-		tm.NoResponse = ev.NoResponse
+	if ct.ev.NoResponse > 0 {
+		tm.NoResponse = ct.ev.NoResponse
 	}
 	ct.timerB = after(tm.NoResponse, ct.timeout)
-	ct.mu.Unlock()
-	return ct, nil
+	return raw, nil
+}
+
+// abort ends a transaction whose request could not be sent.
+func (ct *ClientTx) abort() {
+	ct.lockedDo(func() {
+		ct.state = ctTerminated
+		ct.stopTimers()
+	})
+	ct.remove()
+}
+
+// lockedDo runs f under the transaction lock, released even if f panics.
+func (ct *ClientTx) lockedDo(f func()) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	f()
+}
+
+// answers reports whether resp, which carries this transaction's branch,
+// can be a response to its request (RFC 3261 §18.1.2): its top Via must
+// be the one the request carried. A request sent over a connection is
+// answered over one (RFC 3261 §18.2.2), but a handset may answer an INVITE
+// that reached it over TCP (one too large for a datagram) with UDP
+// datagrams, as earlier versions accepted. Such a datagram is believed
+// only from the address the request went to, arriving at the address and
+// port it was sent from: for a handset behind IPsec, the protected port of
+// the same security association (TS 33.203 §7). dgram reports one. A
+// datagram from anywhere else is not believed.
+func (ct *ClientTx) answers(resp *sip.Message, via *sip.Via) (ok, dgram bool) {
+	if !sameHost(via.Host, ct.via.Host) || via.PortOrDefault() != ct.via.PortOrDefault() ||
+		!strings.EqualFold(via.Transport, ct.via.Transport) {
+		return false, false
+	}
+	r := resp.Recv
+	if r == nil || r.Loopback || ct.loop || !ct.dst.IsReliable() || transport.Reliable(r.Proto) {
+		return true, false
+	}
+	if r.Src.Addr().Unmap() != ct.dst.Addr.Addr().Unmap() || !arrivedAt(r.Local, ct.sock) {
+		return false, false
+	}
+	return true, true
+}
+
+// arrivedAt reports whether a datagram received at local came to the
+// address and port that listener l sends from.
+func arrivedAt(local netip.AddrPort, l *transport.Listener) bool {
+	if l == nil || local.Port() != l.Cfg.Addr.Port() {
+		return false
+	}
+	a, b := local.Addr().Unmap(), l.Cfg.Addr.Addr().Unmap()
+	return a == b || a.IsUnspecified() || b.IsUnspecified()
+}
+
+// sameHost compares Via hosts: addresses by value, names case-insensitively.
+func sameHost(a, b string) bool {
+	x, errA := netip.ParseAddr(strings.Trim(a, "[]"))
+	y, errB := netip.ParseAddr(strings.Trim(b, "[]"))
+	if errA == nil && errB == nil {
+		return x.Unmap() == y.Unmap()
+	}
+	return sip.EqualHost(a, b)
 }
 
 // Target returns where the transaction sends.
@@ -138,10 +212,21 @@ func (ct *ClientTx) Final() int {
 }
 
 func (ct *ClientTx) retransmit() {
-	ct.mu.Lock()
-	if ct.state != ctCalling && !(ct.state == ctProceeding && !ct.invite) {
-		ct.mu.Unlock()
+	raw := ct.nextRetransmission()
+	if raw == nil {
 		return
+	}
+	ct.l.Stats.Retransmissions.Add(1)
+	_ = ct.l.TM.SendBytes(ct.sock, raw, ct.dst)
+}
+
+// nextRetransmission arms Timer A again and returns what to re-send, or
+// nil when retransmitting is over.
+func (ct *ClientTx) nextRetransmission() []byte {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.state != ctCalling && !(ct.state == ctProceeding && !ct.invite) {
+		return nil
 	}
 	tm := ct.l.Timers()
 	ct.interval *= 2
@@ -149,10 +234,7 @@ func (ct *ClientTx) retransmit() {
 		ct.interval = tm.T2
 	}
 	ct.timerA = after(ct.interval, ct.retransmit)
-	raw := ct.raw
-	ct.mu.Unlock()
-	ct.l.Stats.Retransmissions.Add(1)
-	_ = ct.l.TM.SendBytes(ct.sock, raw, ct.dst)
+	return ct.raw
 }
 
 func (ct *ClientTx) timeout() { ct.deadlineExpired(0) }
@@ -167,27 +249,37 @@ func (ct *ClientTx) armLocked(d time.Duration) {
 // Once there is a provisional response, CANCEL and allow 64*T1 for the
 // INVITE final. Further provisional responses cannot extend that grace.
 func (ct *ClientTx) deadlineExpired(gen uint64) {
-	ct.mu.Lock()
-	if ct.state >= ctCompleted || gen != ct.timerGen {
-		ct.mu.Unlock()
-		return
-	}
-	if ct.invite && ct.got1xx && !ct.cancel {
-		ct.cancel = true
-		ct.armLocked(64 * ct.l.Timers().T1)
-		ct.mu.Unlock()
+	cancel, ended, f := ct.expire(gen)
+	if cancel {
 		ct.sendCancel()
 		return
 	}
-	ct.state = ctTerminated
-	ct.stopTimers()
-	f := ct.ev.Failure
-	ct.mu.Unlock()
+	if !ended {
+		return
+	}
 	ct.remove()
 	ct.l.Stats.Timeouts.Add(1)
 	if f != nil {
 		f(ct, ErrTimeout)
 	}
+}
+
+// expire applies a deadline: it reports whether to CANCEL, or whether the
+// transaction has ended, with the callback to tell.
+func (ct *ClientTx) expire(gen uint64) (cancel, ended bool, f func(*ClientTx, error)) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.state >= ctCompleted || gen != ct.timerGen {
+		return false, false, nil
+	}
+	if ct.invite && ct.got1xx && !ct.cancel {
+		ct.cancel = true
+		ct.armLocked(64 * ct.l.Timers().T1)
+		return true, false, nil
+	}
+	ct.state = ctTerminated
+	ct.stopTimers()
+	return false, true, ct.ev.Failure
 }
 
 // ExtendTimeout replaces the current deadline while a request is pending.
@@ -232,24 +324,70 @@ func (ct *ClientTx) endIn(d time.Duration) {
 	if d <= 0 {
 		d = time.Millisecond
 	}
-	ct.timerEnd = after(d, func() {
-		ct.mu.Lock()
-		ct.state = ctTerminated
-		ct.stopTimers()
-		ct.mu.Unlock()
-		ct.remove()
-	})
+	ct.timerEnd = after(d, ct.end)
 }
 
+func (ct *ClientTx) end() {
+	ct.lockedDo(func() {
+		ct.state = ctTerminated
+		ct.stopTimers()
+	})
+	ct.remove()
+}
+
+// receive runs on the goroutine of the transport reader that delivered
+// resp, which serves every peer of its listener: nothing here waits on the
+// network. The hop-by-hop ACK goes out with Post (in memory to a
+// co-located function), and a CANCEL that was waiting for a provisional
+// response is sent from another goroutine.
 func (ct *ClientTx) receive(resp *sip.Message) {
+	act := ct.onResponse(resp)
+	if act.ackMsg != nil {
+		if ct.l.TM.IsLoopback(ct.dst) {
+			_, _ = ct.l.TM.Send(ct.sock, act.ackMsg, ct.dst)
+		} else {
+			act.ack = act.ackMsg.Bytes()
+		}
+	}
+	if act.ack != nil {
+		ct.sendAck(act.ack)
+	}
+	if act.cancel {
+		gopool.Default.Go(ct.sendCancel)
+	}
+	if act.deliver != nil {
+		act.deliver(ct, resp)
+	}
+}
+
+// sendAck sends the ACK for a non-2xx final to where the INVITE went (RFC
+// 3261 §17.1.1.3). Over a connection that is still open it is queued at
+// once; should a new connection be needed, it is opened elsewhere than on
+// the reader's goroutine.
+func (ct *ClientTx) sendAck(ack []byte) {
+	if err := ct.l.TM.Post(ct.sock, ack, ct.dst); errors.Is(err, transport.ErrNoConn) {
+		gopool.Default.Go(func() { _ = ct.l.TM.SendBytes(ct.sock, ack, ct.dst) })
+	}
+}
+
+// rxAction is what a response asks for once the transaction is unlocked.
+type rxAction struct {
+	ack     []byte       // the ACK for a non-2xx final
+	ackMsg  *sip.Message // the same, for a co-located function
+	cancel  bool         // send the CANCEL that waited for a provisional
+	deliver func(ct *ClientTx, resp *sip.Message)
+}
+
+// onResponse advances the state machine for resp.
+func (ct *ClientTx) onResponse(resp *sip.Message) (act rxAction) {
 	code := resp.StatusCode
 	tm := ct.l.Timers()
 	ct.mu.Lock()
+	defer ct.mu.Unlock()
 	switch {
 	case code < 200:
 		if ct.state != ctCalling && ct.state != ctProceeding {
-			ct.mu.Unlock()
-			return
+			return act
 		}
 		ct.state = ctProceeding
 		first := !ct.got1xx
@@ -257,8 +395,8 @@ func (ct *ClientTx) receive(resp *sip.Message) {
 		if ct.invite && ct.timerA != nil {
 			ct.timerA.Stop()
 		}
-		sendCancel := first && ct.cancel
-		if sendCancel {
+		act.cancel = first && ct.cancel
+		if act.cancel {
 			ct.armLocked(64 * tm.T1)
 		} else if ct.invite && !ct.cancel && (first || code > 100) {
 			// A 100 confirms a responsive hop, which may still be waiting
@@ -273,10 +411,6 @@ func (ct *ClientTx) receive(resp *sip.Message) {
 				d = max(0, d-time.Since(ct.created))
 			}
 			ct.armLocked(d)
-		}
-		ct.mu.Unlock()
-		if sendCancel {
-			ct.sendCancel()
 		}
 	case code < 300:
 		switch ct.state {
@@ -295,57 +429,46 @@ func (ct *ClientTx) receive(resp *sip.Message) {
 		case ctAccepted:
 			// 2xx retransmission or another fork's 2xx: pass it on.
 		default:
-			ct.mu.Unlock()
-			return
+			return act
 		}
-		ct.mu.Unlock()
 	default:
 		switch ct.state {
 		case ctCalling, ctProceeding:
 			ct.final = code
 			ct.stopTimers()
 			ct.state = ctCompleted
-			var ack []byte
 			if ct.invite {
-				ack = ct.buildAck(resp).Bytes()
+				ack := ct.buildAck(resp)
 				d := tm.wait()
-				if ct.reliable {
-					d = 0
-				} else {
-					ct.ackRaw = ack // re-sent for retransmitted finals
+				switch {
+				case ct.loop:
+					act.ackMsg, d = ack, 0 // in memory, like the INVITE
+				case ct.reliable:
+					act.ack, d = ack.Bytes(), 0
+				default:
+					act.ack = ack.Bytes()
+					ct.ackRaw = act.ack // re-sent for retransmitted finals
 				}
 				ct.endIn(d) // Timer D
 			} else {
 				ct.endIn(timerK(tm, ct.reliable))
 			}
-			ct.mu.Unlock()
-			if ack != nil {
-				_ = ct.l.TM.SendBytes(ct.sock, ack, ct.dst)
-			}
 		case ctCompleted:
-			ack := ct.ackRaw
-			ct.mu.Unlock()
-			if ack != nil {
-				_ = ct.l.TM.SendBytes(ct.sock, ack, ct.dst)
-			}
-			return
+			// A retransmitted final: ACK it again; the user has it.
+			act.ack = ct.ackRaw
+			return act
 		default:
-			ct.mu.Unlock()
-			return
+			return act
 		}
 	}
-	ct.mu.Lock()
-	f := ct.ev.Response
+	act.deliver = ct.ev.Response
 	if code >= 200 && !ct.invite || code >= 300 {
 		// Final for good: drop what kept the request and its proxy context
 		// alive while the transaction lingers for retransmissions.
 		ct.ev = ClientEvents{}
 		ct.Req, ct.raw = nil, nil
 	}
-	ct.mu.Unlock()
-	if f != nil {
-		f(ct, resp)
-	}
+	return act
 }
 
 func timerK(tm Timers, reliable bool) time.Duration {
@@ -379,28 +502,41 @@ func (ct *ClientTx) Cancel() {
 	if !ct.invite {
 		return
 	}
-	ct.mu.Lock()
-	if ct.state >= ctCompleted || ct.cancel {
-		ct.mu.Unlock()
-		return
-	}
-	ct.cancel = true
-	now := ct.got1xx
-	if now {
-		ct.armLocked(64 * ct.l.Timers().T1)
-	}
-	ct.mu.Unlock()
-	if now {
+	if ct.wantCancel() {
 		ct.sendCancel()
 	}
 }
 
-func (ct *ClientTx) sendCancel() {
+// wantCancel marks the transaction cancelled; it reports whether the
+// CANCEL goes now (a provisional response has come) rather than later.
+func (ct *ClientTx) wantCancel() bool {
 	ct.mu.Lock()
-	r := ct.Req
-	finished := ct.state >= ctCompleted
-	ct.mu.Unlock()
-	if finished || r == nil {
+	defer ct.mu.Unlock()
+	if ct.state >= ctCompleted || ct.cancel {
+		return false
+	}
+	ct.cancel = true
+	if ct.got1xx {
+		ct.armLocked(64 * ct.l.Timers().T1)
+		return true
+	}
+	return false
+}
+
+// pendingRequest returns the request while the transaction still waits
+// for its final response.
+func (ct *ClientTx) pendingRequest() *sip.Message {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.state >= ctCompleted {
+		return nil
+	}
+	return ct.Req
+}
+
+func (ct *ClientTx) sendCancel() {
+	r := ct.pendingRequest()
+	if r == nil {
 		return // the transaction completed meanwhile
 	}
 	c := &sip.Message{Method: sip.MethodCancel, RequestURI: r.RequestURI, Headers: make([]sip.Header, 0, 8)}

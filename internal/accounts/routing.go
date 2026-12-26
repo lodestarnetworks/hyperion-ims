@@ -44,21 +44,24 @@ func (a *Accounts) CallTargets(user string) ([]Binding, []string) {
 		node, uri string
 		rows      []Binding
 	}
-	a.mu.RLock()
-	now := time.Now()
-	var local []Binding
-	for _, b := range a.binds[user] {
-		if b.live(now) {
-			local = append(local, *b)
+	// The registrar's lock is let go by a deferred call, as in Bindings: a
+	// panic while the bindings are walked must not leave it held.
+	now, local, peers := func() (now time.Time, local []Binding, peers []peer) {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		now = time.Now()
+		for _, b := range a.binds[user] {
+			if b.live(now) {
+				local = append(local, *b)
+			}
 		}
-	}
-	var peers []peer
-	for node, rows := range a.remote[user] {
-		// SetRemote replaces rather than editing slices. The old snapshot
-		// remains immutable after the lock is released.
-		peers = append(peers, peer{node: node, rows: rows})
-	}
-	a.mu.RUnlock()
+		for node, rows := range a.remote[user] {
+			// SetRemote replaces rather than editing slices. The old snapshot
+			// remains immutable after the lock is released.
+			peers = append(peers, peer{node: node, rows: rows})
+		}
+		return now, local, peers
+	}()
 	// The cluster can call the registrar while applying an update. Resolve
 	// membership only after releasing the registrar lock.
 	if len(peers) > 1 {

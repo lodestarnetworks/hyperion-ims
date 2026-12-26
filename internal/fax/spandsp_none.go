@@ -32,5 +32,5 @@ func (e *engine) remoteIdent() string      { return "" }
 func (e *engine) close()                   {}
 func completionText(code int) string       { return "" }
 
-// Raster reads a bilevel TIFF's pages.
-func Raster(path string) ([]Page, error) { return nil, errNoNative }
+// rasterEach reads a bilevel TIFF's pages.
+func rasterEach(path string, lim rasterLimits, fn func(Page) error) error { return errNoNative }

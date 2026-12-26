@@ -24,6 +24,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/fax"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
@@ -107,10 +108,10 @@ func (f *Faxes) saveLocked(key string, list []FaxRecord) error {
 
 func (f *Faxes) hooks(kind, key, id string) {
 	if h := f.OnLocal; h != nil {
-		go h(kind, key, id)
+		safe.Go(nil, "tas fax replication", func() { h(kind, key, id) })
 	}
 	if h := f.OnChange; h != nil {
-		go h(key)
+		safe.Go(nil, "tas fax change", func() { h(key) })
 	}
 }
 
@@ -229,7 +230,7 @@ func (f *Faxes) PutReplicated(key string, r FaxRecord) error {
 	err := f.putLocked(key, r)
 	f.mu.Unlock()
 	if h := f.OnChange; h != nil {
-		go h(key)
+		safe.Go(nil, "tas fax change", func() { h(key) })
 	}
 	return err
 }
@@ -248,7 +249,7 @@ func (f *Faxes) DeleteReplicated(key, id string) error {
 	_ = os.Remove(f.File(key, id))
 	f.mu.Unlock()
 	if h := f.OnChange; h != nil {
-		go h(key)
+		safe.Go(nil, "tas fax change", func() { h(key) })
 	}
 	return err
 }
@@ -341,7 +342,8 @@ func (t *TAS) faxReceive(c *Call, box string) {
 	t.Emit("tas.fax", "tas", box, "Receiving a fax from "+orWithheld(c.Caller), map[string]any{"id": id})
 	t.faxAttach(c.d, c.ep, sess)
 	if config.On(cfg.T38) {
-		go t.faxOfferT38(c.Ctx, c.d, c.ep, sess, time.Second)
+		ctx, d, ep := c.Ctx, c.d, c.ep
+		safe.Go(t.Log, "tas fax T.38 offer", func() { t.faxOfferT38(ctx, d, ep, sess, time.Second) })
 	}
 	select {
 	case <-sess.Done():
@@ -365,7 +367,8 @@ func (t *TAS) faxReceive(c *Call, box string) {
 	}
 	if rec.Status == "received" {
 		t.Emit("tas.fax", "tas", box, fmt.Sprintf("Fax received from %s: %d pages", orWithheld(c.Caller), rec.Pages), map[string]any{"id": id, "t38": rec.T38})
-		go t.emailFax(box, rec)
+		r := rec
+		safe.Go(t.Log, "tas fax email", func() { t.emailFax(box, r) })
 	} else {
 		t.Emit("tas.fax", "tas", box, "Fax from "+orWithheld(c.Caller)+" failed: "+rec.Error, map[string]any{"id": id})
 	}
@@ -502,7 +505,9 @@ func (t *TAS) faxWakeUp() {
 	}
 }
 
-// faxLoop sends queued faxes this node is responsible for.
+// faxLoop sends queued faxes this node is responsible for. A pass that
+// fails ends there, logged and counted, and the next tick or wake runs
+// another.
 func (t *TAS) faxLoop() {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -516,34 +521,60 @@ func (t *TAS) faxLoop() {
 		if !t.faxEnabled() {
 			continue
 		}
-		now := time.Now()
-		for _, box := range t.Faxes.Boxes() {
-			for _, r := range t.Faxes.List(box) {
-				if r.Status == "sending" && r.Node != t.Cfg().Node.Name && t.FaxOwner != nil && t.FaxOwner(r.ID, r.Node) {
-					// The node sending it failed: try again here.
-					r.Status, r.NextTry = "queued", now
-				}
-				if r.Status != "queued" || now.Before(r.NextTry) {
-					continue
-				}
-				if t.FaxOwner != nil && !t.FaxOwner(r.ID, r.Node) {
-					continue
-				}
-				t.faxMu.Lock()
-				busy := t.faxSending[r.ID]
-				if !busy {
-					t.faxSending[r.ID] = true
-				}
-				t.faxMu.Unlock()
-				if busy {
-					continue
-				}
-				r.Status, r.Attempts, r.Node = "sending", r.Attempts+1, t.Cfg().Node.Name
-				_ = t.Faxes.Put(box, r)
-				go t.faxSend(box, r)
-			}
+		safe.Run(t.Log, "tas fax queue", t.faxQueue)
+	}
+}
+
+// faxQueue starts sending the queued faxes this node is responsible for.
+func (t *TAS) faxQueue() {
+	now := time.Now()
+	for _, box := range t.Faxes.Boxes() {
+		for _, r := range t.Faxes.List(box) {
+			t.faxQueued(box, r, now)
 		}
 	}
+}
+
+// faxQueued starts sending one fax, if it is due here. A panic here (in
+// FaxOwner, say) ends this fax's turn only, logged and counted: the pass
+// goes on with the next fax, and this one is not left marked as being
+// sent here (faxSending).
+func (t *TAS) faxQueued(box string, r FaxRecord, now time.Time) {
+	marked := false
+	defer safe.Handle(t.Log, "tas fax queued", func(any) {
+		if marked {
+			t.faxMu.Lock()
+			delete(t.faxSending, r.ID)
+			t.faxMu.Unlock()
+		}
+	})
+	if r.Status == "sending" && r.Node != t.Cfg().Node.Name && t.FaxOwner != nil && t.FaxOwner(r.ID, r.Node) {
+		// The node sending it failed: try again here.
+		r.Status, r.NextTry = "queued", now
+	}
+	if r.Status != "queued" || now.Before(r.NextTry) {
+		return
+	}
+	if t.FaxOwner != nil && !t.FaxOwner(r.ID, r.Node) {
+		return
+	}
+	busy := func() bool {
+		t.faxMu.Lock()
+		defer t.faxMu.Unlock()
+		if t.faxSending[r.ID] {
+			return true
+		}
+		t.faxSending[r.ID] = true
+		return false
+	}()
+	if busy {
+		return
+	}
+	marked = true
+	r.Status, r.Attempts, r.Node = "sending", r.Attempts+1, t.Cfg().Node.Name
+	_ = t.Faxes.Put(box, r)
+	safe.Go(t.Log, "tas fax send", func() { t.faxSend(box, r) })
+	marked = false // faxSend has the mark now, and clears it when it ends
 }
 
 func (t *TAS) faxSend(box string, r FaxRecord) {
@@ -579,8 +610,12 @@ func (t *TAS) faxSend(box string, r FaxRecord) {
 		outcome(false, "no media ports", fax.Result{})
 		return
 	}
+	// A panic before the call is up, when the hang-up deferred below takes
+	// it over, releases the endpoint and the call (releaseLeg).
+	var leg *dialog
+	defer safe.Handle(t.Log, "tas fax send", func(any) { t.releaseLeg("tas fax send", leg, false, ep) })
 	ep.Prefer(t.faxCodecs()...)
-	leg := t.newDialog("leg")
+	leg = t.newDialog("leg")
 	leg.ep = ep
 	from := t.targetURI(box)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -613,16 +648,16 @@ func (t *TAS) faxSend(box string, r FaxRecord) {
 	t.faxAttach(leg, ep, sess)
 	callCtx, stop := context.WithCancel(context.Background())
 	defer stop()
-	go func() {
+	safe.Go(t.Log, "tas fax call watch", func() {
 		select {
 		case <-leg.ended:
 			stop()
 		case <-callCtx.Done():
 		}
-	}()
+	})
 	if config.On(cfg.T38) {
 		// The far end usually asks for T.38 itself; ask if it has not.
-		go t.faxOfferT38(callCtx, leg, ep, sess, 6*time.Second)
+		safe.Go(t.Log, "tas fax T.38 offer", func() { t.faxOfferT38(callCtx, leg, ep, sess, 6*time.Second) })
 	}
 	select {
 	case <-sess.Done():

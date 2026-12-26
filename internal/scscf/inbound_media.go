@@ -14,22 +14,30 @@ import (
 // The incoming trunk owns the external media leg even when an application
 // server answers the INVITE before a registered handset is reached.
 func (s *SCSCF) startInboundMedia(r *proxy.Request, trunk *config.Trunk, leg string) bool {
+	// The leg this request started: when it ends while its media is being
+	// anchored, the key can be a new leg's (the carrier's INVITE sent again
+	// as the first ended), which a failure here leaves alone (EndOwned).
+	owner, _ := s.Calls.Get(leg)
 	s.Calls.Update(leg, func(c *calls.Call) { c.Trunk = trunk.ID })
 	ml := s.AnchorLeg(s.Cfg().SCSCF.Media, leg, r.In.CallID(), r.In.FromTag(),
 		core.MediaOptions{CallerIface: "external", CalleeIface: "core", Transcode: trunk.Transcode, CallerCodecs: trunk.Codecs})
 	if ml == nil {
 		r.Reply(503, "Carrier media relay unavailable", nil)
-		s.Calls.End(leg, 503, "Carrier media relay unavailable", "network")
+		s.Calls.EndOwned(leg, owner, 503, "Carrier media relay unavailable", "network")
 		return false
 	}
-	r.IngressRRParams = ";ingress"
+	// The route names the trunk, so that a later request of the dialog
+	// that this node no longer tracks still reaches only its carrier
+	// (dialogHop). An earlier version looks for the parameter alone.
+	r.IngressRRParams = ";ingress=" + trunk.ID
 	if core.HasSDP(r.Out) {
+		// From the carrier's side (carrierSignal).
 		ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
 		defer cancel()
-		body, err := ml.Pass(ctx, core.SDPOffer, true, r.In.FromTag(), r.Out.SDP())
+		body, err := ml.PassFrom(ctx, core.SDPOffer, true, r.In.FromTag(), r.Out.SDP(), s.SignalOf(r.In))
 		if err != nil {
 			r.Reply(488, "Carrier media offer rejected", nil)
-			s.Calls.End(leg, 488, "Carrier media offer rejected", "network")
+			s.Calls.EndOwned(leg, owner, 488, "Carrier media offer rejected", "network")
 			return false
 		}
 		r.Out.SetSDP(body)
@@ -58,6 +66,7 @@ func (s *SCSCF) watchInboundMedia(r *proxy.Request, leg string) {
 			if !core.HasSDP(r.In) {
 				kind = core.SDPOffer
 			}
+			// From the core's side (carrierSignal).
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			body, err := ml.Pass(ctx, core.KindOf(kind, resp), false, resp.ToTag(), resp.SDP())
 			cancel()

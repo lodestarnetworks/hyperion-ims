@@ -130,7 +130,7 @@ func (r *Resolver) SetHosts(entries []HostEntry) {
 		for _, a := range e.Addresses {
 			sa, ok := parseStatic(a)
 			if ok {
-				k := strings.ToLower(e.Host)
+				k := hostKey(e.Host)
 				m[k] = append(m[k], sa)
 			}
 		}
@@ -139,6 +139,15 @@ func (r *Resolver) SetHosts(entries []HostEntry) {
 	r.mu.Lock()
 	r.cache = map[string]cacheEntry{}
 	r.mu.Unlock()
+}
+
+// hostKey is how the static table knows a host name, and the pools one
+// that is not a pool's as written: as DNS compares names, whatever their
+// case (RFC 4343), and with one trailing dot, which only says that a name
+// is fully qualified (RFC 1034 §3.1), taken off. DNS itself is asked for
+// the name as written.
+func hostKey(host string) string {
+	return strings.TrimSuffix(strings.ToLower(host), ".")
 }
 
 func parseStatic(s string) (staticAddr, bool) {
@@ -199,14 +208,19 @@ func (r *Resolver) resolve(ctx context.Context, u *sip.URI, defProto, key string
 		return []transport.Target{{Proto: proto, Addr: netip.AddrPortFrom(ip.Unmap(), uint16(port))}}, nil
 	}
 	if pf := r.pools.Load(); pf != nil {
-		if ts, ok := (*pf)(strings.ToLower(host), u.Port, proto, key); ok {
+		ts, ok := (*pf)(strings.ToLower(host), u.Port, proto, key)
+		if k := hostKey(host); !ok && k != strings.ToLower(host) {
+			// A pool's name written with the dot it is configured without.
+			ts, ok = (*pf)(k, u.Port, proto, key)
+		}
+		if ok {
 			if len(ts) == 0 {
 				return nil, ErrUnresolvable
 			}
 			return ts, nil
 		}
 	}
-	if st := (*r.static.Load())[strings.ToLower(host)]; len(st) > 0 {
+	if st := (*r.static.Load())[hostKey(host)]; len(st) > 0 {
 		var out []transport.Target
 		for _, sa := range st {
 			p, port := proto, u.Port
@@ -219,7 +233,7 @@ func (r *Resolver) resolve(ctx context.Context, u *sip.URI, defProto, key string
 			if port == 0 {
 				port = defPort
 			}
-			out = append(out, transport.Target{Proto: p, Addr: netip.AddrPortFrom(sa.addr, uint16(port))})
+			out = append(out, transport.Target{Proto: p, Addr: netip.AddrPortFrom(sa.addr, uint16(port)), ServerName: host})
 		}
 		return out, nil
 	}
@@ -260,6 +274,11 @@ func (r *Resolver) resolve(ctx context.Context, u *sip.URI, defProto, key string
 		for _, ip := range ips {
 			out = append(out, transport.Target{Proto: proto, Addr: netip.AddrPortFrom(ip.Unmap(), uint16(port))})
 		}
+	}
+	for i := range out {
+		// A TLS server is known by the domain of the URI, whatever SRV
+		// target serves it (RFC 5922 §4).
+		out[i].ServerName = host
 	}
 	r.mu.Lock()
 	r.cache[ck] = cacheEntry{targets: out, expires: time.Now().Add(r.TTL)}

@@ -263,9 +263,25 @@ func (t *Table) Answer(key, toTag string) {
 
 // End finishes a call leg, releases its resources once and records it.
 func (t *Table) End(key string, code int, reason, by string) (Call, bool) {
+	return t.end(key, nil, code, reason, by)
+}
+
+// EndOwned is End for exactly the leg owner (as Get returned it): when the
+// key is another leg's by now, one started again with the same key after
+// owner ended, it ends nothing, as AttachResource then commits nothing. A
+// nil owner ends nothing.
+func (t *Table) EndOwned(key string, owner *Call, code int, reason, by string) (Call, bool) {
+	if owner == nil {
+		return Call{}, false
+	}
+	return t.end(key, owner, code, reason, by)
+}
+
+// end is End, of the leg owner alone when owner is not nil.
+func (t *Table) end(key string, owner *Call, code int, reason, by string) (Call, bool) {
 	t.mu.Lock()
 	c, ok := t.live[key]
-	if !ok || c.done {
+	if !ok || c.done || owner != nil && c != owner {
 		t.mu.Unlock()
 		return Call{}, false
 	}

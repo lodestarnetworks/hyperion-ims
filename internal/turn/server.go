@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // Config configures a server.
@@ -38,14 +40,26 @@ type Config struct {
 	Secret string
 	// Users are fixed user names and passwords.
 	Users map[string]string
-	// AllowedPeers may be relayed to although private (the media relay's
-	// own addresses); other private, loopback and link-local addresses
-	// are refused so the server cannot reach into the network.
+	// AllowedPeers may be relayed to, on any port, although private;
+	// other private, loopback, link-local and special addresses are
+	// refused so the server cannot reach into the network.
 	AllowedPeers []netip.Prefix
 	// MaxAllocations in all and per user; MaxLifetime caps allocations.
 	MaxAllocations, MaxPerUser int
 	MaxLifetime                time.Duration
 	Log                        *slog.Logger
+	// PeerRanges may be relayed to although private or this node's own
+	// address, on their ports only (the media relay's and the
+	// application server's media). This node's addresses (Relay,
+	// Advertise, Own, its interfaces' and loopback) are refused on any
+	// other port, and DeniedPeers always (core networks, carriers' SBCs).
+	PeerRanges  []PeerRange
+	DeniedPeers []netip.Prefix
+	Own         []netip.Addr
+	// MaxPending caps TCP and TLS connections that hold no allocation
+	// yet, in all and per source address (per /64 for IPv6): 1024 and
+	// 32 unless set.
+	MaxPending, MaxPendingPerSource int
 }
 
 // Server is a running TURN server.
@@ -61,9 +75,19 @@ type Server struct {
 	perUser map[string]int
 	closed  atomic.Bool
 	done    chan struct{}
+	// Stream connections without an allocation, in all and by source,
+	// and how long they may wait.
+	pending     int
+	pendingFrom map[netip.Prefix]int
+	connectWait time.Duration
+
+	ownCfg map[netip.Addr]bool
+	ifMu   sync.Mutex
+	ifaces atomic.Pointer[addrSet]
 
 	Allocations atomic.Int64
 	Relayed     atomic.Uint64 // packets relayed both ways
+	Refused     atomic.Uint64 // stream connections over MaxPending
 }
 
 // client is how the server answers one client: over UDP or a stream.
@@ -132,7 +156,14 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	s := &Server{cfg: cfg, allocs: map[string]*allocation{}, ports: map[int]bool{}, perUser: map[string]int{}, done: make(chan struct{})}
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = 1024
+	}
+	if cfg.MaxPendingPerSource <= 0 {
+		cfg.MaxPendingPerSource = 32
+	}
+	s := &Server{cfg: cfg, allocs: map[string]*allocation{}, ports: map[int]bool{}, perUser: map[string]int{}, done: make(chan struct{}),
+		pendingFrom: map[netip.Prefix]int{}, connectWait: connectDeadline, ownCfg: ownAddrs(cfg)}
 	s.nonceKey = make([]byte, 32)
 	_, _ = rand.Read(s.nonceKey)
 	if cfg.Listen != "" {
@@ -191,7 +222,7 @@ func (s *Server) Close() {
 	}
 	s.mu.Unlock()
 	for _, a := range list {
-		s.release(a)
+		s.end(a)
 	}
 }
 
@@ -223,7 +254,8 @@ func (s *Server) serveUDP() {
 			continue
 		}
 		c := &client{addr: netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), local: local, proto: "udp", srv: s}
-		s.handle(c, append([]byte(nil), buf[:n]...))
+		msg := append([]byte(nil), buf[:n]...)
+		safe.Run(s.cfg.Log, "turn datagram", func() { s.handle(c, msg) })
 	}
 }
 
@@ -240,48 +272,135 @@ func (s *Server) accept(l net.Listener, proto string) {
 	}
 }
 
+// A stream connection without an allocation is a stranger's: it counts
+// against MaxPending, has connectDeadline for the TLS handshake and for
+// each message, and a message must fit in maxUnauthenticated bytes.
+const (
+	idleDeadline       = 15 * time.Minute
+	maxUnauthenticated = 4096
+	maxStreamMessage   = 20 + 0xFFFC // the longest STUN message
+)
+
+var connectDeadline = 10 * time.Second // a variable for tests
+
 // serveStream reads STUN messages and ChannelData from a TCP or TLS
-// connection; its allocation ends with it.
+// connection; its allocation ends with it, and it with its allocation.
 func (s *Server) serveStream(conn net.Conn, proto string) {
+	defer safe.Recover(s.cfg.Log, "turn connection")
 	defer conn.Close()
 	ra := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
 	la := conn.LocalAddr().(*net.TCPAddr).AddrPort()
 	c := &client{addr: netip.AddrPortFrom(ra.Addr().Unmap(), ra.Port()), local: la, proto: proto, stream: conn, wmu: &sync.Mutex{}, srv: s}
+	src := source(c.addr.Addr())
+	if !s.admit(src) {
+		s.Refused.Add(1)
+		return
+	}
+	pending := true
 	defer func() {
-		s.mu.Lock()
-		a := s.allocs[c.key()]
-		s.mu.Unlock()
-		if a != nil {
+		if pending {
+			s.settle(src)
+		}
+		if a := s.allocationOf(c); a != nil {
 			s.release(a)
 		}
 	}()
-	hdr := make([]byte, 4)
+	if tc, ok := conn.(*tls.Conn); ok {
+		_ = tc.SetDeadline(time.Now().Add(s.connectWait))
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+		_ = tc.SetDeadline(time.Time{})
+	}
+	buf := make([]byte, maxUnauthenticated)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Minute))
-		if _, err := io.ReadFull(conn, hdr); err != nil {
+		allocated := s.allocationOf(c) != nil
+		if allocated && pending {
+			s.settle(src)
+			pending = false
+			buf = make([]byte, maxStreamMessage)
+		}
+		if !allocated && !pending {
+			return // its allocation has ended
+		}
+		wait := s.connectWait
+		if allocated {
+			wait = idleDeadline
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wait))
+		msg, err := readStream(conn, buf, allocated)
+		if err != nil {
 			return
-		}
-		var n int
-		if hdr[0] >= 0x40 && hdr[0] <= 0x4F {
-			n = int(binary.BigEndian.Uint16(hdr[2:]))
-			if n%4 != 0 {
-				n += 4 - n%4
-			}
-		} else {
-			n = 16 + int(binary.BigEndian.Uint16(hdr[2:]))
-		}
-		if n > 65535 {
-			return
-		}
-		msg := make([]byte, 4+n)
-		copy(msg, hdr)
-		if _, err := io.ReadFull(conn, msg[4:]); err != nil {
-			return
-		}
-		if msg[0] >= 0x40 && msg[0] <= 0x4F {
-			msg = msg[:4+int(binary.BigEndian.Uint16(hdr[2:]))]
 		}
 		s.handle(c, msg)
+	}
+}
+
+// readStream reads one STUN message or, once the connection has an
+// allocation, one ChannelData message (padded to four bytes over a
+// stream: RFC 8656 §12.5) into buf. A STUN header is checked before its
+// body is read.
+func readStream(r io.Reader, buf []byte, allocated bool) ([]byte, error) {
+	if _, err := io.ReadFull(r, buf[:4]); err != nil {
+		return nil, err
+	}
+	if buf[0] >= 0x40 && buf[0] <= 0x4F {
+		if !allocated {
+			return nil, errSTUN // a channel needs an allocation
+		}
+		n := int(binary.BigEndian.Uint16(buf[2:]))
+		padded := (n + 3) &^ 3
+		if 4+padded > len(buf) {
+			return nil, errSTUN
+		}
+		if _, err := io.ReadFull(r, buf[4:4+padded]); err != nil {
+			return nil, err
+		}
+		return buf[:4+n], nil
+	}
+	if _, err := io.ReadFull(r, buf[4:20]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(buf[2:]))
+	if !isSTUN(buf[:20]) || n%4 != 0 || 20+n > len(buf) {
+		return nil, errSTUN
+	}
+	if _, err := io.ReadFull(r, buf[20:20+n]); err != nil {
+		return nil, err
+	}
+	return buf[:20+n], nil
+}
+
+// source groups a client with its neighbours: an IPv6 host usually has a
+// whole /64.
+func source(a netip.Addr) netip.Prefix {
+	if a.Is4() {
+		return netip.PrefixFrom(a, 32)
+	}
+	p, _ := a.Prefix(64)
+	return p
+}
+
+// admit counts a stream connection without an allocation, refusing one
+// over MaxPending in all or MaxPendingPerSource from its source.
+func (s *Server) admit(src netip.Prefix) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending >= s.cfg.MaxPending || s.pendingFrom[src] >= s.cfg.MaxPendingPerSource {
+		return false
+	}
+	s.pending++
+	s.pendingFrom[src]++
+	return true
+}
+
+// settle stops counting a connection that has an allocation or has ended.
+func (s *Server) settle(src netip.Prefix) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending--
+	if s.pendingFrom[src]--; s.pendingFrom[src] <= 0 {
+		delete(s.pendingFrom, src)
 	}
 }
 
@@ -539,6 +658,14 @@ func (s *Server) release(a *allocation) {
 	s.Allocations.Add(-1)
 }
 
+// end releases an allocation and closes the connection it came over.
+func (s *Server) end(a *allocation) {
+	s.release(a)
+	if a.c.stream != nil {
+		a.c.stream.Close()
+	}
+}
+
 func (s *Server) allocationOf(c *client) *allocation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -565,20 +692,6 @@ func (s *Server) refresh(c *client, m *message, key []byte) {
 	c.send(newMessage(mRefresh, cSuccess, m.txid).u32(aLifetime, uint32(d.Seconds())).finish(key))
 }
 
-// peerAllowed refuses private, loopback and link-local peers other than
-// the configured ones.
-func (s *Server) peerAllowed(a netip.Addr) bool {
-	a = a.Unmap()
-	for _, p := range s.cfg.AllowedPeers {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return !(a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || a.IsMulticast() ||
-		a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast() || netip.MustParsePrefix("100.64.0.0/10").Contains(a) ||
-		netip.MustParsePrefix("0.0.0.0/8").Contains(a))
-}
-
 func (s *Server) createPermission(c *client, m *message, key []byte) {
 	a := s.allocationOf(c)
 	if a == nil {
@@ -597,7 +710,7 @@ func (s *Server) createPermission(c *client, m *message, key []byte) {
 			c.send(newMessage(mCreatePermission, cError, m.txid).errorCode(400, "Bad Request").finish(key))
 			return
 		}
-		if !s.peerAllowed(ap.Addr()) {
+		if !s.permissionAllowed(ap.Addr()) {
 			c.send(newMessage(mCreatePermission, cError, m.txid).errorCode(403, "Forbidden").finish(key))
 			return
 		}
@@ -633,7 +746,7 @@ func (s *Server) channelBind(c *client, m *message, key []byte) {
 		return
 	}
 	peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
-	if !s.peerAllowed(peer.Addr()) {
+	if !s.peerAllowed(peer) {
 		fail(403, "Forbidden")
 		return
 	}
@@ -699,7 +812,7 @@ func (a *allocation) permitted(ip netip.Addr) bool {
 }
 
 func (a *allocation) toPeer(peer netip.AddrPort, data []byte) {
-	if !a.permitted(peer.Addr()) {
+	if !a.permitted(peer.Addr()) || !a.srv.peerAllowed(peer) {
 		return
 	}
 	if _, err := a.relay.WriteToUDPAddrPort(data, peer); err == nil {
@@ -710,6 +823,7 @@ func (a *allocation) toPeer(peer netip.AddrPort, data []byte) {
 // pump relays what peers send to the client, as ChannelData when the
 // peer has a channel, else as Data indications.
 func (a *allocation) pump() {
+	defer safe.Handle(a.srv.cfg.Log, "turn relay", func(any) { a.srv.end(a) })
 	buf := make([]byte, 65536)
 	for {
 		n, from, err := a.relay.ReadFromUDPAddrPort(buf)
@@ -720,7 +834,7 @@ func (a *allocation) pump() {
 			continue
 		}
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		if !a.permitted(from.Addr()) {
+		if !a.permitted(from.Addr()) || !a.srv.peerAllowed(from) {
 			continue
 		}
 		a.mu.Lock()
@@ -774,7 +888,7 @@ func (s *Server) sweep() {
 			}
 			s.mu.Unlock()
 			for _, a := range expired {
-				s.release(a)
+				s.end(a)
 			}
 		}
 	}
@@ -787,11 +901,12 @@ type Status struct {
 	Relay       string `json:"relay"`
 	Allocations int64  `json:"allocations"`
 	Relayed     uint64 `json:"relayed_packets"`
+	Refused     uint64 `json:"refused_connections,omitempty"`
 }
 
 // Status reports the server's state.
 func (s *Server) Status() Status {
-	st := Status{Allocations: s.Allocations.Load(), Relayed: s.Relayed.Load(), Relay: s.cfg.Relay.String(), TLSListen: s.TLSAddr()}
+	st := Status{Allocations: s.Allocations.Load(), Relayed: s.Relayed.Load(), Refused: s.Refused.Load(), Relay: s.cfg.Relay.String(), TLSListen: s.TLSAddr()}
 	if s.udp != nil {
 		st.Listen = s.udp.LocalAddr().String()
 	}

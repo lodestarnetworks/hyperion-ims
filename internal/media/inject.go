@@ -21,6 +21,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media/codec"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -42,6 +43,18 @@ var ringbackWait = 500 * time.Millisecond
 // silence and comfort noise sit far below, a ringback tone far above.
 const audibleRMS = 250
 
+// The clocks that pace generated audio: genAfter ends the wait before it
+// plays (ringback's), genTicker gives each packet's turn. startGen hands
+// each generator the ones set when it starts; tests replace them to end
+// the wait and give each turn themselves.
+var (
+	genAfter  = time.After
+	genTicker = func(d time.Duration) (<-chan time.Time, func()) {
+		t := time.NewTicker(d)
+		return t.C, t.Stop
+	}
+)
+
 type generator struct {
 	st      *stream
 	side    int // the party hearing the audio
@@ -50,6 +63,8 @@ type generator struct {
 	once    sync.Once
 	playing atomic.Bool
 	ended   atomic.Bool
+	after   func(time.Duration) <-chan time.Time
+	ticker  func(time.Duration) (<-chan time.Time, func())
 
 	mu       sync.Mutex
 	decoders map[uint8]codec.Codec
@@ -87,14 +102,16 @@ func (st *stream) startGen(side, kind int, src mrf.Source, wait time.Duration) {
 		}
 		cur.halt()
 	}
-	g := &generator{st: st, side: side, kind: kind, stop: make(chan struct{}), decoders: map[uint8]codec.Codec{}}
+	g := &generator{st: st, side: side, kind: kind, stop: make(chan struct{}), decoders: map[uint8]codec.Codec{},
+		after: genAfter, ticker: genTicker}
 	// With nothing to wait for the other party's audio is held back from
 	// this moment, not from whenever the generator's goroutine first
 	// runs: a packet could slip through in between.
 	g.playing.Store(wait <= 0)
 	st.gen[side].Store(g)
 	st.kernelSync() // the relay plays to the party: packets come back to it
-	go g.run(src, *f, wait)
+	format := *f
+	safe.Go(nil, "relay audio", func() { g.run(src, format, wait) })
 }
 
 // stopGen ends the generator playing to a party (of the kind given, or
@@ -134,7 +151,7 @@ func (g *generator) run(src mrf.Source, f sdp.Codec, wait time.Duration) {
 		select {
 		case <-g.stop:
 			return
-		case <-time.After(wait):
+		case <-g.after(wait):
 		}
 	}
 	g.playing.Store(true)
@@ -150,13 +167,13 @@ func (g *generator) run(src mrf.Source, f sdp.Codec, wait time.Duration) {
 	marker := true
 	var scratch []byte
 	pkt := make([]byte, 0, 1500)
-	t := time.NewTicker(20 * time.Millisecond)
-	defer t.Stop()
+	tick, stopTicks := g.ticker(20 * time.Millisecond)
+	defer stopTicks()
 	for {
 		select {
 		case <-g.stop:
 			return
-		case <-t.C:
+		case <-tick:
 		}
 		got := src.Read(pcm, rate)
 		clear(pcm[got:])

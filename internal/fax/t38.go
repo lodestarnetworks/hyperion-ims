@@ -129,7 +129,21 @@ type udptl struct {
 	redundancy  int
 	maxDatagram int
 	rxNext      int // -1 before the first packet
+	// A run of packets that jump away from rxNext: how many have come in
+	// a row, the first, and the number the next must have to extend it.
+	jumps               int
+	jumpFirst, jumpNext uint16
 }
+
+// A packet seqWindow or more from the expected sequence number is a jump:
+// its sender started its numbering again or lost a long run of packets,
+// or it is not the peer's at all. The stream follows a jump only once
+// resyncAfter packets have come in a row, each following the last, so a
+// stray or forged datagram cannot move it.
+const (
+	seqWindow   = 64
+	resyncAfter = 3
+)
 
 type ifpPacket struct {
 	seq  uint16
@@ -246,14 +260,28 @@ func (u *udptl) unpack(p []byte) ([]ifpPacket, error) {
 	var out []ifpPacket
 	if u.rxNext >= 0 {
 		gap := int(int16(seq - uint16(u.rxNext)))
-		if gap < 0 {
-			return nil, nil
+		switch {
+		case gap < 0 && gap > -seqWindow:
+			return nil, nil // late, or a duplicate
+		case gap < 0 || gap >= seqWindow:
+			if u.jumps > 0 && seq == u.jumpNext {
+				u.jumps++
+			} else {
+				u.jumps, u.jumpFirst = 1, seq
+			}
+			u.jumpNext = seq + 1
+			if u.jumps < resyncAfter {
+				return nil, nil
+			}
+			// Follow the new numbering from the run's first packet,
+			// recovering those before this one from its redundancy.
+			u.rxNext = int(u.jumpFirst)
 		}
-		if gap > 0 && gap < 64 {
-			for s := uint16(u.rxNext); s != seq; s++ {
-				if idx := int(seq-s) - 1; idx < len(secondary) {
-					out = append(out, ifpPacket{seq: s, data: append([]byte(nil), secondary[idx]...)})
-				}
+		u.jumps = 0
+		// Fewer than seqWindow packets are missing here.
+		for s := uint16(u.rxNext); s != seq; s++ {
+			if idx := int(seq-s) - 1; idx < len(secondary) {
+				out = append(out, ifpPacket{seq: s, data: append([]byte(nil), secondary[idx]...)})
 			}
 		}
 	}

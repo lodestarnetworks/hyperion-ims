@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -44,6 +45,15 @@ func (t *TAS) CallOut(ctx context.Context, o callOut) string {
 	}
 	leg := t.newDialog("call")
 	leg.ep = ep
+	// A panic before the application takes the call over ends the call
+	// and closes its endpoint on its way out (releaseLeg); the job that
+	// placed the call logs and counts it.
+	answered, handed := false, false
+	defer func() {
+		if !handed {
+			t.releaseLeg("tas call out", leg, answered, ep)
+		}
+	}()
 	leg.term = true
 	leg.callID = sip.NewCallID(t.Node.DefaultListener().Host())
 	t.ownLegs.Store(leg.callID, struct{}{})
@@ -76,6 +86,7 @@ func (t *TAS) CallOut(ctx context.Context, o callOut) string {
 		}
 		return "failed"
 	}
+	answered = true
 	if err := ep.Accept(leg.answer); err != nil {
 		leg.hangup(`SIP;cause=488;text="Not Acceptable Here"`)
 		return "failed"
@@ -99,22 +110,25 @@ func (t *TAS) CallOut(ctx context.Context, o callOut) string {
 		t.Calls.End(c.key, 200, "", who)
 	})
 	t.Emit("tas.app", "tas", s.key, "Call placed by "+o.App+" was answered", nil)
-	go func() {
-		defer func() {
-			if p := recover(); p != nil {
-				t.Log.Error("TAS application panic", "app", o.App, "panic", p)
-			}
-			c.Hangup()
-		}()
+	// The application runs on its own. A panic in it ends this call only:
+	// logged with its stack and counted (safe), and logged as the
+	// application's; the call is hung up all the same, and a panic there
+	// is contained as well.
+	safe.Go(t.Log, "TAS call out "+o.App, func() {
+		defer c.Hangup()
+		defer safe.Handle(t.Log, "TAS application "+o.App, func(p any) {
+			t.Log.Error("TAS application panic", "app", o.App, "panic", p)
+		})
 		if o.Run != nil {
 			o.Run(c)
 		}
-	}()
+	})
+	handed = true
 	return "answered"
 }
 
 // runScriptOn runs a script on a call that is already up.
-func (t *TAS) runScriptOn(c *Call, name string, command []string, extra map[string]string, set map[string]string) {
+func (t *TAS) runScriptOn(c *Call, name string, line scriptLine, command []string, extra map[string]string, set map[string]string) {
 	facts := t.scriptFacts(nil, c.Served, c.Dialled, nil)
 	facts["caller"], facts["caller_plus"] = strings.TrimPrefix(c.callerKey, "+"), c.callerKey
 	facts["kind"], facts["access"] = c.kind, c.access
@@ -123,7 +137,7 @@ func (t *TAS) runScriptOn(c *Call, name string, command []string, extra map[stri
 	for k, v := range set {
 		vars[k] = v
 	}
-	sc, err := t.startScript(name, command, vars)
+	sc, err := t.startScript(name, line, command, vars)
 	if err != nil {
 		t.Log.Warn("call script did not start", "script", name, "err", err)
 		return
@@ -201,15 +215,18 @@ func (t *TAS) startEventSocket() {
 	}
 	t.eventLn = ln
 	t.Log.Info("event socket stand-in listening", "addr", ln.Addr().String())
-	go func() {
+	// Each connection is served on a goroutine of its own: a panic serving
+	// one ends that connection only (closed by its deferred Close), logged
+	// and counted, and the loop goes on taking the next.
+	safe.Go(t.Log, "tas event socket", func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go t.eventSocketConn(conn)
+			safe.Go(t.Log, "tas event socket connection", func() { t.eventSocketConn(conn) })
 		}
-	}()
+	})
 }
 
 func (t *TAS) eventSocketConn(conn net.Conn) {
@@ -274,7 +291,7 @@ func (t *TAS) eventSocketConn(conn net.Conn) {
 			body(t.eventSocketAPI(rest, true))
 		case verb == "bgapi":
 			id := newUUID()
-			go t.eventSocketAPI(rest, false)
+			safe.Go(t.Log, "tas event socket job", func() { t.eventSocketAPI(rest, false) })
 			fmt.Fprintf(conn, "Content-Type: command/reply\nReply-Text: +OK Job-UUID: %s\nJob-UUID: %s\n\n", id, id)
 		case verb == "event" || verb == "noevents" || verb == "nixevent" || verb == "filter" || verb == "linger" || verb == "nolinger":
 			reply("+OK")
@@ -297,7 +314,7 @@ func (t *TAS) eventSocketAPI(cmd string, wait bool) string {
 		}
 		es := t.Cfg().TAS.Scripts.EventSocket
 		o.App = name
-		o.Run = func(c *Call) { t.runScriptOn(c, name, command, es.Vars, set) }
+		o.Run = func(c *Call) { t.runScriptOn(c, name, eventSocketLine, command, es.Vars, set) }
 		ctx, cancel := context.WithTimeout(context.Background(), o.Timeout+5*time.Second)
 		defer cancel()
 		status := t.CallOut(ctx, o)

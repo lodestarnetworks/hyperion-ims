@@ -118,6 +118,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 	// Codec libraries are looked for (once) where the configuration says
 	// (an empty list keeps directories set before, such as by tests).
 	codec.SetAMRWBRate(cfg.Media.Builtin.AMRWBRate)
+	configureMRF(cfg)
 	if len(cfg.Media.Builtin.CodecDirs) > 0 {
 		codec.SetLibraryDirs(cfg.Media.Builtin.CodecDirs)
 	}
@@ -309,10 +310,11 @@ func wants(p config.DiameterPeer, apps []string) bool {
 
 func diaSignature(cfg *config.Config, id config.DiameterIdentity, apps []string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%s|%s|%s|%s", id.OriginHost, id.OriginRealm, id.Listen, cfg.Diameter.WatchdogInterval, cfg.Diameter.RequestTimeout)
+	fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%v", id.OriginHost, id.OriginRealm, id.Listen, cfg.Diameter.WatchdogInterval, cfg.Diameter.RequestTimeout,
+		cfg.Diameter.AllowUnknownPeers)
 	for _, p := range cfg.Diameter.Peers {
 		if wants(p, apps) {
-			fmt.Fprintf(&b, "|%s,%s,%s,%s,%v", p.Host, p.Realm, p.Address, p.Transport, p.Applications)
+			fmt.Fprintf(&b, "|%s,%s,%s,%s,%v,%v", p.Host, p.Realm, p.Address, p.Transport, p.Applications, p.Sources)
 		}
 	}
 	return b.String()
@@ -332,7 +334,7 @@ func (a *App) diameterNode(fn string, cfg *config.Config, id config.DiameterIden
 			tr = "tcp"
 		}
 		peers = append(peers, d.PeerConfig{Host: p.Host, Realm: p.Realm, Address: p.Address, Transport: tr, Connect: p.Address != "",
-			Apps: peerApps(p)})
+			Apps: peerApps(p), Sources: peerSources(p)})
 		if p.Realm != "" {
 			routes[strings.ToLower(p.Realm)] = append(routes[strings.ToLower(p.Realm)], p.Host)
 		}
@@ -352,7 +354,7 @@ func (a *App) diameterNode(fn string, cfg *config.Config, id config.DiameterIden
 	}
 	n := d.NewNode(d.Config{OriginHost: id.OriginHost, OriginRealm: id.OriginRealm, ProductName: "Hyperion IMS",
 		VendorID: d.Vendor3GPP, WatchdogInterval: cfg.Diameter.WatchdogInterval.Duration, RequestTimeout: cfg.Diameter.RequestTimeout.Duration,
-		AllowUnknownPeers: true, Peers: peers, Routes: rts, Logger: a.Log.With("function", fn),
+		AllowUnknownPeers: cfg.Diameter.AllowUnknownPeers, Peers: peers, Routes: rts, Logger: a.Log.With("function", fn),
 		ServesRealm: func(string) bool { return true }})
 	n.SetHooks(d.Hooks{OnPeerState: func(p *d.Peer) {
 		a.Env.Emit("diameter.peer", fn, p.Host(), "Diameter peer "+p.Host()+" is "+p.State().String(), nil)
@@ -494,6 +496,7 @@ func (a *App) Apply(cfg *config.Config) ([]string, error) {
 	}
 	a.ReloadCertificates()
 	codec.SetAMRWBRate(cfg.Media.Builtin.AMRWBRate)
+	configureMRF(cfg)
 	var notes []string
 	old := a.Env.Cfg()
 	if old.PCSCF.Enabled != cfg.PCSCF.Enabled || old.ICSCF.Enabled != cfg.ICSCF.Enabled || old.SCSCF.Enabled != cfg.SCSCF.Enabled {
@@ -532,6 +535,7 @@ func (a *App) apply(cfg *config.Config, first bool) error {
 	defer a.mu.Unlock()
 	a.Env.SetConfig(cfg)
 	a.applyGuard(cfg)
+	a.applyTransport(cfg)
 	a.TL.SetTimers(txn.Timers{T1: cfg.Timers.T1.Duration, T2: cfg.Timers.T2.Duration, T4: cfg.Timers.T4.Duration, NoResponse: cfg.Timers.NoResponse.Duration,
 		Linger: cfg.Timers.Linger.Duration})
 	if cfg.Trace.Enabled {
@@ -555,6 +559,7 @@ func (a *App) apply(cfg *config.Config, first bool) error {
 	}
 	a.Res.SetHosts(a.hosts(cfg))
 	a.reconcileMedia(cfg)
+	a.reconcileMediaPolicy(cfg)
 	a.reconcileTURN(cfg)
 	if !first {
 		a.reconcileDiameter(cfg)
@@ -617,6 +622,8 @@ func (a *App) reconcileDiameter(cfg *config.Config) {
 			a.P.SetDiameter(n)
 			reinstallPCSCF(a.P, n)
 		}
+		// The new node listens on the addresses the old one holds.
+		oldNode.CloseListeners()
 		a.startDiameter(f.name, cfg, f.id, n)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -798,7 +805,11 @@ func (a *App) reconcileListeners(cfg *config.Config) error {
 		handler := node.Handler()
 		if strings.HasPrefix(name, "pcscf-ipsec-") {
 			next := handler
-			handler = func(m *sip.Message) { a.P.ObserveProtected(m); next(m) }
+			handler = func(m *sip.Message) {
+				if a.P.AcceptProtected(m) {
+					next(m)
+				}
+			}
 		}
 		if fn == "accounts" && a.S != nil {
 			retail, carrier := handler, a.S.Node.Handler()
@@ -810,6 +821,7 @@ func (a *App) reconcileListeners(cfg *config.Config) error {
 				retail(m)
 			}
 		}
+		handler = a.answerProbes(name, handler)
 		l, err := a.TM.Listen(tcfg, handler)
 		if err != nil {
 			a.Log.Error("listener failed", "listener", name, "err", err)
@@ -1229,5 +1241,6 @@ func (a *App) utBackend() tas.UtBackend {
 			}
 			return a.S.Reg.ByIMPI(impi)
 		},
+		Resync: a.utResync,
 	}
 }

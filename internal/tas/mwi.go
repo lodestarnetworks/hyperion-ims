@@ -2,6 +2,7 @@ package tas
 
 import (
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -68,21 +70,36 @@ func (m *mwiTable) count() int {
 	return n
 }
 
-func (m *mwiTable) sweep(now time.Time) {
+// sweep removes the subscriptions not refreshed in time, each on its own:
+// a panic over one, checking it (a subscription with no proper record) or
+// removing it (in its dialog's end), is logged and counted, and the
+// others are still swept. One whose check fails is dropped from the
+// table, as it would fail every round. The table's lock is released by
+// defer.
+func (m *mwiTable) sweep(now time.Time, log *slog.Logger) {
 	var gone []*mwiSub
-	m.mu.Lock()
-	for _, subs := range m.subs {
-		for _, s := range subs {
-			s.mu.Lock()
-			if now.After(s.expires) {
-				gone = append(gone, s)
+	func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for key, subs := range m.subs {
+			for id, s := range subs {
+				if !safe.Run(log, "tas message waiting sweep", func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if now.After(s.expires) {
+						gone = append(gone, s)
+					}
+				}) {
+					delete(subs, id)
+					if len(subs) == 0 {
+						delete(m.subs, key)
+					}
+				}
 			}
-			s.mu.Unlock()
 		}
-	}
-	m.mu.Unlock()
+	}()
 	for _, s := range gone {
-		m.remove(s)
+		safe.Run(log, "tas message waiting sweep", func() { m.remove(s) })
 	}
 }
 
@@ -125,14 +142,14 @@ func (t *TAS) subscribe(r *proxy.Request) {
 	resp.Add(sip.HdrExpires, strconv.Itoa(exp))
 	r.Send(resp)
 	if exp == 0 {
-		go func() {
+		safe.Go(t.Log, "tas message waiting end", func() {
+			defer d.end("tas") // also when the NOTIFY fails
 			t.notify(sub, "terminated;reason=timeout")
-			d.end("tas")
-		}()
+		})
 		return
 	}
 	t.mwi.add(sub)
-	go t.notify(sub, "")
+	safe.Go(t.Log, "tas message waiting notify", func() { t.notify(sub, "") })
 }
 
 // refresh handles a re-SUBSCRIBE (Expires 0 ends the subscription).
@@ -143,16 +160,16 @@ func (t *TAS) refresh(r *proxy.Request, sub *mwiSub) {
 	resp.Add(sip.HdrExpires, strconv.Itoa(exp))
 	r.Send(resp)
 	if exp == 0 {
-		go func() {
+		safe.Go(t.Log, "tas message waiting end", func() {
+			defer t.mwi.remove(sub) // also when the NOTIFY fails
 			t.notify(sub, "terminated;reason=timeout")
-			t.mwi.remove(sub)
-		}()
+		})
 		return
 	}
 	sub.mu.Lock()
 	sub.expires = time.Now().Add(time.Duration(exp) * time.Second)
 	sub.mu.Unlock()
-	go t.notify(sub, "")
+	safe.Go(t.Log, "tas message waiting notify", func() { t.notify(sub, "") })
 }
 
 // MessageSummary is the RFC 3842 body for a mailbox.
@@ -175,21 +192,22 @@ func (t *TAS) notify(sub *mwiSub, state string) {
 		}
 		state = "active;expires=" + strconv.Itoa(left)
 	}
-	newMsgs, old := t.Boxes.Counts(sub.key)
-	body := MessageSummary(sub.account, newMsgs, old)
-	if t.faxEnabled() {
-		// Received faxes are the fax-message class (RFC 3842).
-		if nf, of := t.Faxes.Counts(sub.key); nf+of > 0 {
-			if nf > 0 && newMsgs == 0 {
-				body = strings.Replace(body, "Messages-Waiting: no", "Messages-Waiting: yes", 1)
+	m := sub.d.orderedRequest(sip.MethodNotify, func() (string, []byte) {
+		newMsgs, old := t.Boxes.Counts(sub.key)
+		body := MessageSummary(sub.account, newMsgs, old)
+		if t.faxEnabled() {
+			// Received faxes are the fax-message class (RFC 3842).
+			if nf, of := t.Faxes.Counts(sub.key); nf+of > 0 {
+				if nf > 0 && newMsgs == 0 {
+					body = strings.Replace(body, "Messages-Waiting: no", "Messages-Waiting: yes", 1)
+				}
+				body += fmt.Sprintf("Fax-Message: %d/%d\r\n", nf, of)
 			}
-			body += fmt.Sprintf("Fax-Message: %d/%d\r\n", nf, of)
 		}
-	}
-	m := sub.d.request(sip.MethodNotify)
+		return "application/simple-message-summary", []byte(body)
+	})
 	m.Add(sip.HdrEvent, "message-summary")
 	m.Add(sip.HdrSubscriptionState, state)
-	m.SetBody("application/simple-message-summary", []byte(body))
 	resp, err := sub.d.send(m, 10*time.Second)
 	switch {
 	case err != nil:
@@ -205,6 +223,6 @@ func (t *TAS) notifyMWI(key string) {
 		return
 	}
 	for _, s := range t.mwi.of(key) {
-		go t.notify(s, "")
+		safe.Go(t.Log, "tas message waiting notify", func() { t.notify(s, "") })
 	}
 }

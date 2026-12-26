@@ -2,11 +2,17 @@
 // handler's stack grows to several kilobytes; reusing warm goroutines avoids
 // growing (copying) a fresh stack for every SIP transaction. When no worker
 // is idle a new one is started, so blocking handlers never starve the pool.
+//
+// A task that panics ends there: the panic is logged and counted (see
+// package safe), and the worker goes on to the next task. Tasks handle
+// network input, and one bad message must not end the process.
 package gopool
 
 import (
 	"sync/atomic"
 	"time"
+
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // Pool is a goroutine pool.
@@ -36,7 +42,7 @@ func (p *Pool) Go(f func()) {
 }
 
 func (p *Pool) worker(f func()) {
-	f()
+	run(f)
 	if p.max > 0 && p.workers.Add(1) > p.max {
 		p.workers.Add(-1)
 		return
@@ -47,7 +53,7 @@ func (p *Pool) worker(f func()) {
 	for {
 		select {
 		case f = <-p.tasks:
-			f()
+			run(f)
 			if !t.Stop() {
 				select {
 				case <-t.C:
@@ -59,6 +65,12 @@ func (p *Pool) worker(f func()) {
 			return
 		}
 	}
+}
+
+// run runs one task, containing a panic in it.
+func run(f func()) {
+	defer safe.Recover(nil, "pooled task")
+	f()
 }
 
 // Workers returns the number of pooled goroutines.

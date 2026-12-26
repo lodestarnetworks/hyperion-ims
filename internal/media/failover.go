@@ -51,8 +51,10 @@ type StreamSnapshot struct {
 	Clock     map[uint8]int       `json:"clock,omitempty"`
 	Formats   map[uint8]sdp.Codec `json:"formats,omitempty"`
 	SendFmt   [2]*sdp.Codec       `json:"send_fmt"`
-	Xcode     [2]*XcodeSpec       `json:"xcode"` // translations of each party's media
-	SRTP      [2]*SRTPState       `json:"srtp"`  // SRTP with each party
+	Xcode     [2]*XcodeSpec       `json:"xcode"`             // translations of each party's media
+	SRTP      [2]*SRTPState       `json:"srtp"`              // SRTP with each party
+	UDPTL     bool                `json:"udptl,omitempty"`   // T.38 fax: packets have no header to check
+	FaxTLS    bool                `json:"fax_tls,omitempty"` // the fax's UDPTL is carried in DTLS (RFC 7345)
 }
 
 // SRTPState is the SDES SRTP the relay terminates with a party.
@@ -164,7 +166,7 @@ func (r *Relay) Snapshot(key string) (Snapshot, bool) {
 		Transcode: sess.transcode, CallerCodecs: sess.callerCodecs, CalleeCodecs: sess.calleeCodecs, SRTP: sess.srtp, Hold: sess.hold, Ringback: sess.ringback,
 		Takes: sess.takes, Bridged: sess.bridged, Answered: sess.answered, Held: sess.held}
 	for i, st := range sess.streams {
-		ss := StreamSnapshot{Audio: st.audio, Ports: [2]int{st.a[0].port, st.b[0].port}}
+		ss := StreamSnapshot{Audio: st.audio, Ports: [2]int{st.a[0].port, st.b[0].port}, UDPTL: st.udptl.Load(), FaxTLS: st.faxTLS.Load()}
 		if st.line != i {
 			ss.MediaLine = st.line + 1
 		}
@@ -264,6 +266,9 @@ func (s *session) sameLayout(snap Snapshot) bool {
 
 // apply brings a stream to a snapshot's state.
 func (st *stream) apply(ss StreamSnapshot) error {
+	// A copy follows the line to fax and back.
+	st.udptl.Store(ss.UDPTL)
+	st.faxTLS.Store(ss.UDPTL && ss.FaxTLS)
 	for side := 0; side < 2; side++ {
 		for sock := 0; sock < 2; sock++ {
 			l := st.leg(side, sock)
@@ -274,8 +279,16 @@ func (st *stream) apply(ss StreamSnapshot) error {
 			if err != nil {
 				return err
 			}
-			l.peer.Store(&ap)
-			l.latch.Store(ss.Latched[side][sock])
+			if _, ok := st.sess.relay.destination(st.iface(side), ap); ok && ss.Latched[side][sock] {
+				// Learnt from its packets on the node the copy came
+				// from, and still where this relay sends media.
+				l.peer.Store(&ap)
+				l.latch.Store(true)
+			} else {
+				// The party's address from its SDP: learnt as on the
+				// node the copy came from.
+				st.sess.relay.expect(st.iface(side), l, ap, netip.Addr{})
+			}
 		}
 		if ss.SendFmt[side] != nil {
 			f := *ss.SendFmt[side]

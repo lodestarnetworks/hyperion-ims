@@ -13,6 +13,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -27,12 +28,30 @@ import (
 // participants with the conference event package (RFC 4575).
 
 type participant struct {
-	d     *dialog
-	uri   string
+	d   *dialog
+	uri string // as the conference state shows it (anonymous when withheld)
+	// key is the party's subscriber key: the asserted identity of a party
+	// that called in, the number called for one invited. It decides what
+	// the party may ask of the focus.
+	key   string
 	ep    *mrf.Endpoint
 	join  time.Time
 	video *mrf.VideoSide // in the video mixer (conference.mu)
 }
+
+// anonymousURI shows a party that withheld its identity (RFC 3323 §4.1.1.3).
+const anonymousURI = "sip:anonymous@anonymous.invalid"
+
+// confSub is a subscription to a conference's state.
+type confSub struct {
+	d       *dialog
+	key     string    // the subscriber's key
+	expires time.Time // conference.mu
+}
+
+// confSubsEach is how many subscriptions to a conference's state one
+// subscriber may hold; a new one replaces the oldest.
+const confSubsEach = 2
 
 type conference struct {
 	t       *TAS
@@ -44,7 +63,8 @@ type conference struct {
 	vmix    *mrf.VideoMixer // made with the first party with video
 	mu      sync.Mutex
 	parts   []*participant
-	subs    []*dialog
+	joining int // parties being added, counted against the maximum
+	subs    []*confSub
 	version int
 	ended   bool
 }
@@ -107,7 +127,7 @@ func (t *TAS) createConference(r *proxy.Request, s served) {
 	d := t.uasDialog(r, "conf")
 	d.ep = ep
 	d.contact = "<" + c.uri + ">;isfocus"
-	c.creator = &participant{d: d, uri: s.uri, ep: ep, join: time.Now()}
+	c.creator = &participant{d: d, uri: s.uri, key: s.key, ep: ep, join: time.Now()}
 	t.confs.Store(c.id, c)
 	t.track(d)
 	c.join(c.creator)
@@ -116,7 +136,7 @@ func (t *TAS) createConference(r *proxy.Request, s served) {
 	// Parties listed in the INVITE (RFC 5366) are invited straight away.
 	if list := bodyParts(r.In)["application/resource-lists+xml"]; list != nil {
 		for _, uri := range resourceList(list) {
-			go c.invite(uri, "", nil)
+			safe.Go(t.Log, "tas conference invite", func() { c.invite(uri, "", nil) })
 		}
 	}
 }
@@ -213,19 +233,106 @@ func (c *conference) leave(p *participant) {
 		vm.Remove(pv)
 	}
 	if !end {
+		c.endSubsOf(p.key)
 		c.changed()
 		return
 	}
 	for _, x := range rest {
-		go x.d.hangup("")
+		d := x.d
+		safe.Go(c.t.Log, "tas conference hang-up", func() { d.hangup("") })
 	}
 	c.mixer.Close()
 	if vm != nil {
 		vm.Close()
 	}
 	c.t.confs.Delete(c.id)
-	c.notifyAll("terminated;reason=noresource")
+	// The subscriptions end with the conference (RFC 6665 §4.2.2).
+	c.mu.Lock()
+	subs := c.subs
+	c.subs = nil
+	c.mu.Unlock()
+	for _, sub := range subs {
+		safe.Go(c.t.Log, "tas conference terminate", func() { c.terminate(sub, "noresource") })
+	}
 	c.t.Emit("tas.conference", "tas", c.owner.key, "Conference ended", nil)
+}
+
+// endSubsOf ends the subscriptions of a party that left, unless it is
+// still in the conference on another call or owns it.
+func (c *conference) endSubsOf(key string) {
+	if key == "" || key == c.owner.key {
+		return
+	}
+	c.mu.Lock()
+	for _, p := range c.parts {
+		if p.key == key {
+			c.mu.Unlock()
+			return
+		}
+	}
+	var gone []*confSub
+	keep := c.subs[:0]
+	for _, sub := range c.subs {
+		if sub.key == key {
+			gone = append(gone, sub)
+		} else {
+			keep = append(keep, sub)
+		}
+	}
+	c.subs = keep
+	c.mu.Unlock()
+	for _, sub := range gone {
+		safe.Go(c.t.Log, "tas conference terminate", func() { c.terminate(sub, "noresource") })
+	}
+}
+
+// terminate sends a subscription's last NOTIFY, then ends its dialog,
+// also when the NOTIFY fails.
+func (c *conference) terminate(sub *confSub, reason string) {
+	defer sub.d.end("tas")
+	if !sub.d.done() {
+		c.notify(sub.d, "terminated;reason="+reason)
+	}
+}
+
+// sweepSubs ends the subscriptions that were not refreshed in time, each
+// checked on its own: a panic over one (a subscription with no proper
+// record) is logged and counted, and that one is dropped, as it would
+// fail every round; the others are still swept. The list kept is a new
+// one, put in place once every subscription is checked, and the
+// conference's lock is released by defer.
+func (c *conference) sweepSubs(now time.Time) {
+	var gone []*confSub
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		keep := make([]*confSub, 0, len(c.subs))
+		for _, sub := range c.subs {
+			expired := false
+			if !safe.Run(c.t.Log, "tas conference sweep", func() { expired = now.After(sub.expires) || sub.d.done() }) {
+				continue
+			}
+			if expired {
+				gone = append(gone, sub)
+			} else {
+				keep = append(keep, sub)
+			}
+		}
+		c.subs = keep
+	}()
+	for _, sub := range gone {
+		safe.Go(c.t.Log, "tas conference terminate", func() { c.terminate(sub, "timeout") })
+	}
+}
+
+// sweepConferences ends expired conference subscriptions, conference by
+// conference: a panic over one is logged and counted, and the others are
+// still swept.
+func (t *TAS) sweepConferences(now time.Time) {
+	t.confs.Range(func(_, v any) bool {
+		safe.Run(t.Log, "tas conference sweep", func() { v.(*conference).sweepSubs(now) })
+		return true
+	})
 }
 
 // request handles requests addressed to the focus.
@@ -269,10 +376,11 @@ func (c *conference) dialIn(r *proxy.Request) {
 		r.Reply(488, "Not Acceptable Here", nil)
 		return
 	}
-	if len(c.parts) >= t.Cfg().TAS.ConferenceMax {
+	if !c.reserve() {
 		r.Reply(486, "Busy Here (conference full)", nil)
 		return
 	}
+	defer c.unreserve()
 	ep, err := srv.NewEndpoint()
 	if err != nil {
 		r.Reply(503, "Service Unavailable", nil)
@@ -289,12 +397,44 @@ func (c *conference) dialIn(r *proxy.Request) {
 	d.ep = ep
 	d.contact = "<" + c.uri + ">;isfocus"
 	t.track(d)
-	c.join(&participant{d: d, uri: callerURI(r.In), ep: ep, join: time.Now()})
+	caller, shown := callerURI(r.In), callerURI(r.In)
+	if withheld(r.In) {
+		// The other parties see an anonymous party (TS 24.605 §4.5.2.5,
+		// TS 24.607): the conference state never shows a withheld identity.
+		shown = anonymousURI
+	}
+	c.join(&participant{d: d, uri: shown, key: t.Key(caller), ep: ep, join: time.Now()})
 	t.answer(r, d, answer)
+}
+
+// reserve takes a place for a party being added, false when the
+// conference is full or over; unreserve gives it back once the party has
+// joined or failed to.
+func (c *conference) reserve() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ended || len(c.parts)+c.joining >= c.t.Cfg().TAS.ConferenceMax {
+		return false
+	}
+	c.joining++
+	return true
+}
+
+func (c *conference) unreserve() {
+	c.mu.Lock()
+	c.joining--
+	c.mu.Unlock()
 }
 
 // refer invites the party a REFER names (TS 24.605 §4.5.2.3).
 func (c *conference) refer(r *proxy.Request, p *participant) {
+	// The focus calls the party as the owner's originating call, so only
+	// the owner adds parties (TS 24.605 §4.5.2.3): from the call that made
+	// the conference or another of the owner's own calls into it.
+	if p != c.creator && (p.key == "" || p.key != c.owner.key) {
+		r.Reply(403, "Forbidden (only the conference owner adds parties)", nil)
+		return
+	}
 	target, hdrs, method, err := parseReferTo(r.In.Get(sip.HdrReferTo))
 	if err != nil {
 		r.Reply(400, "Bad Refer-To", nil)
@@ -312,17 +452,20 @@ func (c *conference) refer(r *proxy.Request, p *participant) {
 	resp.Add(sip.HdrContact, p.d.contact)
 	r.Send(resp)
 	extra = append(extra, sip.Header{Name: sip.HdrReferredBy, Value: "<" + p.uri + ">"})
-	go c.invite(target, p.uri, func(status string) {
-		n := p.d.request(sip.MethodNotify)
-		n.Add(sip.HdrEvent, "refer")
-		state := "active;expires=60"
-		if !strings.Contains(status, " 1") {
-			state = "terminated;reason=noresource"
-		}
-		n.Add(sip.HdrSubscriptionState, state)
-		n.SetBody("message/sipfrag;version=2.0", []byte(status+"\r\n"))
-		_, _ = p.d.send(n, 8*time.Second)
-	}, extra...)
+	referrer := p.uri
+	safe.Go(c.t.Log, "tas conference invite", func() {
+		c.invite(target, referrer, func(status string) {
+			n := p.d.request(sip.MethodNotify)
+			n.Add(sip.HdrEvent, "refer")
+			state := "active;expires=60"
+			if !strings.Contains(status, " 1") {
+				state = "terminated;reason=noresource"
+			}
+			n.Add(sip.HdrSubscriptionState, state)
+			n.SetBody("message/sipfrag;version=2.0", []byte(status+"\r\n"))
+			_, _ = p.d.send(n, 8*time.Second)
+		}, extra...)
+	})
 }
 
 // invite calls a party into the conference; progress gets sipfrag status
@@ -333,6 +476,11 @@ func (c *conference) invite(target, referrer string, progress func(status string
 		progress = func(string) {}
 	}
 	progress("SIP/2.0 100 Trying")
+	if !c.reserve() {
+		progress("SIP/2.0 486 Busy Here")
+		return
+	}
+	defer c.unreserve()
 	srv := t.Media()
 	if srv == nil {
 		progress("SIP/2.0 503 Service Unavailable")
@@ -343,10 +491,21 @@ func (c *conference) invite(target, referrer string, progress func(status string
 		progress("SIP/2.0 503 Service Unavailable")
 		return
 	}
+	// A panic before the party joins, when the conference takes its call
+	// over, releases the endpoint and the call (releaseLeg).
+	var (
+		leg              *dialog
+		answered, joined bool
+	)
+	defer safe.Handle(t.Log, "tas conference invite", func(any) {
+		if !joined {
+			t.releaseLeg("tas conference invite", leg, answered, ep)
+		}
+	})
 	if c.hasVideo() {
 		ep.EnableVideo()
 	}
-	leg := t.newDialog("conf")
+	leg = t.newDialog("conf")
 	leg.ep = ep
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -358,6 +517,7 @@ func (c *conference) invite(target, referrer string, progress func(status string
 		t.Log.Debug("conference invite failed", "target", target, "code", code, "err", err)
 		return
 	}
+	answered = true
 	if err := ep.Accept(leg.answer); err != nil {
 		leg.hangup("")
 		progress("SIP/2.0 488 Not Acceptable Here")
@@ -371,7 +531,8 @@ func (c *conference) invite(target, referrer string, progress func(status string
 		progress("SIP/2.0 487 Request Terminated")
 		return
 	}
-	c.join(&participant{d: leg, uri: target, ep: ep, join: time.Now()})
+	c.join(&participant{d: leg, uri: target, key: t.Key(t.targetURI(target)), ep: ep, join: time.Now()})
+	joined = true
 	progress("SIP/2.0 200 OK")
 }
 
@@ -383,17 +544,30 @@ func (c *conference) subscribe(r *proxy.Request) {
 		r.Reply(489, "Bad Event", nil)
 		return
 	}
+	// The conference state names its parties: only they and the owner may
+	// watch it (RFC 4575 §3.5 leaves authorisation to the focus).
+	who := t.Key(callerURI(r.In))
+	if !c.mayWatch(who) {
+		r.Reply(403, "Forbidden (not a party to the conference)", nil)
+		return
+	}
 	exp := subExpiry(r)
-	d := t.uasDialog(r, "mwi")
+	d := t.uasDialog(r, "confsub")
+	sub := &confSub{d: d, key: who, expires: time.Now().Add(time.Duration(exp) * time.Second)}
 	d.onSub = func(rr *proxy.Request) {
 		e := subExpiry(rr)
 		resp := rr.Response(200, "OK")
 		resp.Add(sip.HdrExpires, strconv.Itoa(e))
 		rr.Send(resp)
 		if e == 0 {
-			go func() { c.notify(d, "terminated;reason=timeout"); d.end("tas") }()
+			safe.Go(t.Log, "tas conference terminate", func() { c.terminate(sub, "timeout") })
+			return
 		}
+		c.mu.Lock()
+		sub.expires = time.Now().Add(time.Duration(e) * time.Second)
+		c.mu.Unlock()
 	}
+	d.whenEnded(func(string) { c.dropSub(sub) })
 	t.track(d)
 	resp := r.Response(200, "OK")
 	for _, rr := range r.In.Values(sip.HdrRecordRoute) {
@@ -402,10 +576,65 @@ func (c *conference) subscribe(r *proxy.Request) {
 	resp.Add(sip.HdrContact, d.contact)
 	resp.Add(sip.HdrExpires, strconv.Itoa(exp))
 	r.Send(resp)
+	if exp == 0 {
+		safe.Go(t.Log, "tas conference terminate", func() { c.terminate(sub, "timeout") })
+		return
+	}
 	c.mu.Lock()
-	c.subs = append(c.subs, d)
+	if c.ended {
+		c.mu.Unlock()
+		safe.Go(t.Log, "tas conference terminate", func() { c.terminate(sub, "noresource") })
+		return
+	}
+	var oldest *confSub
+	n := 0
+	for _, x := range c.subs {
+		if x.key == who {
+			n++
+			if oldest == nil {
+				oldest = x
+			}
+		}
+	}
+	c.subs = append(c.subs, sub)
 	c.mu.Unlock()
-	go c.notify(d, "active;expires="+strconv.Itoa(exp))
+	if n >= confSubsEach {
+		c.dropSub(oldest)
+		safe.Go(t.Log, "tas conference terminate", func() { c.terminate(oldest, "rejected") })
+	}
+	state := "active;expires=" + strconv.Itoa(exp)
+	safe.Go(t.Log, "tas conference notify", func() { c.notify(d, state) })
+}
+
+// mayWatch reports whether a subscriber may watch the conference: its
+// owner or one of its parties.
+func (c *conference) mayWatch(key string) bool {
+	if key == "" {
+		return false
+	}
+	if key == c.owner.key {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.parts {
+		if p.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// dropSub forgets a subscription (its dialog ended, or it was replaced).
+func (c *conference) dropSub(sub *confSub) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, x := range c.subs {
+		if x == sub {
+			c.subs = append(c.subs[:i], c.subs[i+1:]...)
+			return
+		}
+	}
 }
 
 func (c *conference) changed() {
@@ -417,11 +646,12 @@ func (c *conference) changed() {
 
 func (c *conference) notifyAll(state string) {
 	c.mu.Lock()
-	subs := append([]*dialog(nil), c.subs...)
+	subs := append([]*confSub(nil), c.subs...)
 	c.mu.Unlock()
-	for _, d := range subs {
-		if !d.done() {
-			go c.notify(d, state)
+	for _, sub := range subs {
+		if !sub.d.done() {
+			d := sub.d
+			safe.Go(c.t.Log, "tas conference notify", func() { c.notify(d, state) })
 		}
 	}
 }
@@ -450,10 +680,11 @@ func xmlEsc(s string) string {
 }
 
 func (c *conference) notify(d *dialog, state string) {
-	n := d.request(sip.MethodNotify)
+	n := d.orderedRequest(sip.MethodNotify, func() (string, []byte) {
+		return "application/conference-info+xml", c.Info()
+	})
 	n.Add(sip.HdrEvent, "conference")
 	n.Add(sip.HdrSubscriptionState, state)
-	n.SetBody("application/conference-info+xml", c.Info())
 	_, _ = d.send(n, 8*time.Second)
 }
 

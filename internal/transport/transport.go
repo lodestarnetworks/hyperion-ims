@@ -28,6 +28,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/gopool"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/stripe"
 )
@@ -36,10 +37,14 @@ import (
 var (
 	ErrNoListener = errors.New("transport: no listener for destination")
 	ErrClosed     = errors.New("transport: closed")
+	// ErrNoConn is returned by Post when no stream connection to the
+	// destination is open: Post never opens one.
+	ErrNoConn = errors.New("transport: no open connection to destination")
 )
 
 // Handler receives every parsed inbound message. It runs on the reader
-// goroutine and must not block.
+// goroutine and must not block: whatever it sends goes out with Post, or
+// from another goroutine.
 type Handler func(m *sip.Message)
 
 // TraceFunc observes raw traffic when tracing is enabled.
@@ -125,6 +130,9 @@ type Target struct {
 	Conn      *Conn // stream connection to reuse, optional
 	ExactConn bool  // send only on Conn (a registered phone flow), even when its address is reused
 	Loopback  bool  // the peer is a co-located function (delivery is reliable)
+	// ServerName is the host name Addr was resolved from, if any: the
+	// name a TLS server's certificate is checked against (SetTLSClient).
+	ServerName string
 }
 
 // IsReliable reports whether delivery to the target cannot lose messages.
@@ -154,8 +162,20 @@ type Manager struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
-	idle    time.Duration
+	idle    atomic.Int64 // nanoseconds an idle stream connection is kept
 	maxSize int
+
+	// dials are the stream connections being opened, so that concurrent
+	// senders to one destination share one attempt (streamKey -> *dialCall).
+	dials sync.Map
+	// tlsClient decides how a TLS server this node connects to is checked.
+	tlsClient atomic.Pointer[TLSClientFunc]
+	// limits bounds the stream connections peers open (SetStreamLimits).
+	limits connLimits
+	// origins says which web pages may open a WebSocket (SetWebOrigins).
+	origins atomic.Pointer[func(listener string) []string]
+	// tmo, when set, replaces defaultTimeouts.
+	tmo *streamTimeouts
 }
 
 type localKey struct {
@@ -163,21 +183,38 @@ type localKey struct {
 	addr  netip.AddrPort
 }
 
+// DefaultIdleTimeout is how long an idle stream connection is kept unless
+// SetIdleTimeout says otherwise. A registered phone's connection carries
+// its calls, so it is kept for as long as a registration usually lasts.
+const DefaultIdleTimeout = time.Hour
+
 // NewManager creates a transport manager.
 func NewManager(log *slog.Logger) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{log: log.With("component", "transport"), local: map[localKey]*Listener{}, ctx: ctx, cancel: cancel,
-		idle: time.Hour, maxSize: 65535}
+	m := &Manager{log: log.With("component", "transport"), local: map[localKey]*Listener{}, ctx: ctx, cancel: cancel,
+		maxSize: 65535}
+	m.idle.Store(int64(DefaultIdleTimeout))
+	m.limits.init()
+	return m
 }
 
-// SetIdleTimeout sets how long an idle stream connection is kept.
+// SetIdleTimeout sets how long an idle stream connection is kept (0 or
+// less: DefaultIdleTimeout). It applies from each connection's next read.
 func (m *Manager) SetIdleTimeout(d time.Duration) {
-	if d > 0 {
-		m.idle = d
+	if d <= 0 {
+		d = DefaultIdleTimeout
 	}
+	m.idle.Store(int64(d))
+}
+
+func (m *Manager) idleTimeout() time.Duration {
+	if d := time.Duration(m.idle.Load()); d > 0 {
+		return d
+	}
+	return DefaultIdleTimeout
 }
 
 // SetTrace installs (or with nil removes) the raw traffic observer.
@@ -433,6 +470,9 @@ func isKeepalive(b []byte) bool {
 }
 
 func (m *Manager) deliverDatagram(l *Listener, local, src netip.AddrPort, data []byte, sock *net.UDPConn) {
+	// A panic while parsing or handling one datagram ends that datagram
+	// only: the reader serves every peer of the listener.
+	defer safe.Recover(m.log, "sip udp message")
 	if isKeepalive(data) {
 		return
 	}
@@ -462,7 +502,7 @@ func (m *Manager) deliverDatagram(l *Listener, local, src netip.AddrPort, data [
 // IsLoopback reports whether a target is a function in this process.
 func (m *Manager) IsLoopback(t Target) bool {
 	l := m.IsLocal(t.Proto, t.Addr)
-	return !t.ExactConn && l != nil && l.Handler != nil
+	return !t.ExactConn && t.Conn == nil && l != nil && l.Handler != nil
 }
 
 // Send serialises and sends a message from listener l. It reports whether
@@ -475,8 +515,11 @@ func (m *Manager) Send(l *Listener, msg *sip.Message, t Target) (bool, error) {
 	if t.Proto == "" {
 		t.Proto = l.Cfg.Proto
 	}
-	// In-process delivery to a co-located function.
-	if dst := m.IsLocal(t.Proto, t.Addr); !t.ExactConn && dst != nil && dst.Handler != nil {
+	// In-process delivery to a co-located function. A message bound to a
+	// connection (a response to a request that came over one) belongs on
+	// that connection, even when the address it would be re-sent to after
+	// the connection closes names a listener of this process.
+	if dst := m.IsLocal(t.Proto, t.Addr); !t.ExactConn && t.Conn == nil && dst != nil && dst.Handler != nil {
 		m.Stats.Loopback.Add(1)
 		m.Stats.TxMessages.Add(1)
 		c := msg.Clone()
@@ -541,7 +584,7 @@ func (m *Manager) SendBytes(l *Listener, b []byte, t Target) error {
 				return fmt.Errorf("transport: no websocket connection to %s", t.Addr)
 			}
 			var err error
-			conn, err = m.dial(l, t)
+			conn, err = m.dialShared(l, t)
 			if err != nil {
 				m.Stats.SendErrors.Add(1)
 				return err
@@ -555,6 +598,49 @@ func (m *Manager) SendBytes(l *Listener, b []byte, t Target) error {
 		return nil
 	}
 	return fmt.Errorf("transport: unsupported protocol %q", t.Proto)
+}
+
+// Post sends a serialised message without making the caller wait on the
+// network. The transport's readers, which serve every peer of a listener,
+// send this way (an ACK, a repeated response), and so does anything they
+// call: one peer that does not read, or a destination that does not
+// answer a connection attempt, must not stop a reader. A datagram goes out
+// at once. A stream message is queued on a connection to t that is already
+// open and written by that connection's own writer; Post never opens a
+// connection (ErrNoConn), so the message is lost as a datagram can be,
+// and the transaction layer recovers from that as it does from a loss.
+func (m *Manager) Post(l *Listener, b []byte, t Target) error {
+	if l == nil {
+		return ErrNoListener
+	}
+	if t.Proto == "" {
+		t.Proto = l.Cfg.Proto
+	}
+	switch t.Proto {
+	case "TCP", "TLS", "WS", "WSS", "SCTP":
+	default:
+		return m.SendBytes(l, b, t)
+	}
+	conn := t.Conn
+	if t.ExactConn && (conn == nil || conn.Closed()) {
+		m.Stats.SendErrors.Add(1)
+		return ErrClosed
+	}
+	if !t.ExactConn && (conn == nil || conn.closed.Load()) {
+		conn = m.connFor(l, t)
+	}
+	if conn == nil {
+		m.Stats.SendErrors.Add(1)
+		return ErrNoConn
+	}
+	m.Stats.TxMessages.Add(1)
+	m.Stats.TxBytes.Add(uint64(len(b)))
+	m.traceIt(true, t.Proto, conn.local, conn.remote, b)
+	if err := conn.post(b); err != nil {
+		m.Stats.SendErrors.Add(1)
+		return err
+	}
+	return nil
 }
 
 // SelectListener picks a listener for a destination: the preferred one when

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
@@ -21,6 +22,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/registrar"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/ro"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -51,6 +53,23 @@ type SCSCF struct {
 	trunks *trunkManager
 	stop   chan struct{}
 	once   sync.Once
+
+	// outsideWarned is when a request from outside the core was last
+	// logged as refused (refuseOutside), in Unix nanoseconds.
+	outsideWarned atomic.Int64
+	// hopWarned is the same for a subsequent request refused by dialogHop.
+	hopWarned atomic.Int64
+	// lanWarned is the same for one refused for a host of the core's
+	// networks that is not the core's (noteLAN).
+	lanWarned atomic.Int64
+	// vmWarned is the voicemail URI last logged as no URI.
+	vmWarned atomic.Pointer[string]
+	// hostAddrs are this host's addresses, which are this node's when a
+	// listener is bound to an unspecified address (listenersAt).
+	hostAddrs hostAddrs
+	// trunkEnds are the addresses the trunks' names resolve to, which are
+	// the carriers' (trunkHas), looked up by watchTrunkEnds.
+	trunkEnds trunkEnds
 }
 
 // New creates the S-CSCF. dia is its Diameter node (Cx, optionally Ro).
@@ -84,6 +103,9 @@ func (s *SCSCF) Reconfigure(c *config.Config) {
 	s.Cx.DestRealm, s.Cx.DestHost = c.SCSCF.HSSRealm, c.SCSCF.HSSHost
 	s.Ro.DestRealm, s.Ro.DestHost = c.SCSCF.Charging.OCSRealm, c.SCSCF.Charging.OCSHost
 	s.trunks.reconfigure(c)
+	// The trunks, or what the hosts table resolves their names to, may
+	// have changed.
+	s.trunkEnds.reload()
 }
 
 // NodeConfig derives proxy settings.
@@ -114,6 +136,7 @@ func (s *SCSCF) Start(snapshotPath string) {
 		s.Emit("system.restore", "scscf", "", "Restored registrations from the last snapshot", map[string]any{"records": n})
 	}
 	go s.housekeeping(snapshotPath)
+	safe.Go(s.Log, "trunk name lookups", func() { s.watchTrunkEnds(s.stop) })
 	s.trunks.start()
 }
 
@@ -193,10 +216,26 @@ func (s *SCSCF) OnRequest(r *proxy.Request) {
 	}
 }
 
-// OnAck relays end-to-end ACKs along their route set.
+// OnAck relays end-to-end ACKs along their route set: for a call leg this
+// node tracks, and otherwise (a dialog set up before a restart) only from
+// inside the core or from a carrier, as inDialog relays a BYE, and a
+// carrier's only through this node's own entry (untrackedDialog). Where an
+// ACK may go is decided as for other subsequent requests (dialogHop).
 func (s *SCSCF) OnAck(a *proxy.Ack) {
-	s.ackForTrunk(a)
-	if err := a.Forward(trunkTarget(a.PoppedRoutes)); err != nil {
+	s.stripDialogAccount(a.In, a.Out, a.PoppedRoutes)
+	leg := s.ackForTrunk(a)
+	if leg == nil && (!s.fromCoreOrTrunk(a.In) || len(a.PoppedRoutes) == 0 && s.carrierSent(a.In)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t, code, reason := s.dialogHop(ctx, a.In, a.Out, a.PoppedRoutes, leg)
+	if code != 0 {
+		// An ACK has no response: it is dropped.
+		s.refuseHop(a.In, code, reason)
+		return
+	}
+	if err := a.Forward(t); err != nil {
 		s.Log.Debug("ACK not relayed", "err", err)
 	}
 }
@@ -217,7 +256,8 @@ func (s *SCSCF) isForUs(r *proxy.Request) bool {
 
 // isOriginating reports whether an initial request arrived on the
 // originating side: through the Service-Route (user "orig" or ;orig) or
-// returning from an AS with an originating ODI.
+// returning from an AS with an originating ODI. Either is a marker that
+// session believes only from the core.
 func (s *SCSCF) isOriginating(r *proxy.Request) bool {
 	for _, p := range r.PoppedRoutes {
 		if p.URI.User == "orig" || p.URI.HasParam("orig") {

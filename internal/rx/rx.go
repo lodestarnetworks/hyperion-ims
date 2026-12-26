@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	d "lodestarnetworks.co.uk/hyperion-ims/internal/diameter"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 )
 
@@ -82,6 +83,10 @@ type AAR struct {
 	AFAppID     string
 	SIPForking  bool
 	Description string
+	// ServiceURN marks an emergency session with the emergency service it
+	// is for, without "urn:service:" ("sos", "sos.police"): the PCRF gives
+	// its bearers emergency priority (TS 29.214, TS 23.167).
+	ServiceURN string
 }
 
 // Result is the answer outcome.
@@ -164,6 +169,9 @@ func (c *Client) request(a *AAR, sid string) *d.Message {
 	}
 	if a.ICID != "" {
 		m.Add(d.AFChargingIdentifier.Str(a.ICID))
+	}
+	if a.ServiceURN != "" {
+		m.Add(d.ServiceURN.Str(a.ServiceURN))
 	}
 	if a.SIPForking {
 		m.Add(d.SIPForkingIndication.U32(1))
@@ -260,7 +268,8 @@ func Serve(n *d.Node, h Handlers) {
 		a := req.Answer()
 		a.Add(d.SessionID.Str(sid)).Result(d.ResultSuccess)
 		if h.OnAbort != nil {
-			go h.OnAbort(sid, req.U32(d.AbortCause))
+			cause := req.U32(d.AbortCause)
+			safe.Go(nil, "rx abort session", func() { h.OnAbort(sid, cause) })
 		}
 		return a
 	})
@@ -273,7 +282,7 @@ func Serve(n *d.Node, h Handlers) {
 		a := req.Answer()
 		a.Add(d.SessionID.Str(sid)).Result(d.ResultSuccess)
 		if h.OnReAuth != nil {
-			go h.OnReAuth(sid, acts)
+			safe.Go(nil, "rx re-auth", func() { h.OnReAuth(sid, acts) })
 		}
 		return a
 	})

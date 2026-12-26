@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/metrics"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/routing"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -48,6 +50,7 @@ type Metrics struct {
 	Responses      *metrics.Vec       // function, method, class
 	CallLegs       *metrics.Vec       // function, leg, event
 	PostDial       *metrics.Histogram // function, leg
+	Unanchored     *metrics.Vec       // function, reason (MediaLeg.Unanchored)
 }
 
 // NewMetrics registers the standard metrics.
@@ -75,6 +78,7 @@ func NewMetrics() *Metrics {
 		CallLegs:       r.Vec("ims_call_legs_total", "Call legs by function, leg and what happened (started, ringing, answered, ended after an answer, failed without one)", "function", "leg", "event"),
 		PostDial: r.HistogramOf("ims_call_post_dial_delay_seconds", "INVITE to the first ringing (180 or 183)",
 			[]float64{.25, .5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30}, "function", "leg"),
+		Unanchored: r.Vec("ims_media_unanchored_total", "Call legs whose media went on without the relay because anchoring failed (no_ports, sdp, error)", "function", "reason"),
 	}
 }
 
@@ -108,6 +112,12 @@ func (m *Metrics) ObserveSIP(e *proxy.Engine) {
 	e.Received = func(n *proxy.Node, r *proxy.Request, resp *sip.Message) {
 		m.Responses.With(n.Fn.Name(), r.In.Method, ResponseClass(resp.StatusCode)).Inc()
 	}
+	refused := m.Reg.Vec("ims_sip_egress_refused_total",
+		"Destinations a relayed request was not sent to, by function and reason (no_server, loopback, own_address)", "function", "reason")
+	e.Refused = func(n *proxy.Node, reason string) { refused.With(n.Fn.Name(), reason).Inc() }
+	normalised := m.Reg.Vec("ims_sip_route_normalised_total",
+		"Requests and ACKs whose Route header had empty elements, removed before routing, by function", "function")
+	e.RoutesNormalised = func(n *proxy.Node) { normalised.With(n.Fn.Name()).Inc() }
 }
 
 // Env is the shared runtime.
@@ -125,6 +135,10 @@ type Env struct {
 	secret   atomic.Pointer[[32]byte]
 	// recordingCalls: Call-ID -> the leg recording it.
 	recordingCalls sync.Map
+	// anchorings: the latest anchoring of each anchor's session by call
+	// leg key (AnchorLeg), until its leg's release.
+	anchorMu   sync.Mutex
+	anchorings map[string]*anchoring
 	// AccountRoute, when set, names the node holding an account's phones
 	// (a cluster): the URI to send its calls to, "" for this node.
 	AccountRoute atomic.Pointer[func(number string) string]
@@ -375,6 +389,11 @@ type MediaLeg struct {
 	// byCall keeps one recording per call when several legs are anchored
 	// here (Call-ID -> the recording leg).
 	byCall *sync.Map
+	// env counts and logs media that goes on unanchored (Unanchored);
+	// unanchored, shared with the leg's in-dialog copies, makes that once
+	// per call leg.
+	env        *Env
+	unanchored *atomic.Bool
 }
 
 // SDP kinds for MediaLeg.Pass.
@@ -444,9 +463,11 @@ func (e *Env) Takes(codecs []string) []string {
 }
 
 // AnchorLeg starts anchoring a live call leg's media with the anchor of the
-// given kind ("builtin" or "rtpengine"); nil when the kind is none or the
-// anchor is not available. Releasing the leg deletes the anchoring and
-// records what it relayed on the call.
+// given kind ("builtin" or "rtpengine"); nil when the kind is none, the
+// anchor is not available or the leg has ended. Releasing the leg deletes
+// the anchoring and records what it relayed on the call; a leg started
+// again with the same key never shares the session of the one before it
+// (anchoring).
 func (e *Env) AnchorLeg(kind, key, callID, callerTag string, o MediaOptions) *MediaLeg {
 	a := e.Anchor(kind)
 	if a == nil {
@@ -455,22 +476,103 @@ func (e *Env) AnchorLeg(kind, key, callID, callerTag string, o MediaOptions) *Me
 	if cfg := e.Cfg(); cfg.Media.Recording.Enabled && cfg.Media.Recording.All {
 		o.Record = true
 	}
-	ml := &MediaLeg{anchor: a, key: key, callID: callID, callerTag: callerTag, o: o, byCall: &e.recordingCalls}
-	if !e.Calls.Update(key, func(c *calls.Call) {
-		c.Media = a.Name()
-		c.Data["media"] = ml
-	}) {
+	owner, ok := e.Calls.Get(key)
+	if !ok {
 		return nil
 	}
-	e.Calls.OnCleanup(key, func(c *calls.Call) {
+	h := e.anchoringOf(a, key, owner)
+	if h == nil {
+		return nil
+	}
+	ml := &MediaLeg{anchor: a, key: key, callID: callID, callerTag: callerTag, o: o, byCall: &e.recordingCalls, env: e, unanchored: new(atomic.Bool)}
+	release := func(c *calls.Call) {
 		e.recordingCalls.CompareAndDelete(callID, ml)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if st, err := a.Delete(ctx, key); err == nil && st.FromCaller.Packets+st.FromCallee.Packets > 0 {
+		if st, err := e.releaseAnchoring(h); err == nil && c != nil && st.FromCaller.Packets+st.FromCallee.Packets > 0 {
 			c.MediaStats = &st
 		}
-	})
+	}
+	if !e.Calls.AttachResource(key, owner, func(c *calls.Call) {
+		c.Media = a.Name()
+		c.Data["media"] = ml
+	}, release) {
+		release(nil)
+		return nil
+	}
 	return ml
+}
+
+// anchoring is a call leg's session on a media anchor, which keys its
+// sessions by the leg's key alone. A leg's key comes back when a request
+// with the same Call-ID starts the leg again just as it ends (an INVITE
+// sent again with credentials after a 407, a carrier's retry): the leg
+// that ended still holds the session until its release, which runs after
+// it has left the call table. Each anchoring releases its own session
+// once; a new leg's anchoring releases the one before it first, so that
+// the new leg gets a session of its own, and the release of the ended leg
+// never deletes the session of the new one.
+type anchoring struct {
+	anchor media.Anchor
+	key    string
+	owner  *calls.Call   // the leg anchored
+	ready  chan struct{} // closed once the session before it is released
+	once   sync.Once
+	stats  media.Stats
+	err    error
+}
+
+// release deletes the anchoring's session, once; later calls return what
+// the first got.
+func (h *anchoring) release() (media.Stats, error) {
+	h.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		h.stats, h.err = h.anchor.Delete(ctx, h.key)
+	})
+	return h.stats, h.err
+}
+
+// anchoringOf is a live leg's anchoring on an anchor: the leg's own when
+// it was anchored there before, else a new one, which first releases the
+// session of an earlier leg with the same key whose release has not run.
+// It is nil for a leg (owner) that has left the call table since its
+// caller found it: the key may be a new leg's by now, whose session such
+// a stale call must leave alone.
+func (e *Env) anchoringOf(a media.Anchor, key string, owner *calls.Call) *anchoring {
+	id := a.Name() + "|" + key
+	e.anchorMu.Lock()
+	prev := e.anchorings[id]
+	if prev != nil && prev.owner == owner {
+		e.anchorMu.Unlock()
+		<-prev.ready
+		return prev
+	}
+	if live, ok := e.Calls.Get(key); !ok || live != owner {
+		e.anchorMu.Unlock()
+		return nil
+	}
+	h := &anchoring{anchor: a, key: key, owner: owner, ready: make(chan struct{})}
+	if e.anchorings == nil {
+		e.anchorings = map[string]*anchoring{}
+	}
+	e.anchorings[id] = h
+	e.anchorMu.Unlock()
+	defer close(h.ready)
+	if prev != nil {
+		_, _ = prev.release()
+	}
+	return h
+}
+
+// releaseAnchoring releases an anchoring's session (once) and forgets it.
+func (e *Env) releaseAnchoring(h *anchoring) (media.Stats, error) {
+	st, err := h.release()
+	id := h.anchor.Name() + "|" + h.key
+	e.anchorMu.Lock()
+	if e.anchorings[id] == h {
+		delete(e.anchorings, id)
+	}
+	e.anchorMu.Unlock()
+	return st, err
 }
 
 // MediaLegOf returns the media anchoring of a live call leg, or nil.
@@ -491,7 +593,8 @@ func (ml *MediaLeg) ForDialog(r *proxy.Request) *MediaLeg {
 		return ml
 	}
 	ml.mu.Lock()
-	tx := &MediaLeg{anchor: ml.anchor, key: ml.key, callID: ml.callID, o: ml.o, callerTag: ml.callerTag, calleeTag: ml.calleeTag, reoffer: new(media.Reoffer)}
+	tx := &MediaLeg{anchor: ml.anchor, key: ml.key, callID: ml.callID, o: ml.o, callerTag: ml.callerTag, calleeTag: ml.calleeTag, reoffer: new(media.Reoffer),
+		env: ml.env, unanchored: ml.unanchored}
 	ml.mu.Unlock()
 	// The established leg owns recording and the call cleanup hook.
 	tx.o.Record = false
@@ -536,48 +639,67 @@ func (ml *MediaLeg) RefuseFailedChange(r *proxy.Request, m *sip.Message) bool {
 
 // Pass sends one SDP body through the anchor: fromCaller tells which party
 // sent it and tag is that party's dialog tag ("" when unknown). It returns
-// the body to forward, which is the original when anchoring fails.
+// the body to forward, which is the original when anchoring fails. Where
+// the message carrying the SDP came from is not known (PassFrom).
 func (ml *MediaLeg) Pass(ctx context.Context, kind int, fromCaller bool, tag string, body []byte) ([]byte, error) {
+	return ml.PassFrom(ctx, kind, fromCaller, tag, body, netip.Addr{})
+}
+
+// PassFrom is Pass for an SDP whose sender signals from signal (SignalOf
+// of the message that carried it; the zero address when that says nothing
+// about where the sender is). Until the leg has learnt the party from its
+// packets, the relay takes the party's media from that address as well as
+// from the one its SDP gives: a phone behind NAT writes its private
+// address in its SDP and sends from its router's, as its SIP does.
+func (ml *MediaLeg) PassFrom(ctx context.Context, kind int, fromCaller bool, tag string, body []byte, signal netip.Addr) ([]byte, error) {
 	if len(body) == 0 {
 		return body, nil
 	}
 	provisional := kind&SDPProvisional != 0
 	kind &^= SDPProvisional
-	ml.mu.Lock()
-	if tag != "" {
-		if fromCaller {
-			ml.callerTag = tag
-		} else if ml.calleeTag == "" {
-			ml.calleeTag = tag
+	// The leg's lock is let go by a deferred call: a panic in the anchor
+	// (a description it cannot take) ends the request that carried it,
+	// and must not leave the leg locked for the rest of the call.
+	var o MediaOptions
+	out, err := func() ([]byte, error) {
+		ml.mu.Lock()
+		defer ml.mu.Unlock()
+		if tag != "" {
+			if fromCaller {
+				ml.callerTag = tag
+			} else if ml.calleeTag == "" {
+				ml.calleeTag = tag
+			}
 		}
-	}
-	me, other := 1, 2
-	if !fromCaller {
-		me, other = 2, 1
-	}
-	offer := kind == SDPOffer || kind == SDPAuto && ml.pending != other
-	o := ml.o
-	d := media.SDP{Reoffer: ml.reoffer, Key: ml.key, CallID: ml.callID, FromCaller: fromCaller, CallerTag: ml.callerTag, CalleeTag: ml.calleeTag,
-		CallerIface: o.CallerIface, CalleeIface: o.CalleeIface, Transcode: o.Transcode, CallerCodecs: o.CallerCodecs, CalleeCodecs: o.CalleeCodecs,
-		CallerTakes: o.CallerTakes, CalleeTakes: o.CalleeTakes,
-		CallerSRTP: o.CallerSRTP, CalleeSRTP: o.CalleeSRTP, CallerHold: o.CallerHold, CalleeHold: o.CalleeHold,
-		EarlyRingback: o.EarlyRingback, Provisional: provisional, Body: body, CallerWebRTC: o.CallerWebRTC, CalleeWebRTC: o.CalleeWebRTC}
-	var out []byte
-	var err error
-	if offer {
-		out, err = ml.anchor.Offer(ctx, d)
-	} else {
-		out, err = ml.anchor.Answer(ctx, d)
-	}
-	// The next request still uses the previous negotiation if this offer was refused.
-	if err == nil {
+		me, other := 1, 2
+		if !fromCaller {
+			me, other = 2, 1
+		}
+		offer := kind == SDPOffer || kind == SDPAuto && ml.pending != other
+		o = ml.o
+		d := media.SDP{Reoffer: ml.reoffer, Key: ml.key, CallID: ml.callID, FromCaller: fromCaller, CallerTag: ml.callerTag, CalleeTag: ml.calleeTag,
+			CallerIface: o.CallerIface, CalleeIface: o.CalleeIface, Transcode: o.Transcode, CallerCodecs: o.CallerCodecs, CalleeCodecs: o.CalleeCodecs,
+			CallerTakes: o.CallerTakes, CalleeTakes: o.CalleeTakes,
+			CallerSRTP: o.CallerSRTP, CalleeSRTP: o.CalleeSRTP, CallerHold: o.CallerHold, CalleeHold: o.CalleeHold,
+			EarlyRingback: o.EarlyRingback, Provisional: provisional, Body: body, CallerWebRTC: o.CallerWebRTC, CalleeWebRTC: o.CalleeWebRTC,
+			Signal: signal}
+		var out []byte
+		var err error
 		if offer {
-			ml.pending = me
-		} else if ml.reoffer == nil || !provisional {
-			ml.pending = 0
+			out, err = ml.anchor.Offer(ctx, d)
+		} else {
+			out, err = ml.anchor.Answer(ctx, d)
 		}
-	}
-	ml.mu.Unlock()
+		// The next request still uses the previous negotiation if this offer was refused.
+		if err == nil {
+			if offer {
+				ml.pending = me
+			} else if ml.reoffer == nil || !provisional {
+				ml.pending = 0
+			}
+		}
+		return out, err
+	}()
 	if err != nil {
 		return body, err
 	}
@@ -585,6 +707,60 @@ func (ml *MediaLeg) Pass(ctx context.Context, kind int, fromCaller bool, tag str
 		_, _ = ml.Record()
 	}
 	return out, nil
+}
+
+// SignalOf is where the party that wrote the SDP of m signals from, for
+// PassFrom: the source address of m when m came straight from that party
+// (a handset, a SIP account's phone, a carrier). A message this node
+// built, or one another function of the core handed over (built here, in
+// memory or from one of the network's own nodes: proxy.Engine.FromCore),
+// says nothing about where the party is, and gives the zero address.
+func (e *Env) SignalOf(m *sip.Message) netip.Addr {
+	if m == nil || m.Recv == nil || m.Recv.Loopback || e.Engine == nil || e.Engine.FromCore(m) {
+		return netip.Addr{}
+	}
+	return m.Recv.Src.Addr().Unmap()
+}
+
+// TooLargeReason is the reason phrase of the 488 for an offer TooLarge
+// refuses.
+const TooLargeReason = "Not Acceptable Here (session description too large)"
+
+// TooLarge reports whether the anchor refused an SDP for asking more than
+// any call does: more media streams than the relay carries for one call
+// (media.ErrTooManyStreams), or a description beyond the parser's limits
+// (sdp.ErrLimit). An offer in a request refused so is answered 488 Not
+// Acceptable Here (RFC 3261 §21.4.26) rather than passed on unanchored:
+// otherwise any party could switch anchoring off for its call by writing
+// a longer SDP.
+func TooLarge(err error) bool {
+	return errors.Is(err, media.ErrTooManyStreams) || errors.Is(err, sdp.ErrLimit)
+}
+
+// Unanchored notes an SDP that goes on as its sender wrote it because the
+// anchor failed with err (no free relay ports, an anchor that does not
+// answer): the call carries on without the relay, as it always has when
+// the relay itself fails. It is counted (ims_media_unanchored_total) and
+// logged once per call leg; the rest of a leg whose offer could not be
+// anchored usually fails the same way.
+func (ml *MediaLeg) Unanchored(err error) {
+	if ml == nil || err == nil || ml.env == nil || ml.unanchored == nil || ml.unanchored.Swap(true) {
+		return
+	}
+	reason := "error"
+	switch {
+	case errors.Is(err, media.ErrNoPorts):
+		reason = "no_ports"
+	case errors.Is(err, sdp.ErrSDP):
+		reason = "sdp"
+	}
+	function, _, _ := strings.Cut(ml.key, "|")
+	if m := ml.env.M; m != nil && m.Unanchored != nil {
+		m.Unanchored.With(function, reason).Inc()
+	}
+	if log := ml.env.Log; log != nil {
+		log.Warn("media anchoring failed: the call carries on without the relay", "call", ml.key, "reason", reason, "err", err)
+	}
 }
 
 // Record starts recording the leg's audio (once); it returns the file. A

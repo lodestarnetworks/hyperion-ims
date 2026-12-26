@@ -10,6 +10,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/ipsec"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // WriteMetrics writes the node's metrics in Prometheus text form: the
@@ -29,6 +30,7 @@ func (a *App) WriteMetrics(w io.Writer) {
 		st.RxMessages.Load(), st.TxMessages.Load())
 	fmt.Fprintf(w, "# TYPE ims_transport_parse_errors_total counter\nims_transport_parse_errors_total %d\n", st.ParseErrors.Load())
 	fmt.Fprintf(w, "# TYPE ims_transport_loopback_total counter\nims_transport_loopback_total %d\n", st.Loopback.Load())
+	fmt.Fprintf(w, "# HELP ims_panics_recovered_total Panics contained to one message, connection or call instead of ending the process\n# TYPE ims_panics_recovered_total counter\nims_panics_recovered_total %d\n", safe.Panics())
 	srv, cli := a.TL.Counts()
 	fmt.Fprintf(w, "# TYPE ims_transactions gauge\nims_transactions{kind=\"server\"} %d\nims_transactions{kind=\"client\"} %d\n", srv, cli)
 	fmt.Fprintf(w, "# TYPE ims_transaction_retransmissions_total counter\nims_transaction_retransmissions_total{dir=\"sent\"} %d\nims_transaction_retransmissions_total{dir=\"received\"} %d\n",

@@ -62,6 +62,9 @@ func TestTrunkDialogSourceOnWire(t *testing.T) {
 			s.Node.SetListeners([]*transport.Listener{tc.in, tc.out})
 			for n, method := range []string{sip.MethodAck, sip.MethodUpdate, sip.MethodBye} {
 				cid := sip.NewCallID("test")
+				// The dialog is one this node set up (an in-dialog request
+				// for no tracked leg is not relayed from outside the core).
+				s.Calls.Start(&calls.Call{Key: calls.Key("scscf", cid, "inbound"), CallID: cid, Function: "scscf", Leg: "inbound", FromTag: "a"})
 				rr := func(l *transport.Listener) string { return "<" + l.URI("", true) + tc.marker + ">" }
 				msg := fmt.Sprintf("%s sip:peer@%s SIP/2.0\r\nVia: SIP/2.0/UDP %s;branch=%s;rport\r\nFrom: <sip:source@test>;tag=a\r\nTo: <sip:dest@test>;tag=b\r\nCall-ID: %s\r\nCSeq: %d %s\r\nMax-Forwards: 70\r\nRoute: %s\r\nRoute: %s\r\nContent-Length: 0\r\n\r\n", method, dst.LocalAddr(), src.LocalAddr(), sip.NewBranch(), cid, n+1, method, rr(tc.in), rr(tc.out))
 				if _, err := src.WriteToUDPAddrPort([]byte(msg), tc.in.LocalAddr()); err != nil {

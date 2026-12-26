@@ -4,6 +4,7 @@ import (
 	"slices"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
 )
 
@@ -22,39 +23,45 @@ func (a *Accounts) trackFlowLocked(flow *transport.Conn, user string) {
 		return
 	}
 	a.flowUsers[flow] = map[string]bool{user: true}
-	go func() {
+	// A panic in flowClosed ends this watcher only, not the process.
+	safe.Go(a.logger(), "accounts flow watcher", func() {
 		select {
 		case <-flow.Done():
 			a.flowClosed(flow)
 		case <-a.stop:
 		}
-	}()
+	})
 }
 
 func (a *Accounts) flowClosed(flow *transport.Conn) {
-	var changed []string
-	a.mu.Lock()
-	for user := range a.flowUsers[flow] {
-		bs := a.binds[user]
-		keep := slices.DeleteFunc(bs, func(b *Binding) bool {
-			if b.flow != flow {
-				return false
+	// The registrar's lock is let go by a deferred call: a panic while the
+	// flow's bindings go (contactKey parses their Contact URIs) must not
+	// leave the lock held.
+	changed := func() (changed []string) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for user := range a.flowUsers[flow] {
+			bs := a.binds[user]
+			keep := slices.DeleteFunc(bs, func(b *Binding) bool {
+				if b.flow != flow {
+					return false
+				}
+				a.unindexBindingLocked(b)
+				return true
+			})
+			if len(keep) == len(bs) {
+				continue
 			}
-			a.unindexBindingLocked(b)
-			return true
-		})
-		if len(keep) == len(bs) {
-			continue
+			if len(keep) == 0 {
+				delete(a.binds, user)
+			} else {
+				a.binds[user] = keep
+			}
+			changed = append(changed, user)
 		}
-		if len(keep) == 0 {
-			delete(a.binds, user)
-		} else {
-			a.binds[user] = keep
-		}
-		changed = append(changed, user)
-	}
-	delete(a.flowUsers, flow)
-	a.mu.Unlock()
+		delete(a.flowUsers, flow)
+		return changed
+	}()
 	if len(changed) != 0 {
 		a.changed()
 		for _, user := range changed {

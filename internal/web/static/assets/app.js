@@ -746,7 +746,9 @@ async function subscriberServices(box, id) {
     { label: 'Pages', cls: 'num', render: (r) => String(r.pages || 0) },
     { label: 'State', render: (r) => h('span', null, pill(...(faxState[r.status] || [r.status, 'info'])), ' ', r.new ? pill('new', 'info') : null, ' ', r.t38 ? h('span', { class: 'muted small' }, 'T.38') : null,
       r.error ? h('small', { class: 'muted', title: r.error }, ' ' + r.error) : null) },
-    { label: '', render: (r) => (r.status === 'received' || r.direction === 'sent') && r.pages ? h('a', { href: `/api/v1/tas/subscribers/${enc(v.key)}/faxes/${enc(r.id)}`, target: '_blank', rel: 'noopener' }, 'View PDF') : null },
+    { label: '', render: (r) => (r.status === 'received' || r.direction === 'sent') && r.pages ? h('a', { href: `/api/v1/tas/subscribers/${enc(v.key)}/faxes/${enc(r.id)}`, target: '_blank', rel: 'noopener',
+      // Opening the document changes nothing on the server: a new fax is marked read here.
+      onclick: r.new ? () => { api.post(`/api/v1/tas/subscribers/${enc(v.key)}/faxes/${enc(r.id)}/read`).then(() => subscriberServices(box, id), () => {}); } : null }, 'View PDF') : null },
     { label: '', render: (r) => btn('Delete', 'btn-ghost btn-sm', () => confirmBox('Delete fax', 'Delete this fax? It cannot be recovered.', 'Delete', async () => {
       await act(() => api.del(`/api/v1/tas/subscribers/${enc(v.key)}/faxes/${enc(r.id)}`), 'Fax deleted'); subscriberServices(box, id); })) }],
   [...(v.faxes || [])].reverse(), { empty: 'No faxes.' });
@@ -931,7 +933,7 @@ function showPhoneSettings(r) {
 async function apiKeysTab(main) {
   const r = await api.get('/api/v1/apikeys');
   main.append(kicker('Programs', 'API keys', btn('Create key', 'btn-lime', () => createKey(r.scopes))),
-    h('p', { class: 'muted' }, 'Provisioning and billing systems call the API with "Authorization: Bearer <key>". Scopes: read (every GET), accounts (SIP accounts), services (subscribers\' services and voicemail), admin (everything). Only a hash of each key is kept.'),
+    h('p', { class: 'muted' }, 'Provisioning and billing systems call the API with "Authorization: Bearer <key>". Scopes: read (status, registrations, calls, call records and events; not the configuration, recordings, voicemail, faxes or traces), accounts (SIP accounts), services (subscribers\' services, voicemail and faxes), content (recordings, voicemail and faxes), trace (SIP traces), admin (everything). Only a hash of each key is kept.'),
     table([{ label: 'Name', render: (k) => h('b', null, k.name) }, { label: 'Scopes', render: (k) => h('div', { class: 'chips' }, k.scopes.map((x) => pill(x, x === 'admin' ? 'warn' : 'info'))) },
       { label: 'Created', render: (k) => fmt.time(k.created) },
       { label: '', render: (k) => btn('Delete', 'btn-danger', () => confirmBox('Delete key', `Programs using ${k.name} stop working at once.`, 'Delete', async () => {
@@ -1267,8 +1269,10 @@ PAGES.network = async (page, tab = 'listeners') => {
           h('textarea', { name: 'peers', rows: 5 }, (c.diameter.peers || []).map((p) => [p.host, p.realm, p.address, p.transport || 'tcp', (p.applications || []).join(' ')].join(', ')).join('\n'))),
         fieldset('Timers', grid(field('Watchdog interval', inp('watchdog', c.diameter.watchdog_interval)), field('Request timeout', inp('timeout', c.diameter.request_timeout))))],
       (cfg, f) => {
+        // Settings the form does not show (a peer's sources) stay with the peer of the same host.
+        const kept = new Map((cfg.diameter.peers || []).map((p) => [p.host, p]));
         cfg.diameter.peers = val(f, 'peers').split('\n').map((l) => l.split(',').map((x) => x.trim())).filter((p) => p[0]).map(([host, realm, address, transport, apps]) =>
-          ({ host, realm: realm || '', address: address || '', transport: transport || 'tcp', applications: (apps || '').split(/\s+/).filter(Boolean) }));
+          ({ ...kept.get(host), host, realm: realm || '', address: address || '', transport: transport || 'tcp', applications: (apps || '').split(/\s+/).filter(Boolean) }));
         cfg.diameter.watchdog_interval = val(f, 'watchdog'); cfg.diameter.request_timeout = val(f, 'timeout');
       }, 'Diameter peers')));
   } else if (tab === 'hosts') {

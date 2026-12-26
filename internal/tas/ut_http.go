@@ -39,13 +39,13 @@ func utDigestCount(r *http.Request, a *sip.Auth) (uint32, bool) {
 	return uint32(n), err == nil && n > 0
 }
 
+// nafNonce is the nonce count state of a nonce a client has answered with
+// a good digest (ut_nonce.go).
 type nafNonce struct {
-	protocol  [5]byte
-	algorithm string
-	issued    time.Time
-	btid      string
-	high      uint32
-	seen      uint64
+	issued time.Time
+	btid   string
+	high   uint32
+	seen   uint64
 }
 
 // Accept concurrent requests arriving out of order within a 64-request

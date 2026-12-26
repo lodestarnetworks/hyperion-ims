@@ -97,11 +97,27 @@ func (s *Server) tasSubscriber(w http.ResponseWriter, r *http.Request) {
 		v.Faxes = []tas.FaxRecord{}
 	}
 	v.FaxUnavailable = t.FaxAvailable()
+	if !may(r, scopeServices) {
+		// The mailbox PIN is a password: keys that only read do not see it.
+		v.Services.Voicemail.PIN = ""
+	}
+	if o := v.Services.Barring.Operator; o != nil && !may(r, scopeAdmin) {
+		// The barring password is the operator's, like the other secrets
+		// only administrators see. v holds a copy of what is stored.
+		o.Password = ""
+	}
 	writeJSON(w, 200, v)
 }
 
-// tasFaxDocument returns a fax as PDF (or ?format=tiff), marking a
-// received one opened.
+// contentAccess records who fetched a recording, a voicemail message or a
+// fax, for the event log.
+func (s *Server) contentAccess(r *http.Request, what, subject string) {
+	s.App.Env.Emit("audit.content", "system", userOf(r), what+" fetched by "+userOf(r), map[string]any{"item": subject, "remote": r.RemoteAddr})
+}
+
+// tasFaxDocument returns a fax as PDF (or ?format=tiff). Fetching it
+// changes nothing: the console marks a received fax opened with
+// tasFaxRead.
 func (s *Server) tasFaxDocument(w http.ResponseWriter, r *http.Request) {
 	t := s.tasOr404(w)
 	if t == nil {
@@ -126,13 +142,32 @@ func (s *Server) tasFaxDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, fmt.Errorf("the fax document is not available: %v", err))
 		return
 	}
-	if rec.New {
-		rec.New = false
-		_ = t.Faxes.Put(key, rec)
-	}
+	s.contentAccess(r, "Fax "+rec.ID+" of "+key, key+"/"+rec.ID)
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=\"fax-%s.%s\"", id, ext))
 	_, _ = w.Write(body)
+}
+
+// tasFaxRead marks a received fax opened.
+func (s *Server) tasFaxRead(w http.ResponseWriter, r *http.Request) {
+	t := s.tasOr404(w)
+	if t == nil {
+		return
+	}
+	key, id := t.Key(r.PathValue("id")), r.PathValue("fax")
+	rec, ok := t.Faxes.Get(key, id)
+	if !ok {
+		fail(w, 404, errors.New("no such fax"))
+		return
+	}
+	if rec.New {
+		rec.New = false
+		if err := t.Faxes.Put(key, rec); err != nil {
+			fail(w, 500, err)
+			return
+		}
+	}
+	writeJSON(w, 200, rec)
 }
 
 func (s *Server) tasDeleteFax(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +264,13 @@ func (s *Server) tasSetSubscriber(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
+	if o := svc.Barring.Operator; o != nil && o.Password == "" && !may(r, scopeAdmin) {
+		// A key that does not see the barring password saves back what
+		// it read without it: the password stays as it was.
+		if old, _ := t.Services(key); old.Barring.Operator != nil {
+			o.Password = old.Barring.Operator.Password
+		}
+	}
 	if err := t.SaveServices(key, svc); err != nil {
 		fail(w, 400, err)
 		return
@@ -267,6 +309,8 @@ func (s *Server) tasMessageAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	key, msg := t.Key(r.PathValue("id")), r.PathValue("msg")
+	s.contentAccess(r, "Voicemail message "+msg+" of "+key, key+"/"+msg)
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.Copy(w, f)

@@ -5,6 +5,7 @@ package trace
 import (
 	"bytes"
 	"encoding/binary"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
@@ -39,6 +40,8 @@ type Buffer struct {
 	// smsBodies keeps SMS over IP bodies (trace.sms_bodies).
 	smsBodies      atomic.Bool
 	lockSMSPrivacy bool
+	// hepWarned is the HEP target the clear-text warning was given for.
+	hepWarned atomic.Pointer[string]
 }
 
 // SetSMSBodies decides whether SMS over IP bodies are kept in the trace
@@ -60,10 +63,14 @@ const maxText = 16 << 10
 
 // Capture records a message (the transport trace hook).
 func (b *Buffer) Capture(out bool, proto string, local, remote netip.AddrPort, data []byte) {
+	if isProbeTraffic(local, remote, data) {
+		return
+	}
 	if !b.smsBodies.Load() {
 		data = WithholdSMS(data)
 	}
 	data = withholdUSSI(data)
+	data = withholdCredentials(data)
 	if h := b.hep.Load(); h != nil {
 		h.send(out, proto, local, remote, data)
 	}
@@ -89,6 +96,7 @@ func (b *Buffer) Capture(out bool, proto string, local, remote netip.AddrPort, d
 }
 
 func firstLine(b []byte) string {
+	b = b[leadingBlank(b):]
 	if i := bytes.IndexByte(b, '\n'); i >= 0 {
 		b = b[:i]
 	}
@@ -105,7 +113,6 @@ func firstLine(b []byte) string {
 	return s
 }
 
-// headerValue finds a header in raw message bytes (case-insensitive).
 // WithholdSMS replaces the body of an SMS over IP message (a person's
 // message text and the numbers in it) with a note of its size, keeping the
 // SIP headers and correcting Content-Length. Other messages come back as
@@ -115,22 +122,23 @@ func WithholdSMS(data []byte) []byte {
 	if !strings.HasPrefix(ct, "application/vnd.3gpp.sms") {
 		return data
 	}
-	end := bytes.Index(data, []byte("\r\n\r\n"))
-	if end < 0 || end+4 == len(data) {
+	end, body, ok := headerEnd(data)
+	if !ok || body == len(data) {
 		return data
 	}
-	note := "[SMS withheld: " + strconv.Itoa(len(data)-end-4) + " octets]"
+	note := "[SMS withheld: " + strconv.Itoa(len(data)-body) + " octets]"
 	var out bytes.Buffer
-	out.Grow(end + 4 + len(note))
-	head := data[:end]
+	out.Grow(end + 2 + len(note))
+	head := data[leadingBlank(data):end]
 	for len(head) > 0 {
-		i := bytes.Index(head, []byte("\r\n"))
+		i := bytes.IndexByte(head, '\n')
 		line := head
 		if i >= 0 {
-			line, head = head[:i], head[i+2:]
+			line, head = head[:i], head[i+1:]
 		} else {
 			head = nil
 		}
+		line = bytes.TrimSuffix(line, []byte("\r"))
 		if c := bytes.IndexByte(line, ':'); c > 0 {
 			k := strings.TrimSpace(string(line[:c]))
 			if strings.EqualFold(k, "content-length") || strings.EqualFold(k, "l") {
@@ -145,8 +153,38 @@ func WithholdSMS(data []byte) []byte {
 	return out.Bytes()
 }
 
+// headerEnd finds the empty line that ends a message's headers (RFC 3261
+// §7): end is where it begins, body where the body does. Lines end in
+// CRLF, or in LF alone, which the parser takes too. ok is false when the
+// message has no such line.
+func headerEnd(data []byte) (end, body int, ok bool) {
+	for pos := leadingBlank(data); pos < len(data); {
+		i := bytes.IndexByte(data[pos:], '\n')
+		if i < 0 {
+			break
+		}
+		if i == 0 || (i == 1 && data[pos] == '\r') {
+			return pos, pos + i + 1, true
+		}
+		pos += i + 1
+	}
+	return 0, 0, false
+}
+
+// leadingBlank is the length of the empty lines before a message's start
+// line. The SIP parser skips them (RFC 3261 §7.5 lets a stream carry CRLF
+// before the start line), so they must not end the headers here either.
+func leadingBlank(data []byte) int {
+	n := 0
+	for n < len(data) && (data[n] == '\r' || data[n] == '\n') {
+		n++
+	}
+	return n
+}
+
+// headerValue finds a header in raw message bytes (case-insensitive).
 func headerValue(b []byte, name, compact string) string {
-	lines := b
+	lines := b[leadingBlank(b):]
 	for len(lines) > 0 {
 		i := bytes.IndexByte(lines, '\n')
 		var line []byte
@@ -244,6 +282,13 @@ func (b *Buffer) SetHEP(addr string, agentID uint32) error {
 		return err
 	}
 	b.hep.Store(&hepSink{conn: c, id: agentID})
+	// HEP is plain UDP: whoever is on the path reads every message,
+	// numbers included. Said once for each target off this host.
+	if ip, ok := netip.AddrFromSlice(ua.IP); !ok || !ip.Unmap().IsLoopback() {
+		if prev := b.hepWarned.Swap(&addr); prev == nil || *prev != addr {
+			slog.Default().Warn("trace.hep sends SIP messages unencrypted to a collector on another host; keep that path on a private network or a tunnel", "hep", addr)
+		}
+	}
 	return nil
 }
 
