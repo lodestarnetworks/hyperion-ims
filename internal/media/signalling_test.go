@@ -158,8 +158,21 @@ func TestICELiteRefusesForbiddenCandidate(t *testing.T) {
 	if !checked(t, browser, relayAddr, ufrag, pwd) {
 		t.Fatal("no answer once the address is allowed")
 	}
-	if _, ok := st.b[0].latched(); !ok {
-		t.Fatal("the browser was not learnt")
+	// iceLite sends its UDP reply before recording the nominated peer.
+	// Receiving that reply does not synchronise with the following stores.
+	want := netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+	deadline := time.Now().Add(time.Second)
+	for {
+		if got, ok := st.b[0].latched(); ok {
+			if got != want {
+				t.Fatalf("learnt %v, want the allowed browser %v", got, want)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay did not learn the allowed browser %v", want)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
