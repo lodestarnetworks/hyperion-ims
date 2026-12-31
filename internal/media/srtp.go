@@ -16,6 +16,7 @@ import (
 	"hash"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // srtpSuite is an SRTP crypto suite as SDES names it.
@@ -86,6 +87,12 @@ type srtpContext struct {
 	// and receiving), the replay window (receiving), the SRTCP index.
 	ssrcs map[uint32]*ssrcState
 	buf   []byte
+	// begun is set when an SSRC's first RTP packet passes, until the relay
+	// has copied its position to the standby nodes (pumper.began).
+	begun atomic.Bool
+	// rtcpFloor is the SRTCP number an SSRC new to the context goes on from
+	// (resume).
+	rtcpFloor uint32
 }
 
 type sessionKeys struct {
@@ -187,7 +194,7 @@ func (c *srtpContext) state(ssrc uint32) *ssrcState {
 		if len(c.ssrcs) > 64 { // senders that change SSRC all the time
 			clear(c.ssrcs)
 		}
-		st = &ssrcState{}
+		st = &ssrcState{rtcpIdx: c.rtcpFloor}
 		c.ssrcs[ssrc] = st
 	}
 	return st
@@ -207,6 +214,14 @@ func (st *ssrcState) guessIndex(seq uint16) (roc uint32, index uint64) {
 		roc++
 	}
 	return roc, uint64(roc)<<16 | uint64(seq)
+}
+
+// passed records the index of a packet sent, or authenticated.
+func (c *srtpContext) passed(st *ssrcState, roc uint32, seq uint16) {
+	if !st.started {
+		c.begun.Store(true)
+	}
+	st.update(roc, seq)
 }
 
 // update records an authenticated packet's index.
@@ -268,7 +283,7 @@ func (c *srtpContext) protectRTP(dst, p []byte) ([]byte, error) {
 	ssrc := binary.BigEndian.Uint32(p[8:12])
 	st := c.state(ssrc)
 	roc, index := st.guessIndex(seq)
-	st.update(roc, seq)
+	c.passed(st, roc, seq)
 	s := c.key.Suite
 	out := append(dst, p...)
 	pkt := out[len(dst):]
@@ -329,7 +344,7 @@ func (c *srtpContext) unprotectRTP(p []byte) ([]byte, error) {
 		if err != nil {
 			return nil, errSRTPAuth
 		}
-		st.update(roc, seq)
+		c.passed(st, roc, seq)
 		return p[:hl+len(plain)], nil
 	}
 	end := len(p) - trailer
@@ -348,7 +363,7 @@ func (c *srtpContext) unprotectRTP(p []byte) ([]byte, error) {
 		iv := ctrIV(c.rtp.salt, ssrc, index)
 		cipher.NewCTR(c.rtp.block, iv[:]).XORKeyStream(p[hl:end], p[hl:end])
 	}
-	st.update(roc, seq)
+	c.passed(st, roc, seq)
 	return p[:end], nil
 }
 

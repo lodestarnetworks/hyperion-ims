@@ -46,6 +46,7 @@ type ratedCall struct {
 	callID         string
 	pending        *proxy.Request
 	dialog         *proxy.Dialog
+	transfer       *takeover // the side now owned by the TAS, guarded by mu
 	revoked        bool
 	releasing      bool
 	max            int
@@ -198,13 +199,23 @@ func (t *TAS) authorize(r *proxy.Request, s served, target string) *ratingRefusa
 		q.authorized(false, false)
 		return &ratingRefusal{code: 482, text: "Duplicate rated call"}
 	}
-	granted, failed := false, false
+	granted, failed, uncertain := false, false, false
 	defer func() {
 		if !granted {
 			t.rating.m.CompareAndDelete(callID, rc)
 		}
-		q.authorized(granted, failed)
+		q.authorizationResult(granted, failed, uncertain && !granted)
 	}()
+	// The provider can reserve credit and then lose its response. Write
+	// the UUID first. Never retry the authorisation or guess the duration.
+	if cfg.TrackGrants {
+		if err := q.writeMarker(q.openMarker(id)); err != nil {
+			failed = true
+			t.ratingFault(err)
+			return &ratingRefusal{code: 503, text: "Rating temporarily unavailable"}
+		}
+		uncertain = true
+	}
 	grant, err := runRating(r.Ctx, rc.command, "authorize", s.key, target, id)
 	if err != nil {
 		failed = true
@@ -212,6 +223,13 @@ func (t *TAS) authorize(r *proxy.Request, s served, target string) *ratingRefusa
 		return &ratingRefusal{text: "unavailable"}
 	}
 	if m := denyRe.FindStringSubmatch(grant); m != nil {
+		if cfg.TrackGrants {
+			if e := q.removeMarker(q.openMarker(id)); e != nil {
+				t.ratingFault(e)
+			} else {
+				uncertain = false
+			}
+		}
 		t.Emit("tas.rating", "tas", s.key, "Call to +"+target+" refused: "+m[1], nil)
 		return &ratingRefusal{text: m[1]}
 	}
@@ -246,6 +264,30 @@ func (t *TAS) authorize(r *proxy.Request, s served, target string) *ratingRefusa
 						// counted: a call it did not end goes on, and is
 						// settled when it ends.
 						defer safe.Recover(t.Log, "tas rating cut-off")
+						rc.mu.Lock()
+						if rc.done.Load() {
+							rc.mu.Unlock()
+							return
+						}
+						// The cut-off owns settlement, including when closing
+						// the bridge ends the TAS's own dialog first.
+						rc.revoked = true
+						releasing := rc.releasing
+						rc.releasing = true
+						tk := rc.transfer
+						rc.mu.Unlock()
+						// A concurrent helper revocation already sends both
+						// BYEs. The allowance still caps the settlement.
+						if releasing {
+							t.finishRatedCall(rc)
+							return
+						}
+						defer func() {
+							rc.mu.Lock()
+							rc.releasing = false
+							rc.mu.Unlock()
+						}()
+						t.stopRatedTransfer(tk)
 						t.Emit("tas.rating", "tas", s.key, "Call cut off: its time allowance is used", nil)
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
@@ -298,8 +340,8 @@ func (t *TAS) ratedDialog(r *proxy.Request) *ratedCall {
 	return rc
 }
 
-// isRevoked reports whether the rating helper has revoked rc
-// (revokeRatedCall). A revoked reservation is its revocation's to settle,
+// isRevoked reports whether the rating helper has revoked rc or the
+// allowance has expired. A revoked reservation is its revocation's to settle,
 // once both legs confirm its BYE (2xx or 481), or the helper's next pass
 // when they do not; or by its cut-off at the allowance. The end of the
 // call seen anywhere else settles it no more: a BYE in the call that
@@ -358,7 +400,13 @@ func (t *TAS) finishRatedCall(rc *ratedCall) {
 		rc.cut.Stop()
 	}
 	at := rc.answered
+	tk, revoked := rc.transfer, rc.revoked
 	rc.mu.Unlock()
+	// An ordinary BYE can pass the entry as the transfer claims the
+	// dialog. Do not leave a transfer running on a settled grant.
+	if !revoked {
+		t.stopRatedTransfer(tk)
+	}
 	secs := 0
 	if !at.IsZero() {
 		secs = max(0, int(math.Ceil(time.Since(at).Seconds())))

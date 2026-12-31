@@ -176,7 +176,7 @@ func (s *store) setIfNewer(it Item) bool {
 	b.items[it.Key] = it
 	b.noteExpiry(it.Exp)
 	b.cached = false
-	s.dirty = true
+	s.dirty = s.dirty || !inMemory(it.NS)
 	return true
 }
 
@@ -225,6 +225,15 @@ func (s *store) namespaces() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func (s *store) count(ns string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if n := s.ns[ns]; n != nil {
+		return n.live
+	}
+	return 0
 }
 
 func (s *store) counts() map[string]int {
@@ -349,7 +358,7 @@ func (s *store) purge(now time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	removed := 0
-	for _, n := range s.ns {
+	for ns, n := range s.ns {
 		for i := range n.buckets {
 			b := &n.buckets[i]
 			if b.nextExp == 0 || b.nextExp >= now.UnixNano() {
@@ -360,14 +369,12 @@ func (s *store) purge(now time.Time) int {
 				if it.Expired(now) {
 					n.remove(b, it)
 					removed++
+					s.dirty = s.dirty || !inMemory(ns)
 				} else {
 					b.noteExpiry(it.Exp)
 				}
 			}
 		}
-	}
-	if removed != 0 {
-		s.dirty = true
 	}
 	return removed
 }
@@ -379,7 +386,7 @@ func (s *store) forget(ns, key string) {
 		b := &n.buckets[bucketOf(key)]
 		if it, ok := b.items[key]; ok {
 			n.remove(b, it)
-			s.dirty = true
+			s.dirty = s.dirty || !inMemory(ns)
 		}
 	}
 }
@@ -414,6 +421,12 @@ const largeItem = 32 << 10
 var keptInline = map[string]bool{"reg": true}
 
 func isLarge(it Item) bool { return !it.Del && len(it.Data) > largeItem && !keptInline[it.NS] }
+
+// InMemory begins the names of the namespaces that never reach the disk: no
+// checkpoint holds them, and a node that starts again has them from the others.
+const InMemory = "mem/"
+
+func inMemory(ns string) bool { return strings.HasPrefix(ns, InMemory) }
 
 // largeDir is where the large items' files are, beside the checkpoint.
 func largeDir(path string) string { return filepath.Join(filepath.Dir(path), "replica.large") }
@@ -498,12 +511,17 @@ func (s *store) checkpoint(path string, full bool) (out saved, err error) {
 		return out, nil
 	}
 	size := 0
-	for _, n := range s.ns {
-		size += n.size
+	for ns, n := range s.ns {
+		if !inMemory(ns) {
+			size += n.size
+		}
 	}
 	items := make([]Item, 0, size)
 	var large []Item
-	for _, n := range s.ns {
+	for ns, n := range s.ns {
+		if inMemory(ns) {
+			continue
+		}
 		for i := range n.buckets {
 			for _, it := range n.buckets[i].items {
 				if isLarge(it) {

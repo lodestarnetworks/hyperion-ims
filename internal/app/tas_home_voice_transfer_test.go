@@ -232,6 +232,31 @@ func TestTASHomeVoiceTransfer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
+	// The attended bridge remains up when both phones disappear.
+	// Close their transports first, as on the normal fixture cleanup.
+	// BYE processing must reach both legs before the CDR writer closes.
+	var firstID, consultID string
+	t.Cleanup(func() {
+		if firstID == "" || consultID == "" {
+			return
+		}
+		count := func() int {
+			n := 0
+			for _, c := range a.Calls.Live() {
+				if c.CallID == firstID || c.CallID == consultID {
+					n++
+				}
+			}
+			return n
+		}
+		a.Calls.Flush()
+		before, live := a.Calls.Stats(), count()
+		a.Close()
+		after := a.Calls.Stats()
+		if live < 2 || count() != 0 || after.Written < before.Written+uint64(live) || after.Dropped != 0 || after.Pending != 0 || after.Errors != 0 {
+			t.Errorf("attended shutdown: live before=%d after=%d CDR before=%+v after=%+v", live, count(), before, after)
+		}
+	})
 	transferor, _ := tasHVPhone(ctx, t, tasHVTransferor)
 	transferee, transfereeRTP := tasHVPhone(ctx, t, tasHVTransferee)
 	target, targetRTP := tasHVPhone(ctx, t, tasHVTarget)
@@ -402,6 +427,7 @@ func TestTASHomeVoiceTransfer(t *testing.T) {
 		fromTransferor.byes.take(t, consult.CallID, "BYE releasing the transferor's consultation call")
 		go pcmaTone(transfereeRTP, sdpTarget(t, re.Body), 900, 100)
 		tasHVHears(t, targetRTP, "the transferee's voice at the target")
+		firstID, consultID = d.CallID, consult.CallID
 		atTarget.none(t, 0, "the target was called again")
 	})
 

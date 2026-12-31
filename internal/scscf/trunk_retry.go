@@ -106,6 +106,16 @@ func (tm *trunkManager) deferTrunk(t *config.Trunk, until time.Time) bool {
 	return true
 }
 
+// noteTrunkPause heeds a carrier's 503 that says when to come back.
+func (s *SCSCF) noteTrunkPause(t *config.Trunk, resp *sip.Message) {
+	if resp.StatusCode != 503 {
+		return
+	}
+	if delay := trunkRetryAfter(resp); delay > 0 && s.trunks.deferTrunk(t, time.Now().Add(delay)) {
+		s.Emit("trunk.retry_after", "scscf", t.ID, "Trunk "+t.Name+" requested a pause; preferring alternate trunks", map[string]any{"seconds": int(delay / time.Second)})
+	}
+}
+
 // Take a per-call snapshot before inspecting SDP. No shared lock is held
 // during parsing. The ordinary path does not allocate a slice.
 func (tm *trunkManager) paused(c *config.Config, ids []string, now time.Time) []bool {
@@ -168,7 +178,7 @@ func trunkAcceptsAudio(offer *sdp.Session, allowed []string) bool {
 			continue
 		}
 		for _, c := range m.Codecs() {
-			if c.Name == "TELEPHONE-EVENT" || c.Name == "CN" {
+			if !spoken(c) {
 				continue
 			}
 			for _, name := range allowed {

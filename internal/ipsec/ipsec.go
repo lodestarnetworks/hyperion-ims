@@ -5,8 +5,10 @@
 package ipsec
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -17,6 +19,8 @@ import (
 	"syscall"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
 
@@ -175,6 +179,73 @@ type SA struct {
 	IK     []byte     `json:"-"`
 	CK     []byte     `json:"-"`
 	Kernel bool       `json:"kernel"`
+	// Turn counts the nodes that had the association before this one, where a
+	// P-CSCF moves from node to node with its address (Install). Received is what
+	// they have received by the two SAs from the UE, in the order of ids.
+	Turn     int            `json:"turn,omitempty"`
+	Received [toUE]Received `json:"-"`
+}
+
+// Received is how far an SA has got with the packets that it receives: the highest
+// number, and which of the 32 up to it have come (bit 0 is that one). The kernel takes
+// no packet twice by that.
+type Received struct {
+	Seq  uint32 `json:"seq"`
+	Seen uint32 `json:"seen"`
+}
+
+// With adds what has been received elsewhere by the same SA. One that has not come
+// anywhere stays missing: it may be on its way.
+func (r Received) With(o Received) Received {
+	if o.Seq > r.Seq {
+		r, o = o, r
+	}
+	r.Seen |= o.Seen << (r.Seq - o.Seq)
+	return r
+}
+
+// Behind reports whether another node has more of the same association than is known
+// here: it is at a later turn, or has received packets that this one has not heard of.
+func (sa *SA) Behind(o *SA) bool {
+	for i, r := range sa.Received {
+		if r.With(o.Received[i]) != r {
+			return true
+		}
+	}
+	return sa.Turn < o.Turn
+}
+
+// Learn adds what another node has more of the same association.
+func (sa *SA) Learn(o *SA) {
+	for i, r := range sa.Received {
+		sa.Received[i] = r.With(o.Received[i])
+	}
+	sa.Turn = max(sa.Turn, o.Turn)
+}
+
+// The packets of an SA are numbered, and the handset takes none with a number
+// below those it has had. The node that takes a P-CSCF's address over cannot know
+// how far the one before it has counted. So each turn has numbers of its own,
+// above those of the turns before it, and more of them than signalling ever uses.
+const (
+	turnBits = 24
+	maxTurn  = 1<<(32-turnBits) - 1
+)
+
+// Same reports whether two are one association: between the same ports, under the
+// same SPIs, and with the same keys as far as they are known.
+func (sa *SA) Same(o *SA) bool {
+	alike := func(a, b []byte) bool { return len(a) == 0 || len(b) == 0 || bytes.Equal(a, b) }
+	type names struct {
+		ue, pcscf              netip.Addr
+		uc, us, pc, ps         int
+		spiUC, spiUS, sPC, sPS uint32
+		alg, ealg              string
+	}
+	of := func(sa *SA) names {
+		return names{sa.UE.Unmap(), sa.PCSCF.Unmap(), sa.PortUC, sa.PortUS, sa.PortPC, sa.PortPS, sa.SPIUC, sa.SPIUS, sa.SPIPC, sa.SPIPS, sa.Alg, sa.EAlg}
+	}
+	return of(sa) == of(o) && alike(sa.IK, o.IK) && alike(sa.CK, o.CK)
 }
 
 // Manager allocates SPIs and installs XFRM state.
@@ -183,6 +254,7 @@ type Manager struct {
 	mu          sync.Mutex
 	min, max    uint32
 	next        map[[2]uint32]uint32 // by range: the next SPI to try
+	anywhere    bool                 // where a range has none yet, it is anywhere (StartAnywhere)
 	used        map[uint32]bool      // across every range: an SPI names one SA
 	ranges      [][2]uint32          // pools currently reported to monitoring
 	occupied    []int64              // one count per reported pool, protected by mu
@@ -227,7 +299,9 @@ func (m *Manager) AllocSPIsIn(lo, hi uint32) (pc, ps uint32, err error) {
 	alloc := func() (uint32, error) {
 		for i := uint32(0); i < hi-lo; i++ {
 			v, ok := m.next[key]
-			if !ok || v < lo || v >= hi {
+			if !ok && m.anywhere {
+				v = lo + rand.Uint32N(hi-lo)
+			} else if !ok || v < lo || v >= hi {
 				v = lo
 			}
 			next := v + 1
@@ -256,6 +330,17 @@ func (m *Manager) AllocSPIsIn(lo, hi uint32) (pc, ps uint32, err error) {
 		m.adjustOccupancy(ps, 1)
 	}
 	return
+}
+
+// StartAnywhere has the SPIs that are given out from now on begin anywhere in their
+// range. Another node has given SPIs of the same range to handsets that this one may
+// not have heard of. The next ones that are free by what it knows are the very ones
+// that the other node gave out last, or goes on to give out if both have the address.
+func (m *Manager) StartAnywhere() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.anywhere = true
+	clear(m.next)
 }
 
 func (m *Manager) bounds(lo, hi uint32) (uint32, uint32) {
@@ -323,13 +408,24 @@ func (sa *SA) states() ([]*netlink.XfrmState, error) {
 	if err != nil {
 		return nil, err
 	}
+	if sa.Turn > maxTurn {
+		return nil, errors.New("ipsec: the association has been handed over too often: the handset has to register anew")
+	}
 	out := sa.ids()
-	for _, st := range out {
+	for i, st := range out {
 		a, c := *auth, *crypt
 		st.Auth, st.Crypt, st.ReplayWindow = &a, &c, 32
+		if i >= toUE && sa.Turn > 0 {
+			st.Replay = &netlink.XfrmReplayState{OSeq: uint32(sa.Turn) << turnBits}
+		} else if i < toUE && sa.Received[i].Seq > 0 {
+			st.Replay = &netlink.XfrmReplayState{Seq: sa.Received[i].Seq, BitMap: sa.Received[i].Seen}
+		}
 	}
 	return out, nil
 }
+
+// toUE is where the SAs towards the UE begin among the four.
+const toUE = 2
 
 // ids are the four SAs as the kernel knows them, by their endpoints and
 // SPI, without the keys: enough to find and delete them. The keys are
@@ -379,6 +475,10 @@ func (sa *SA) policies() []*netlink.XfrmPolicy {
 	}
 }
 
+// ErrTaken says that the kernel has another association under an SPI: one with another
+// handset, or somebody else's on this host.
+var ErrTaken = errors.New("belongs to another security association")
+
 // Install creates the four SAs and policies.
 func (m *Manager) Install(sa *SA) error {
 	if m.Disabled || m.h == nil {
@@ -408,9 +508,9 @@ func (m *Manager) Install(sa *SA) error {
 		if errors.Is(err, syscall.EEXIST) {
 			if !m.own(st) {
 				undo()
-				return fmt.Errorf("ipsec: SPI %d towards %s belongs to another security association", st.Spi, st.Dst)
+				return fmt.Errorf("ipsec: SPI %d towards %s %w", st.Spi, st.Dst, ErrTaken)
 			}
-			err = m.h.XfrmStateUpdate(st)
+			err = m.succeed(st)
 		}
 		if err != nil {
 			undo()
@@ -431,6 +531,116 @@ func (m *Manager) Install(sa *SA) error {
 	}
 	sa.Kernel = true
 	return nil
+}
+
+// Raise has an association that this node has already begin the numbers of a
+// later turn, and take nothing any more that has been received elsewhere. Until
+// then it goes on as it is.
+func (m *Manager) Raise(sa *SA) error {
+	if m.Disabled || m.h == nil {
+		return nil
+	}
+	states, err := sa.states()
+	if err != nil {
+		return err
+	}
+	for _, st := range states {
+		if err := m.succeed(st); err != nil {
+			return fmt.Errorf("ipsec: raise SA spi %d: %w", st.Spi, err)
+		}
+	}
+	return nil
+}
+
+// succeed puts an SA in the place of the one that the kernel has under its SPI: an
+// update changes neither keys nor numbers. A handset that begins with the same
+// SPIs after every attach could read nothing by the old keys. If it is the same
+// SA, this node has had it before. Then what it has received by it stays known,
+// and it does not go back behind a number of its own.
+func (m *Manager) succeed(st *netlink.XfrmState) error {
+	cur, err := m.h.XfrmStateGet(&netlink.XfrmState{Dst: st.Dst, Proto: st.Proto, Spi: st.Spi})
+	if err != nil {
+		return err
+	}
+	if sameAlgo(cur.Auth, st.Auth) && sameAlgo(cur.Crypt, st.Crypt) {
+		var had, all netlink.XfrmReplayState
+		if cur.Replay != nil {
+			had = *cur.Replay
+		}
+		if all = had; st.Replay != nil {
+			in := Received{had.Seq, had.BitMap}.With(Received{st.Replay.Seq, st.Replay.BitMap})
+			all = netlink.XfrmReplayState{OSeq: max(had.OSeq, st.Replay.OSeq), Seq: in.Seq, BitMap: in.Seen}
+		}
+		if all == had || renumber(st, all) == nil {
+			return nil
+		}
+		st.Replay = &all
+	}
+	if err := m.h.XfrmStateDel(st); err != nil {
+		return err
+	}
+	return m.h.XfrmStateAdd(st)
+}
+
+// renumber has an SA go on with other numbers where it is. If it were taken out for
+// that and put back, the kernel would drop what came or went at that moment, and the
+// handset may be using it already.
+func renumber(st *netlink.XfrmState, numbers netlink.XfrmReplayState) error {
+	id := nl.XfrmUsersaId{Spi: nl.Swap32(uint32(st.Spi)), Family: uint16(nl.GetIPFamily(st.Dst)), Proto: uint8(st.Proto)}
+	id.Daddr.FromIP(st.Dst)
+	var rest [24]byte // of struct xfrm_aevent_id, which this message does not need
+	req := nl.NewNetlinkRequest(nl.XFRM_MSG_NEWAE, unix.NLM_F_REPLACE|unix.NLM_F_ACK)
+	req.AddRawData(slices.Concat(id.Serialize(), rest[:],
+		nl.NewRtAttr(nl.XFRMA_REPLAY_VAL, (&nl.XfrmReplayState{OSeq: numbers.OSeq, Seq: numbers.Seq, BitMap: numbers.BitMap}).Serialize()).Serialize()))
+	_, err := req.Execute(unix.NETLINK_XFRM, 0)
+	return err
+}
+
+// ReceivedBy is what has been received by an association by now, here and elsewhere.
+func (m *Manager) ReceivedBy(sa *SA) [toUE]Received {
+	out := sa.Received
+	if m.Disabled || m.h == nil || !sa.Kernel {
+		return out
+	}
+	for i, id := range sa.ids()[:toUE] {
+		if st, err := m.h.XfrmStateGet(id); err == nil && st.Replay != nil {
+			out[i] = out[i].With(Received{st.Replay.Seq, st.Replay.BitMap})
+		}
+	}
+	return out
+}
+
+func sameAlgo(a, b *netlink.XfrmStateAlgo) bool {
+	return a != nil && b != nil && a.Name == b.Name && bytes.Equal(a.Key, b.Key)
+}
+
+func recalledKey(a *netlink.XfrmStateAlgo) []byte {
+	if a == nil || len(a.Key) < 16 || !slices.ContainsFunc(a.Key, func(b byte) bool { return b != 0 }) {
+		return nil
+	}
+	return bytes.Clone(a.Key[:16]) // IK and CK lead what AuthAlgo and CryptAlgo make of them
+}
+
+// Recall completes an association that was restored without its keys: the kernel
+// has kept them, and its numbers say whose turn it is. It reports whether the
+// kernel has the association (Exists). The keys stay unknown on a host that tells
+// them to nobody.
+func (m *Manager) Recall(sa *SA) bool {
+	if m.Disabled || m.h == nil || !sa.Kernel {
+		return m.Exists(sa)
+	}
+	ids := sa.ids()
+	st, err := m.h.XfrmStateGet(ids[0])
+	if err != nil {
+		return false
+	}
+	sa.IK, sa.CK = recalledKey(st.Auth), recalledKey(st.Crypt)
+	for _, id := range ids[toUE:] {
+		if st, err := m.h.XfrmStateGet(id); err == nil && st.Replay != nil {
+			sa.Turn = max(sa.Turn, int(st.Replay.OSeq>>turnBits))
+		}
+	}
+	return true
 }
 
 // Remove deletes the SAs and policies and frees the SPIs.
@@ -493,11 +703,28 @@ func (m *Manager) Sweep(local []netip.Addr, ranges [][2]uint32, held []*SA) int 
 	if m.Disabled || m.h == nil || len(local) == 0 {
 		return 0
 	}
-	var keptStates []*netlink.XfrmState
-	var keptPolicies []*netlink.XfrmPolicy
+	// By what sameState and samePolicy go by: there can be very many of both.
+	type stateID struct {
+		dst string
+		spi int
+	}
+	type policyID struct {
+		dir          netlink.Dir
+		sport, dport int
+		src, dst     string
+	}
+	stateOf := func(st *netlink.XfrmState) stateID { return stateID{st.Dst.String(), st.Spi} }
+	policyOf := func(p *netlink.XfrmPolicy) policyID {
+		return policyID{p.Dir, p.SrcPort, p.DstPort, p.Src.String(), p.Dst.String()}
+	}
+	keptStates, keptPolicies := map[stateID]bool{}, map[policyID]bool{}
 	for _, sa := range held {
-		keptStates = append(keptStates, sa.ids()...)
-		keptPolicies = append(keptPolicies, sa.policies()...)
+		for _, st := range sa.ids() {
+			keptStates[stateOf(st)] = true
+		}
+		for _, p := range sa.policies() {
+			keptPolicies[policyOf(p)] = true
+		}
 	}
 	side := func(ip net.IP) int {
 		a, ok := netip.AddrFromSlice(ip)
@@ -531,7 +758,7 @@ func (m *Manager) Sweep(local []netip.Addr, ranges [][2]uint32, held []*SA) int 
 			if t.Proto != netlink.XFRM_PROTO_ESP || t.Mode != netlink.XFRM_MODE_TRANSPORT || t.Spi == 0 || t.Reqid != t.Spi || !ours(p.Src.IP, p.Dst.IP, t.Spi) {
 				continue
 			}
-			if slices.ContainsFunc(keptPolicies, func(k *netlink.XfrmPolicy) bool { return samePolicy(p, k) }) {
+			if keptPolicies[policyOf(p)] {
 				continue
 			}
 			if m.h.XfrmPolicyDel(p) == nil {
@@ -545,7 +772,7 @@ func (m *Manager) Sweep(local []netip.Addr, ranges [][2]uint32, held []*SA) int 
 			if st.Proto != netlink.XFRM_PROTO_ESP || st.Mode != netlink.XFRM_MODE_TRANSPORT || st.Spi == 0 || st.Reqid != st.Spi || !ours(st.Src, st.Dst, st.Spi) {
 				continue
 			}
-			if slices.ContainsFunc(keptStates, func(k *netlink.XfrmState) bool { return sameState(st, k) }) {
+			if keptStates[stateOf(st)] {
 				continue
 			}
 			if m.h.XfrmStateDel(st) == nil {

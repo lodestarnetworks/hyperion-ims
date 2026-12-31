@@ -18,6 +18,8 @@ import (
 // RatingStatus covers one node. Pending includes jobs in a worker or waiting
 // for retry. No customer identifiers or charging commands are exposed.
 type RatingStatus struct {
+	TrackGrants           bool   `json:"track_grants,omitempty"`
+	Unresolved            int    `json:"unresolved,omitempty"`
 	Enabled               bool   `json:"enabled"`
 	Durable               bool   `json:"durable"`
 	Blocked               bool   `json:"blocked"`
@@ -67,8 +69,8 @@ func (t *TAS) RatingStatus() RatingStatus {
 	s := q.state
 	s.Enabled = len(cfg.Command) > 0
 	s.Blocked = s.Blocked || (s.Enabled && (!q.ready || !q.matches(cfg)))
-	s.Degraded = s.Blocked || q.authorizationUnavailable || s.Retrying > 0 || (!s.Durable && s.CompletionFailures > 0)
-	if s.Enabled && (s.Authorizing >= s.MaxAuthorizing || s.Authorizing+s.Active+s.Pending >= s.MaxOutstanding) {
+	s.Degraded = s.Blocked || s.Unresolved > 0 || q.authorizationUnavailable || s.Retrying > 0 || (!s.Durable && s.CompletionFailures > 0)
+	if s.Enabled && (s.Authorizing >= s.MaxAuthorizing || s.Authorizing+s.Active+s.Pending+s.Unresolved >= s.MaxOutstanding) {
 		s.Degraded = true
 	}
 	return s
@@ -77,14 +79,14 @@ func (t *TAS) RatingStatus() RatingStatus {
 // Runtime changes must never silently downgrade durability or direct an
 // existing grant to a different provider. Restart to change those settings.
 func (q *ratingQueue) matches(cfg config.Rating) bool {
-	return q.state.Durable == cfg.DurableCompletion && (!q.state.Durable || slices.Equal(q.command, cfg.Command))
+	return q.state.TrackGrants == cfg.TrackGrants && (!cfg.TrackGrants || cfg.DurableCompletion) && q.state.Durable == cfg.DurableCompletion && (!q.state.Durable || slices.Equal(q.command, cfg.Command))
 }
 
 func (t *TAS) initRating(cfg config.Rating) {
 	q := &t.rating.queue
 	q.dir = filepath.Join(t.dir, "rating-completions")
 	q.command = cfg.Command
-	q.state = RatingStatus{Durable: cfg.DurableCompletion, MaxAuthorizing: cfg.MaxAuthorizing, MaxOutstanding: cfg.MaxOutstanding, CompletionWorkers: cfg.CompletionWorkers}
+	q.state = RatingStatus{TrackGrants: cfg.TrackGrants, Durable: cfg.DurableCompletion, MaxAuthorizing: cfg.MaxAuthorizing, MaxOutstanding: cfg.MaxOutstanding, CompletionWorkers: cfg.CompletionWorkers}
 	q.jobs = make(chan *settlement, cfg.MaxOutstanding)
 	q.retries = make(map[*settlement]*time.Timer)
 }
@@ -134,7 +136,7 @@ func (q *ratingQueue) admit(cfg config.Rating) bool {
 	defer q.mu.Unlock()
 	s := &q.state
 	if !q.ready || s.Blocked || !q.matches(cfg) || len(cfg.Command) == 0 ||
-		s.Authorizing >= s.MaxAuthorizing || s.Authorizing+s.Active+s.Pending >= s.MaxOutstanding {
+		s.Authorizing >= s.MaxAuthorizing || s.Authorizing+s.Active+s.Pending+s.Unresolved >= s.MaxOutstanding {
 		s.Rejected++
 		return false
 	}
@@ -143,8 +145,15 @@ func (q *ratingQueue) admit(cfg config.Rating) bool {
 }
 
 func (q *ratingQueue) authorized(allowed, failed bool) {
+	q.authorizationResult(allowed, failed, false)
+}
+
+func (q *ratingQueue) authorizationResult(allowed, failed, uncertain bool) {
 	q.mu.Lock()
 	q.state.Authorizing--
+	if uncertain {
+		q.state.Unresolved++
+	}
 	q.authorizationUnavailable = failed
 	if allowed {
 		q.state.Active++

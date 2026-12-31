@@ -46,20 +46,30 @@ import (
 
 // Frame is one message on a cluster link.
 type Frame struct {
-	Selective bool                `json:"sync1,omitempty"` // hello supports selective repair v1
-	Buckets   map[string][]byte   `json:"leaves,omitempty"`
-	T         string              `json:"t"`
-	ID        uint64              `json:"id,omitempty"`
-	Member    *Member             `json:"m,omitempty"`
-	Members   []Peer              `json:"ms,omitempty"`
-	Items     []Item              `json:"it,omitempty"`
-	Digest    map[string]string   `json:"dg,omitempty"`
-	Vers      map[string][]Ver    `json:"vs,omitempty"`
-	Want      map[string][]string `json:"w,omitempty"`
-	Sent      int64               `json:"ts,omitempty"`
-	Method    string              `json:"mt,omitempty"`
-	Body      json.RawMessage     `json:"b,omitempty"`
-	Err       string              `json:"e,omitempty"`
+	// A caller must opt in before a peer sends a reply in pieces.
+	ReplyParts  bool                `json:"reply_parts,omitempty"`
+	ReplyBinary bool                `json:"reply_binary,omitempty"` // permits binary pieces as well as JSON
+	Part        *replyPart          `json:"part,omitempty"`
+	splitReply  bool                // writer only, never set from the wire
+	CompactLegs bool                `json:"compact_legs,omitempty"` // greeting supports compact final mobile call records
+	Selective   bool                `json:"sync1,omitempty"`        // hello supports selective repair v1
+	Buckets     map[string][]byte   `json:"leaves,omitempty"`
+	T           string              `json:"t"`
+	ID          uint64              `json:"id,omitempty"`
+	Member      *Member             `json:"m,omitempty"`
+	Members     []Peer              `json:"ms,omitempty"`
+	Items       []Item              `json:"it,omitempty"`
+	Digest      map[string]string   `json:"dg,omitempty"`
+	Vers        map[string][]Ver    `json:"vs,omitempty"`
+	Want        map[string][]string `json:"w,omitempty"`
+	Sent        int64               `json:"ts,omitempty"`
+	Method      string              `json:"mt,omitempty"`
+	Body        json.RawMessage     `json:"b,omitempty"`
+	Err         string              `json:"e,omitempty"`
+
+	// written is no frame at all: the link's writer closes it when all that
+	// was queued before it has been written (Flush).
+	written chan struct{}
 }
 
 // maxFrame bounds a frame from a node that proved its identity (a request
@@ -75,6 +85,9 @@ const (
 var errFrameTooBig = errors.New("cluster: frame too large")
 
 func writeFrame(w io.Writer, f *Frame) error {
+	if f.Part != nil && f.Part.binary {
+		return writeBinaryReply(w, f)
+	}
 	b, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -99,11 +112,20 @@ func readFrame(r io.Reader) (*Frame, error) {
 // readFrameLimit reads a frame of at most limit bytes and returns its
 // size. A length over the limit is refused before anything is allocated.
 func readFrameLimit(r io.Reader, limit uint32) (*Frame, int, error) {
+	return readMessage(r, limit, false)
+}
+
+// Only the established, authenticated link reader accepts binary pieces.
+// Greetings, admissions and all original frame limits remain JSON only.
+func readMessage(r io.Reader, limit uint32, peer bool) (*Frame, int, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, 0, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
+	if peer && n&binaryReplyFlag != 0 {
+		return readBinaryReply(r, n&^binaryReplyFlag, limit)
+	}
 	if n > limit {
 		return nil, 0, errFrameTooBig
 	}
@@ -137,8 +159,8 @@ func readBody(r io.Reader, n int) ([]byte, error) {
 
 type tlsDialer struct{ timeout time.Duration }
 
-func (d *tlsDialer) dial(addr string, cfg *tls.Config) (*tls.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
+func (d *tlsDialer) dial(ctx context.Context, addr string, cfg *tls.Config) (*tls.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 	td := &tls.Dialer{NetDialer: &net.Dialer{Timeout: d.timeout, KeepAlive: 15 * time.Second, Control: dialControl}, Config: cfg}
 	c, err := td.DialContext(ctx, "tcp", addr)
@@ -172,11 +194,68 @@ type Member struct {
 	// to carry out a subscriber's transfer. Nodes built before the proof
 	// never send it.
 	TransferProof bool `json:"transfer_proof,omitempty"`
+	// Exits: the node's S-CSCF places calls to carriers for other cores, from
+	// a trunk's floating address that it holds. Nodes of earlier versions do
+	// not say so.
+	Exits bool `json:"exits,omitempty"`
+	// SPIs is where the node's P-CSCF takes the SPIs of security associations
+	// from ("4096-8192"), where its phones go with its address from node to
+	// node.
+	SPIs string `json:"spis,omitempty"`
+	// PolicyName is the name that such a P-CSCF opens its sessions at a PCRF
+	// under (its Diameter Origin-Host).
+	PolicyName string `json:"policy_name,omitempty"`
+
+	// Hears is whom the node takes for alive (standing.go). Nodes of
+	// earlier versions do not send it.
+	Hears map[string]Heard `json:"hears,omitempty"`
+	// Said is when the node said this, by its own steady clock: what it said
+	// before that counts no more. Only what came over one link is compared.
+	Said int64 `json:"said,omitempty"`
 
 	State string    `json:"state"` // alive, dead, left, joining
 	Seen  time.Time `json:"seen"`
 	RTT   int64     `json:"rtt_us"`
 	Self  bool      `json:"self,omitempty"`
+
+	// Filled in by Members (standing.go). Of a member this node has lost:
+	// the live members that still hear it, and whether nothing says yet
+	// that it has stopped. Of a live one: whether so long has passed since
+	// it confirmed a heartbeat of this node that it may soon take this node
+	// for dead.
+	HeardBy []string `json:"heard_by,omitempty"`
+	Unsure  bool     `json:"unsure,omitempty"`
+	Quiet   bool     `json:"quiet,omitempty"`
+	// Late says of a live member that it has not answered for half of
+	// dead_after, or not yet since it was linked: its greeting may have been
+	// held up on its way. That is enough to keep an address by, but not to take
+	// one: whether another node still holds it, this member may know by now.
+	Late bool `json:"-"`
+	// DirectClaims is set only by Members. A recent reply on this very
+	// link confirmed both the peer's mobile restart claims and its echo
+	// of our current claims. Claims learnt via a third node never qualify.
+	DirectClaims bool `json:"-"`
+	// Leased says of a dead member whose connection has closed that it may
+	// still be there, and cannot take this node for dead yet: a node that holds
+	// an address goes on counting it, but takes none by it.
+	Leased bool `json:"-"`
+	// Lost is by when a member that is not alive had stopped, or fallen silent:
+	// what comes from an address of its own after that comes from another node.
+	Lost time.Time `json:"-"`
+	// Stopped says of a dead member that its process has ended: its host says so.
+	Stopped bool `json:"-"`
+
+	joined   time.Time // when it came, or came back (Pool)
+	told     time.Time // when its last heartbeat came
+	proven   bool      // it has answered a heartbeat since it was linked (Late)
+	gone     time.Time // when this node lost it
+	lostAt   time.Time // when its link closed (zero: nothing came from it for dead_after)
+	ended    bool      // its host has refused a connection since: its process has ended (probe)
+	answered bool      // it took a connection after that (probe)
+	spared   time.Time // when this node last came back from a pause of its own (checkDead)
+	// Confirmed is when this node sent the last heartbeat that the member
+	// has answered: the member has heard it since.
+	Confirmed time.Time `json:"-"`
 }
 
 // Has reports whether the member runs a function.
@@ -203,6 +282,8 @@ type Options struct {
 	Heartbeat  time.Duration
 	DeadAfter  time.Duration
 	Tombstones time.Duration
+	// ShadowReplicas enables local, read-only registration placement estimates.
+	ShadowReplicas int
 	// AntiEntropy is how often each link compares contents (default 10s).
 	AntiEntropy time.Duration
 	// RenewCheck is how often the certificate's expiry is checked (6h).
@@ -226,17 +307,28 @@ type Cluster struct {
 	st   *store
 	info Info
 
-	mu       sync.RWMutex
-	self     Member
-	members  map[string]*Member
-	links    map[string]*link
+	epoch       time.Time // when this node started, by its steady clock (stamp)
+	mu          sync.RWMutex
+	self        Member
+	claimed     time.Time // when self's claims on floating addresses lapse (FloatingUntil)
+	claimsSince int64     // last local change or lapse, by this node's steady clock
+	met         bool      // see Met
+	members     map[string]*Member
+	heirs       map[string]*Member // Leave: the live members then
+	links       map[string]*link
+	// greeting counts, by peer, the connections on which the peer has
+	// proved its identity and the greetings are being exchanged: each may
+	// become the peer's link at any moment (dropLink).
+	greeting map[string]int
+	dialled  map[string]bool // the peers this node has a connection of its own to, or is making one
 	dialing  map[string]bool
 	addrName map[string]string // dialled address -> node name
 
-	hmu      sync.RWMutex
-	handlers map[string]func(Item)
-	batches  map[string]func([]Item)
-	rpcs     map[string]RPCHandler
+	hmu       sync.RWMutex
+	legacyLeg func(Item) (json.RawMessage, bool)
+	handlers  map[string]func(Item)
+	batches   map[string]func([]Item)
+	rpcs      map[string]RPCHandler
 
 	// An item from another node is stored and applied under its
 	// namespace's lock, and local changes are made under it, so that a
@@ -245,7 +337,7 @@ type Cluster struct {
 	nsLocks map[string]*sync.Mutex
 
 	pmu     sync.Mutex
-	pending map[uint64]pendingCall
+	pending map[uint64]*pendingCall
 
 	// pkiMu serialises changes to the node's certificates and trust
 	// bundle.
@@ -257,11 +349,19 @@ type Cluster struct {
 	queue      []Item
 	kick       chan struct{}
 
+	shadow  *placementShadow
 	statsFn atomic.Pointer[func() map[string]int64]
 	// OnMember is called when a member's state changes.
 	OnMember func(m Member, previous string)
+	// OnChange is called when anything an election among the members rests
+	// on may have changed: a member's state, its claims, or whom it hears.
+	// It must not block.
+	OnChange func()
+	// beat has the next heartbeat go out at once (hurry).
+	beat chan struct{}
 
 	sent, recv, applied atomic.Int64
+	replies             replyCounters
 	lastAE              atomic.Int64
 
 	// joinSlots admits the connections without a certificate (nodes
@@ -325,11 +425,17 @@ func New(opt Options) (*Cluster, error) {
 	if opt.Log == nil {
 		opt.Log = slog.Default()
 	}
-	c := &Cluster{opt: opt, log: opt.Log.With("component", "cluster"), st: newStore(),
-		members: map[string]*Member{}, links: map[string]*link{}, dialing: map[string]bool{}, addrName: map[string]string{},
-		handlers: map[string]func(Item){}, batches: map[string]func([]Item){}, rpcs: map[string]RPCHandler{}, pending: map[uint64]pendingCall{},
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), renewKick: make(chan struct{}, 1),
+	c := &Cluster{opt: opt, epoch: time.Now(), log: opt.Log.With("component", "cluster"), st: newStore(),
+		members: map[string]*Member{}, links: map[string]*link{}, greeting: map[string]int{}, dialled: map[string]bool{}, dialing: map[string]bool{}, addrName: map[string]string{},
+		handlers: map[string]func(Item){}, batches: map[string]func([]Item){}, rpcs: map[string]RPCHandler{}, pending: map[uint64]*pendingCall{},
+		kick: make(chan struct{}, 1), beat: make(chan struct{}, 1), stop: make(chan struct{}), renewKick: make(chan struct{}, 1),
 		joinSlots: make(chan struct{}, maxJoining)}
+	if opt.ShadowReplicas < 0 || opt.ShadowReplicas > maxShadowReplicas {
+		return nil, fmt.Errorf("cluster: shadow replicas must be between 0 and %d", maxShadowReplicas)
+	}
+	if opt.ShadowReplicas != 0 {
+		c.shadow = &placementShadow{stats: PlacementStats{Replicas: opt.ShadowReplicas}}
+	}
 	c.idp.Store(id)
 	c.info, _ = ReadInfo(opt.Dir)
 	// A revocation closes any link to the node at once.
@@ -344,6 +450,7 @@ func New(opt Options) (*Cluster, error) {
 	c.nsLock(nsCA, true)
 	c.nsLock(nsRevoked, true)
 	c.rpcs["cluster.renew"] = c.handleRenew
+	c.rpcs[partsRPC] = c.partsOf
 	n, maxRev, err := c.st.load(c.replicaPath(), time.Now())
 	c.clk.observe(maxRev)
 	if err != nil {
@@ -351,6 +458,8 @@ func New(opt Options) (*Cluster, error) {
 	} else if n > 0 {
 		c.log.Info("replicated state loaded", "items", n)
 	}
+	_, err = os.Stat(c.peersPath()) // written when a link has come up
+	c.met = len(c.info.Peers) == 0 || !errors.Is(err, os.ErrNotExist)
 	for _, p := range c.loadPeers() {
 		if p.Name != c.self.Name && ValidName(p.Name) {
 			c.members[p.Name] = &Member{Name: p.Name, Addr: p.Addr, Site: p.Site, State: "dead"}
@@ -398,6 +507,25 @@ func (c *Cluster) Secret() []byte {
 	return b
 }
 
+// Leave is called when this node is about to stop. What its functions still
+// send to a pool goes to the nodes that are there now, also once the links to
+// them have closed, and to this node only when they do not answer.
+func (c *Cluster) Leave() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.heirs = map[string]*Member{}
+	for name, m := range c.members {
+		if m.State == "alive" {
+			cp := *m
+			c.heirs[name] = &cp
+		}
+	}
+}
+
+// Stopping reports whether the node is leaving: what it writes from now on
+// may not reach the others.
+func (c *Cluster) Stopping() bool { return c.stopped.Load() }
+
 // Done is closed when the node stops.
 func (c *Cluster) Done() <-chan struct{} { return c.stop }
 
@@ -434,6 +562,29 @@ func (c *Cluster) SetLocal(roles []string, sip map[string][]string, wants []stri
 	c.mu.Unlock()
 }
 
+// SetExits publishes that this node's S-CSCF places calls to carriers for other
+// cores (Member.Exits). It is set before Start.
+func (c *Cluster) SetExits(on bool) {
+	c.mu.Lock()
+	c.self.Exits = on
+	c.mu.Unlock()
+}
+
+// SetSPIs publishes the range of the P-CSCF's SPIs (Member.SPIs). It is set
+// before Start.
+func (c *Cluster) SetSPIs(r string) {
+	c.mu.Lock()
+	c.self.SPIs = r
+	c.mu.Unlock()
+}
+
+// SetPolicyName publishes the P-CSCF's name at a PCRF (Member.PolicyName).
+func (c *Cluster) SetPolicyName(name string) {
+	c.mu.Lock()
+	c.self.PolicyName = name
+	c.mu.Unlock()
+}
+
 // SetTransferProof publishes whether this node's P-CSCF gives the proof
 // of its handsets' transfers (Member.TransferProof; sent with its next
 // heartbeat).
@@ -444,11 +595,44 @@ func (c *Cluster) SetTransferProof(on bool) {
 }
 
 // SetFloating publishes this node's claims on floating addresses (sent
-// with its next heartbeat).
+// at once when they changed, and with every heartbeat).
 func (c *Cluster) SetFloating(claims []failover.Claim) {
 	c.mu.Lock()
+	changed := !slices.Equal(c.self.Floating, claims)
+	if changed {
+		c.claimsSince = c.stamp(time.Now())
+	}
 	c.self.Floating = append([]failover.Claim(nil), claims...)
 	c.mu.Unlock()
+	if changed {
+		c.hurry()
+	}
+}
+
+// Met reports whether this node knows its cluster: it began it, or has been
+// linked to another node of it, in this run or an earlier one. One that has just
+// joined does not know before that who else there is, and what they hold.
+func (c *Cluster) Met() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.met
+}
+
+// FloatingUntil has this node's claims on floating addresses lapse at t,
+// unless it is called again before. A process that was frozen meanwhile, or
+// whose elections have stopped, must not go on claiming an address that its
+// interface has lost: the others would leave it there, or give way to it.
+func (c *Cluster) FloatingUntil(t time.Time) {
+	c.mu.Lock()
+	again := !c.claimed.IsZero() && time.Now().After(c.claimed)
+	if again {
+		c.claimsSince = c.stamp(time.Now())
+	}
+	c.claimed = t
+	c.mu.Unlock()
+	if again {
+		c.hurry()
+	}
 }
 
 // SetStats installs the function that reports this node's figures.
@@ -543,6 +727,10 @@ func (c *Cluster) Stop() {
 	if c.stopped.Swap(true) {
 		return
 	}
+	// A last heartbeat, before anything else that waits: it says that this node
+	// has given its addresses up. The others act on it at once, and on the
+	// goodbye when they have applied what came before that.
+	c.ping(time.Now())
 	// Queue all pending changes before the peer processes our departure.
 	// Link writers deliver these frames in FIFO order.
 	c.flushQueue()
@@ -605,20 +793,26 @@ wait:
 	default:
 		c.log.Info("replicated state saved in full", "items", sv.items, "large", sv.large)
 	}
-	c.savePeers()
+	if c.Met() {
+		c.savePeers()
+	}
 }
 
 // ---------------------------------------------------------------- links
 
 type link struct {
-	c         *Cluster
-	name      string
-	nc        net.Conn
-	outbound  bool
-	selective bool
-	out       chan *Frame
-	quit      chan struct{}
-	once      sync.Once
+	c           *Cluster
+	name        string
+	nc          net.Conn
+	outbound    bool
+	selective   bool
+	compactLegs bool // immutable after the greeting
+	out         chan *Frame
+	urgent      chan *Frame // heartbeats and their answers: they pass what is queued in out
+	quit        chan struct{}
+	once        sync.Once
+	stepMu      sync.Mutex
+	step        map[string]*progress // by namespace, how far this node is in step (InStep)
 	// work holds the frames the link's worker applies in the order they
 	// came (replicated items and repair): the reader goes on reading,
 	// heartbeats included, while they are applied. backlog counts them,
@@ -628,6 +822,11 @@ type link struct {
 	// heard is when the last bytes came from the peer (unix ns), or when
 	// the peer's goodbye last waited for the frames before it (settle).
 	heard atomic.Int64
+	// Ping outstanding on this link and the last direct confirmation
+	// of the present restart claims. The latter is guarded by c.mu.
+	claimPing  atomic.Int64
+	claimReply int64
+	replyBytes int // incomplete replies on this link, under c.pmu
 }
 
 type queuedFrame struct {
@@ -694,7 +893,7 @@ func (c *Cluster) backlogOf(name string) *backlog {
 
 // newLink makes the link to a peer over nc.
 func (c *Cluster) newLink(name string, nc net.Conn, outbound, selective bool) *link {
-	return &link{c: c, name: name, nc: nc, outbound: outbound, selective: selective, out: make(chan *Frame, 4096),
+	return &link{c: c, name: name, nc: nc, outbound: outbound, selective: selective, out: make(chan *Frame, 4096), urgent: make(chan *Frame, 256),
 		quit: make(chan struct{}), work: make(chan queuedFrame, maxQueued), backlog: c.backlogOf(name)}
 }
 
@@ -704,8 +903,12 @@ func (l *link) send(f *Frame) bool {
 		return false
 	default:
 	}
+	out := l.out
+	if f.T == "ping" || f.T == "pong" {
+		out = l.urgent
+	}
 	select {
-	case l.out <- f:
+	case out <- f:
 		return true
 	case <-l.quit:
 		return false
@@ -717,27 +920,58 @@ func (l *link) send(f *Frame) bool {
 
 func (l *link) writer() {
 	bw := bufio.NewWriterSize(deadlineWriter{nc: l.nc, wait: writeWait}, 64<<10)
+	var parts replyWriter
 	for {
-		select {
-		case f := <-l.out:
-			if err := writeFrame(bw, f); err != nil {
-				if errors.Is(err, errFrameTooBig) {
-					l.c.log.Warn("frame too large, dropped", "peer", l.name, "type", f.T)
-					continue
-				}
+		f, soon := parts.next(l)
+		if f == nil {
+			return
+		}
+		if f.written != nil {
+			if err := bw.Flush(); err != nil {
 				l.close("write: " + err.Error())
 				return
 			}
-			l.c.sent.Add(1)
-			if len(l.out) == 0 {
-				if err := bw.Flush(); err != nil {
-					l.close("write: " + err.Error())
-					return
-				}
+			close(f.written)
+			continue
+		}
+		if err := writeFrame(bw, f); err != nil {
+			if errors.Is(err, errFrameTooBig) {
+				l.c.log.Warn("frame too large, dropped", "peer", l.name, "type", f.T)
+				continue
 			}
-		case <-l.quit:
+			l.close("write: " + err.Error())
 			return
 		}
+		l.c.sent.Add(1)
+		if soon || len(l.out) == 0 {
+			if err := bw.Flush(); err != nil {
+				l.close("write: " + err.Error())
+				return
+			}
+			if soon && parts.reply != nil {
+				l.c.replies.priority.Add(1)
+			}
+		}
+	}
+}
+
+// next waits for the next frame to write, heartbeats and their answers (soon)
+// first: a node that holds an address counts the answers, and those must not
+// wait for the seconds that a burst of replicated data takes on a slow link. It
+// returns nil when the link has closed.
+func (l *link) next() (f *Frame, soon bool) {
+	select {
+	case f = <-l.urgent:
+		return f, true
+	default:
+	}
+	select {
+	case f = <-l.urgent:
+		return f, true
+	case f = <-l.out:
+		return f, false
+	case <-l.quit:
+		return nil, false
 	}
 }
 
@@ -796,7 +1030,7 @@ func (l *link) reader() {
 	defer safe.Handle(l.c.log, where, func(any) { l.close("reader failed") })
 	br := bufio.NewReaderSize(&progressReader{l: l, idle: 3 * l.c.opt.DeadAfter}, 64<<10)
 	for {
-		f, n, err := readFrameLimit(br, maxFrame)
+		f, n, err := readMessage(br, maxFrame, true)
 		if err != nil {
 			l.close("read: " + err.Error())
 			return
@@ -951,7 +1185,10 @@ func (l *link) close(why string) {
 // dialled by the node with the smaller name.
 func (c *Cluster) keep(l *link) bool { return l.outbound == (c.self.Name < l.name) }
 
-func (c *Cluster) addLink(l *link, m *Member) bool {
+// addLink makes a connection the link to a member, whose greeting is m. begun is
+// when the greetings began: the member was there then. Its greeting may have been
+// held up on its way since.
+func (c *Cluster) addLink(l *link, m *Member, begun time.Time) bool {
 	c.mu.Lock()
 	if c.stopped.Load() {
 		c.mu.Unlock()
@@ -969,24 +1206,57 @@ func (c *Cluster) addLink(l *link, m *Member) bool {
 	// before Stop (which sets c.stopped, then takes c.mu) waits for it.
 	c.applying.Add(1)
 	prev := ""
+	var gone *Member
 	cur := c.members[l.name]
 	if cur != nil {
 		prev = cur.State
+		if prev == "alive" && !cur.Started.IsZero() && !m.Started.IsZero() && !cur.Started.Equal(m.Started) {
+			// The peer started again before its loss was noticed. What
+			// ran on it is gone all the same.
+			cp := *cur
+			cp.State, prev = "dead", "dead"
+			gone = &cp
+		}
 	}
 	nm := *m
 	nm.State, nm.Seen, nm.Self = "alive", time.Now(), false
+	nm.told, nm.Confirmed, nm.joined = begun, begun, nm.Seen
+	if prev == "alive" {
+		nm.joined = cur.joined
+	} else if nm.Seen.Sub(c.self.Started) < newFor*c.opt.Heartbeat {
+		nm.joined = nm.Started // this node is the new one, unless both are
+	}
+	if nm.Hears != nil {
+		nm.Hears[c.self.Name] = Heard{} // it has just read this node's greeting
+	}
 	if cur != nil {
 		nm.RTT = cur.RTT
 	}
 	c.members[l.name] = &nm
+	c.met = true
+	// The heartbeat and link reader can update the published member as
+	// soon as we unlock. Notify with the state at the instant it joined.
+	arrival := nm
 	c.mu.Unlock()
+	if gone != nil {
+		c.memberChanged(*gone, "alive")
+	}
 	if prev != "alive" {
-		c.memberChanged(nm, prev)
+		c.memberChanged(arrival, prev)
 	}
 	c.savePeers()
 	return true
 }
 
+// dropLink forgets a link that closed, and with it takes the peer for dead:
+// a node whose process ends is noticed at once. Not so while another
+// connection to the peer is being greeted. Two nodes that dial each other
+// at the same time have two connections, and the one that settles on the
+// second closes the first, which can be seen here before the greeting on
+// the second has been read. The peer was never away then, and reporting it
+// lost, if only for an instant, would drop its calls' state and could let
+// another node take a floating address it holds. That connection decides:
+// it becomes the link, or fails (greeted), or dead_after passes.
 func (c *Cluster) dropLink(l *link, why string) {
 	c.mu.Lock()
 	if c.links[l.name] != l {
@@ -995,22 +1265,69 @@ func (c *Cluster) dropLink(l *link, why string) {
 	}
 	delete(c.links, l.name)
 	var changed *Member
-	prev := ""
-	if m := c.members[l.name]; m != nil && m.State == "alive" {
-		prev = m.State
-		m.State = "dead"
-		cp := *m
-		changed = &cp
+	moving := c.greeting[l.name] > 0
+	if !moving {
+		changed = c.lostLocked(l.name)
 	}
 	c.mu.Unlock()
-	c.log.Info("cluster link closed", "peer", l.name, "reason", why)
+	c.log.Info("cluster link closed", "peer", l.name, "reason", why, "replaced", moving)
 	if changed != nil {
-		c.memberChanged(*changed, prev)
+		c.memberChanged(*changed, "alive")
+	}
+}
+
+// lostLocked marks a live member whose connection closed dead, and returns
+// it to be reported (nil when it was not alive). c.mu is held.
+func (c *Cluster) lostLocked(name string) *Member {
+	m := c.members[name]
+	if m == nil || m.State != "alive" {
+		return nil
+	}
+	m.State, m.lostAt, m.answered, m.ended = "dead", time.Now(), false, false
+	m.gone = m.lostAt
+	cp := *m
+	return &cp
+}
+
+// greet notes a connection on which the peer has proved its identity.
+func (c *Cluster) greet(name string) {
+	c.mu.Lock()
+	if c.greeting == nil {
+		c.greeting = map[string]int{}
+	}
+	c.greeting[name]++
+	c.mu.Unlock()
+}
+
+// greeted ends what greet began: the connection is the peer's link now, or
+// it failed. A peer left with neither a link nor another connection being
+// greeted is lost.
+func (c *Cluster) greeted(name string) {
+	c.mu.Lock()
+	var changed *Member
+	if c.greeting[name]--; c.greeting[name] <= 0 {
+		delete(c.greeting, name)
+		if c.links[name] == nil {
+			changed = c.lostLocked(name)
+		}
+	}
+	c.mu.Unlock()
+	if changed != nil {
+		c.log.Info("cluster peer lost: its other connection failed", "peer", name)
+		c.memberChanged(*changed, "alive")
 	}
 }
 
 func (c *Cluster) memberChanged(m Member, prev string) {
 	c.log.Info("cluster member", "node", m.Name, "site", m.Site, "state", m.State, "was", prev)
+	// The others wait for this node's word on whom it hears.
+	c.hurry()
+	c.changed()
+	// Only lostLocked sets lostAt. Confirm a closed link while OnMember
+	// clears the peer's calls, so that cleanup cannot delay the election.
+	if m.State == "dead" && !m.lostAt.IsZero() {
+		go c.probe(m)
+	}
 	if f := c.OnMember; f != nil {
 		f(m, prev)
 	}
@@ -1156,20 +1473,8 @@ func (c *Cluster) runLink(nc *tls.Conn, outbound bool) {
 		nc.Close()
 		return
 	}
-	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
-	self := c.selfCopy()
-	if err := writeFrame(nc, &Frame{T: "hello", Member: &self, Selective: true}); err != nil {
-		nc.Close()
-		return
-	}
-	f, err := readFrame(nc)
-	if err != nil || f.T != "hello" || f.Member == nil || f.Member.Name != name {
-		nc.Close()
-		return
-	}
-	_ = nc.SetDeadline(time.Time{})
-	l := c.newLink(name, nc, outbound, f.Selective)
-	if !c.addLink(l, f.Member) {
+	l := c.exchangeGreetings(nc, name, outbound)
+	if l == nil {
 		nc.Close()
 		return
 	}
@@ -1179,8 +1484,43 @@ func (c *Cluster) runLink(nc *tls.Conn, outbound bool) {
 	l.reader()
 }
 
+// exchangeGreetings greets a peer that has proved to be name and makes the
+// connection its link, or returns nil when it is not to be one.
+func (c *Cluster) exchangeGreetings(nc *tls.Conn, name string, outbound bool) *link {
+	// The peer closes its other connection to this node only after it has
+	// read the greeting sent here, so this is noted before that goes out.
+	begun := time.Now()
+	c.greet(name)
+	defer c.greeted(name)
+	if c.stopped.Load() {
+		// It has said goodbye. A greeting would bring it back to life at a
+		// peer that dials again, and its end would then look like a failure.
+		return nil
+	}
+	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
+	self := c.selfNow()
+	if err := writeFrame(nc, &Frame{T: "hello", Member: &self, Selective: true, CompactLegs: true}); err != nil {
+		return nil
+	}
+	f, err := readFrame(nc)
+	if err != nil || f.T != "hello" || f.Member == nil || f.Member.Name != name {
+		return nil
+	}
+	_ = nc.SetDeadline(time.Time{})
+	l := c.newLink(name, nc, outbound, f.Selective)
+	l.compactLegs = f.CompactLegs
+	if !c.addLink(l, f.Member, begun) {
+		return nil
+	}
+	if c.revoked(name) { // during the greeting, when Revoke did not see this link
+		c.ForgetNode(name)
+	}
+	return l
+}
+
 func (c *Cluster) linkUp(l *link) {
 	l.send(&Frame{T: "members", Members: c.peerList()})
+	c.hurry() // its answer counts for more than its greeting (Member.Late)
 	if b := l.backlog; b != nil && b.dropped.Load() > 0 && b.bytes.Load() == 0 {
 		// Frames that came over an earlier link were left out: this node
 		// fetches them, whichever node starts repairs.
@@ -1190,10 +1530,18 @@ func (c *Cluster) linkUp(l *link) {
 	c.startRepair(l)
 }
 
-func (c *Cluster) selfCopy() Member {
+func (c *Cluster) localMember() Member {
 	c.mu.RLock()
 	m := c.self
+	if !c.claimed.IsZero() && time.Now().After(c.claimed) {
+		m.Floating = nil
+	}
 	c.mu.RUnlock()
+	return m
+}
+
+func (c *Cluster) selfCopy() Member {
+	m := c.localMember()
 	if f := c.statsFn.Load(); f != nil {
 		m.Stats = (*f)()
 	}
@@ -1251,6 +1599,16 @@ func (c *Cluster) dialLoop(addr string) {
 	defer c.wg.Done()
 	backoff := 250 * time.Millisecond
 	d := &tlsDialer{timeout: 5 * time.Second}
+	// A host that is gone lets a dial wait for its timeout. Stop does not.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-c.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	for {
 		select {
 		case <-c.stop:
@@ -1263,7 +1621,7 @@ func (c *Cluster) dialLoop(addr string) {
 			}
 			continue
 		}
-		nc, err := d.dial(addr, c.clientTLS())
+		nc, err := d.dial(ctx, addr, c.clientTLS())
 		if err != nil {
 			if !c.sleep(backoff) {
 				return
@@ -1275,13 +1633,33 @@ func (c *Cluster) dialLoop(addr string) {
 		if name, err := c.ident().verifyPeer(nc.ConnectionState().PeerCertificates); err == nil {
 			c.mu.Lock()
 			c.addrName[addr] = name
+			// A peer known by two addresses (a host name, a second network)
+			// has two of these loops. One connection of this node's own is
+			// enough: of two dialled by the same node the ends could not
+			// agree which to keep (keep), and each would close the other's.
+			taken := c.dialled[name] || c.links[name] != nil && c.links[name].outbound
+			if !taken {
+				c.dialled[name] = true
+			}
 			c.mu.Unlock()
 			if name == c.self.Name {
 				nc.Close()
 				return
 			}
+			if taken {
+				nc.Close()
+				if !c.sleep(c.opt.Heartbeat) {
+					return
+				}
+				continue
+			}
+			c.runLink(nc, true)
+			c.mu.Lock()
+			delete(c.dialled, name)
+			c.mu.Unlock()
+		} else {
+			nc.Close()
 		}
-		c.runLink(nc, true)
 		if !c.sleep(100 * time.Millisecond) {
 			return
 		}
@@ -1313,33 +1691,68 @@ func (c *Cluster) dispatch(l *link, f *Frame) {
 // link replaced since, which must not mark its successor as departed or
 // overwrite the new member's heartbeat, and is ignored.
 func (c *Cluster) received(l *link, f *Frame) bool {
+	ok, news, pass := c.note(l, f)
+	if news {
+		c.changed()
+	}
+	if pass {
+		c.hurry()
+	}
+	return ok
+}
+
+// note is received, without telling anyone: news reports that the peer
+// claims or hears something else than before, and pass that the others may have
+// to go by this node's word at once. One that cannot hear a node that has just
+// taken an address would take it as well until this one's next heartbeat. So
+// would one that goes by what this node said of a holder that has been silent
+// for long, and is heard here again.
+func (c *Cluster) note(l *link, f *Frame) (ok, news, pass bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.links[l.name] != l {
-		return false
+		return false, false, false
 	}
 	if m := c.members[l.name]; m != nil {
+		pass = time.Since(m.Seen) > max(c.opt.DeadAfter-2*c.opt.Heartbeat, c.opt.Heartbeat*3/2)
 		m.Seen = time.Now()
-		if f.T == "ping" && f.Member != nil && f.Member.Name == l.name {
-			rtt := m.RTT
-			nm := *f.Member
-			nm.State, nm.Seen, nm.RTT, nm.Self = "alive", time.Now(), rtt, false
+		// What it said later may come first: heartbeats and answers are written
+		// side by side.
+		if w := f.Member; w != nil && w.Name == l.name && (f.T == "ping" || f.T == "pong") && (w.Said == 0 || w.Said >= m.Said) {
+			nm := *w
+			if f.T == "pong" {
+				nm = *m
+				nm.Floating, nm.Hears, nm.Said = w.Floating, w.Hears, w.Said
+			}
+			nm.State, nm.Seen, nm.RTT, nm.Self = "alive", time.Now(), m.RTT, false
+			nm.told, nm.Confirmed, nm.joined, nm.proven = nm.Seen, m.Confirmed, m.joined, m.proven
+			news = !sameStanding(m, &nm)
+			pass = pass || !slices.Equal(m.Floating, nm.Floating)
+			c.noteClaimsLocked(l, f, m, &nm)
 			*m = nm
 		}
 	}
-	return true
+	return true, news, pass && len(c.links) > 1
 }
 
 // handle acts on a frame.
 func (c *Cluster) handle(l *link, f *Frame) {
 	switch f.T {
 	case "ping":
-		l.send(&Frame{T: "pong", Sent: f.Sent})
+		w := c.word()
+		l.send(&Frame{T: "pong", Sent: f.Sent, Member: &w})
 	case "pong":
 		if f.Sent > 0 {
-			rtt := time.Since(time.Unix(0, f.Sent)).Microseconds()
+			took := time.Duration(c.stamp(time.Now()) - f.Sent)
+			rtt := took.Microseconds()
+			first := false
 			c.mu.Lock()
 			if m := c.members[l.name]; m != nil {
+				if at := time.Now().Add(-took); at.After(m.Confirmed) && took >= 0 {
+					m.Confirmed = at
+				}
+				first = !m.proven
+				m.proven = true
 				if m.RTT == 0 {
 					m.RTT = rtt
 				} else {
@@ -1347,6 +1760,9 @@ func (c *Cluster) handle(l *link, f *Frame) {
 				}
 			}
 			c.mu.Unlock()
+			if first {
+				c.changed()
+			}
 		}
 	case "members":
 		for _, p := range f.Members {
@@ -1374,17 +1790,8 @@ func (c *Cluster) handle(l *link, f *Frame) {
 		c.onWant(l, f.Want)
 	case "rpc":
 		go c.onRPC(l, f)
-	case "rpcr":
-		// Only the node a call went to answers it, on the link it went on.
-		c.pmu.Lock()
-		p, ok := c.pending[f.ID]
-		if ok && p.l == l {
-			delete(c.pending, f.ID)
-		}
-		c.pmu.Unlock()
-		if ok && p.l == l {
-			p.ch <- f
-		}
+	case "rpcr", "rpcr1":
+		c.receiveReply(l, f)
 	case "bye":
 		c.mu.Lock()
 		if c.links[l.name] != l {
@@ -1429,26 +1836,20 @@ func (c *Cluster) learn(p Peer) {
 
 func (c *Cluster) heartbeat() {
 	defer c.wg.Done()
-	t := time.NewTicker(c.opt.Heartbeat)
+	t := time.NewTicker(c.pingEvery())
 	defer t.Stop()
 	n := 0
 	lastAE := time.Now()
+	last := time.Now() // when this loop last got round
 	for {
 		select {
 		case <-c.stop:
 			return
+		case <-c.beat:
+			c.ping(time.Now())
 		case now := <-t.C:
 			n++
-			self := c.selfCopy()
-			c.mu.RLock()
-			ls := make([]*link, 0, len(c.links))
-			for _, l := range c.links {
-				ls = append(ls, l)
-			}
-			c.mu.RUnlock()
-			for _, l := range ls {
-				l.send(&Frame{T: "ping", Member: &self, Sent: now.UnixNano()})
-			}
+			ls := c.ping(time.Now()) // the ticker's time can be long past on a busy host
 			if n%5 == 0 {
 				ps := c.peerList()
 				for _, l := range ls {
@@ -1462,29 +1863,61 @@ func (c *Cluster) heartbeat() {
 				}
 				c.lastAE.Store(now.UnixNano())
 			}
-			c.checkDead(now)
+			c.checkDead(now, last)
 			c.st.purge(now)
+			last = time.Now()
 		}
 	}
 }
 
-func (c *Cluster) checkDead(now time.Time) {
+// ping sends a heartbeat on every link, and returns the links.
+func (c *Cluster) ping(now time.Time) []*link {
+	self := c.selfNow()
+	sent := c.stamp(now)
+	c.mu.RLock()
+	ls := make([]*link, 0, len(c.links))
+	for _, l := range c.links {
+		ls = append(ls, l)
+	}
+	c.mu.RUnlock()
+	for _, l := range ls {
+		if len(self.Floating) != 0 {
+			l.claimPing.Store(sent)
+		}
+		l.send(&Frame{T: "ping", Member: &self, Sent: sent})
+	}
+	return ls
+}
+
+// checkDead takes the peers nothing has come from for dead_after for dead.
+// last is when it could last have looked. A node that could not run in
+// between, on a paused virtual machine or an overloaded host, finds their
+// heartbeats waiting for it: it judges nobody by its own pause, and gives
+// them dead_after to be heard.
+func (c *Cluster) checkDead(now, last time.Time) {
 	var dead []*link
 	var changed []Member
 	c.mu.Lock()
+	// Taken with the lock held: waiting for it is part of the pause.
+	if pause := time.Since(last); pause > c.opt.Heartbeat+c.opt.DeadAfter/2 {
+		for _, m := range c.members {
+			m.spared = time.Now() // not Seen: others go by whom this node really heard
+		}
+		c.mu.Unlock()
+		c.log.Warn("this node could not run for a while: the other nodes are not judged by it", "pause", pause.Round(time.Millisecond).String())
+		return
+	}
 	for name, m := range c.members {
 		if m.State != "alive" {
 			continue
 		}
-		// Anything from the peer, a heartbeat or part of a large frame,
-		// shows it alive.
-		if l := c.links[name]; l != nil {
-			if h := l.heard.Load(); h > 0 && time.Unix(0, h).After(m.Seen) {
-				m.Seen = time.Unix(0, h)
-			}
+		m.Seen = c.lastHeardLocked(m)
+		since := m.Seen
+		if m.spared.After(since) {
+			since = m.spared
 		}
-		if now.Sub(m.Seen) > c.opt.DeadAfter {
-			m.State = "dead"
+		if now.Sub(since) > c.opt.DeadAfter {
+			m.State, m.lostAt, m.ended, m.gone = "dead", time.Time{}, false, time.Now()
 			changed = append(changed, *m)
 			if l := c.links[name]; l != nil {
 				dead = append(dead, l)
@@ -1602,6 +2035,9 @@ func (c *Cluster) Drop(ns, key string) { c.st.forget(ns, key) }
 // Get returns an item.
 func (c *Cluster) Get(ns, key string) (Item, bool) { return c.st.get(ns, key) }
 
+// Count is how many items a namespace has (without deleted ones).
+func (c *Cluster) Count(ns string) int { return c.st.count(ns) }
+
 // Items lists a namespace's items (deleted ones included).
 func (c *Cluster) Items(ns string) []Item { return c.st.items(ns) }
 
@@ -1628,6 +2064,45 @@ func (c *Cluster) flusher() {
 	}
 }
 
+// Flush sends what this node has published in a namespace to the nodes that
+// want it now, rather than with what else is published within the next few
+// milliseconds, and returns when the kernel has it. It goes out then even if
+// this process ends at that moment. A link that does not get to it within wait
+// is not waited for.
+func (c *Cluster) Flush(ns string, wait time.Duration) {
+	c.flushQueue()
+	written := map[*link]chan struct{}{}
+	c.mu.RLock()
+	for name, l := range c.links {
+		if m := c.members[name]; m != nil && m.WantsNS(ns) {
+			written[l] = make(chan struct{})
+		}
+	}
+	c.mu.RUnlock()
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	for l, ch := range written {
+		select {
+		case l.out <- &Frame{written: ch}:
+		default:
+			delete(written, l) // its queue is full
+		}
+	}
+	for l, ch := range written {
+		select {
+		case <-ch:
+		case <-l.quit:
+		case <-t.C:
+			return
+		}
+	}
+}
+
+type publicationTarget struct {
+	l *link
+	m Member
+}
+
 // Serialise batch delivery with the shutdown drain, including a batch
 // already removed from the queue but not yet submitted to each link.
 func (c *Cluster) flushQueue() {
@@ -1641,14 +2116,11 @@ func (c *Cluster) flushQueue() {
 		return
 	}
 	c.mu.RLock()
-	type target struct {
-		l *link
-		m Member
-	}
-	ts := make([]target, 0, len(c.links))
+	self := c.self
+	ts := make([]publicationTarget, 0, len(c.links))
 	for name, l := range c.links {
 		if m := c.members[name]; m != nil {
-			ts = append(ts, target{l, *m})
+			ts = append(ts, publicationTarget{l, *m})
 		}
 	}
 	c.mu.RUnlock()
@@ -1664,6 +2136,9 @@ func (c *Cluster) flushQueue() {
 			}
 		}
 		c.sendItems(t.l, batch)
+	}
+	if c.shadow != nil {
+		safe.Run(c.log, "cluster placement comparison", func() { c.shadow.observe(self, ts, q) })
 	}
 }
 
@@ -1901,7 +2376,52 @@ func (c *Cluster) onWant(l *link, want map[string][]string) {
 	c.sendItems(l, out)
 }
 
+// LegacyLegs installs the encoder for peers whose greeting did not
+// advertise compact leg support. It must preserve the record's meaning.
+func (c *Cluster) LegacyLegs(encode func(Item) (json.RawMessage, bool)) {
+	c.hmu.Lock()
+	c.legacyLeg = encode
+	c.hmu.Unlock()
+}
+
+// A link can be new or returning long after a call ended. Convert only at
+// send time, including anti-entropy repairs. Never change the stored item or
+// a slice shared with another link. Version hashes cover item identity,
+// revision and deletion state, which are the same for both encodings.
+func (c *Cluster) olderLegs(items []Item) []Item {
+	c.hmu.RLock()
+	encode := c.legacyLeg
+	c.hmu.RUnlock()
+	if encode == nil {
+		return items
+	}
+	var out []Item
+	for i, it := range items {
+		data, ok := encode(it)
+		if !ok || data != nil {
+			if out == nil {
+				out = make([]Item, i, len(items))
+				copy(out, items[:i])
+			}
+			if !ok {
+				continue
+			}
+			it.Data = data
+		}
+		if out != nil {
+			out = append(out, it)
+		}
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}
+
 func (c *Cluster) sendItems(l *link, items []Item) {
+	if !l.compactLegs && len(items) > 0 {
+		items = c.olderLegs(items)
+	}
 	// The enqueue/repair slices are immutable after publication. Share
 	// segments with the writer, and never combine a large value with its
 	// neighbours at the cost of exceeding the receiver's frame limit.
@@ -1910,7 +2430,7 @@ func (c *Cluster) sendItems(l *link, items []Item) {
 		for n < len(items) && n < repairBatch {
 			it := items[n]
 			add := len(it.Data) + 6*(len(it.NS)+len(it.Key)+len(it.Node)) + 128
-			if n > 0 && size+add > 4<<20 {
+			if n > 0 && size+add > 512<<10 { // no heartbeat passes a frame that is on its way
 				break
 			}
 			size += add
@@ -1964,8 +2484,12 @@ func (c *Cluster) onRPC(l *link, f *Frame) {
 		b, err := json.Marshal(res)
 		if err != nil {
 			rep.Err = err.Error()
+		} else if len(b) > maxReplyBody {
+			rep.Err = errFrameTooBig.Error()
 		} else {
 			rep.Body = b
+			rep.splitReply = f.ReplyParts && len(b) > replyPiece
+			rep.ReplyBinary = rep.splitReply && f.ReplyBinary
 		}
 	}
 	l.send(rep)
@@ -1976,6 +2500,11 @@ func (c *Cluster) onRPC(l *link, f *Frame) {
 type pendingCall struct {
 	ch chan *Frame
 	l  *link
+	// Only the reader appends pieces. After the last one the caller
+	// owns them and decodes the response off the link reader.
+	segmented, binary bool
+	total, received   int
+	pieces            [][]byte
 }
 
 // Call runs a method on another node and decodes its answer into out.
@@ -1984,6 +2513,7 @@ func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) er
 	l := c.links[node]
 	c.mu.RUnlock()
 	if l == nil {
+		c.replies.unavailable.Add(1)
 		return ErrUnreachable
 	}
 	body, err := json.Marshal(in)
@@ -1993,7 +2523,7 @@ func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) er
 	ch := make(chan *Frame, 1)
 	c.pmu.Lock()
 	if c.pending == nil {
-		c.pending = map[uint64]pendingCall{}
+		c.pending = map[uint64]*pendingCall{}
 	}
 	// Unpredictable, so a call's answer cannot be guessed ahead.
 	id := rand.Uint64()
@@ -2003,14 +2533,29 @@ func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) er
 		}
 		id = rand.Uint64()
 	}
-	c.pending[id] = pendingCall{ch: ch, l: l}
+	p := &pendingCall{ch: ch, l: l}
+	c.pending[id] = p
 	c.pmu.Unlock()
+	decoded := false
 	defer func() {
 		c.pmu.Lock()
-		delete(c.pending, id)
+		if c.pending[id] == p {
+			c.finishReply(id, p)
+		}
+		if p.segmented {
+			if decoded {
+				c.replies.decoded.Add(1)
+				if p.binary {
+					c.replies.binary.Add(1)
+				}
+			} else {
+				c.replies.discarded.Add(1)
+			}
+		}
 		c.pmu.Unlock()
 	}()
-	if !l.send(&Frame{T: "rpc", ID: id, Method: method, Body: body}) {
+	if !l.send(&Frame{T: "rpc", ID: id, Method: method, Body: body, ReplyParts: true, ReplyBinary: true}) {
+		c.replies.unavailable.Add(1)
 		return ErrUnreachable
 	}
 	select {
@@ -2018,11 +2563,17 @@ func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) er
 		if f.Err != "" {
 			return errors.New(f.Err)
 		}
+		if f.T == "rpcr1" {
+			err := p.decode(out)
+			decoded = err == nil
+			return err
+		}
 		if out != nil && len(f.Body) > 0 {
 			return json.Unmarshal(f.Body, out)
 		}
 		return nil
 	case <-l.quit:
+		c.replies.lost.Add(1)
 		return ErrUnreachable
 	case <-ctx.Done():
 		return ctx.Err()
@@ -2033,12 +2584,34 @@ func (c *Cluster) Call(ctx context.Context, node, method string, in, out any) er
 
 // Members lists every known node, this one first.
 func (c *Cluster) Members() []Member {
-	self := c.selfCopy()
+	self, now := c.selfNow(), time.Now()
+	self.Said = 0
 	c.mu.RLock()
 	out := []Member{self}
 	others := make([]Member, 0, len(c.members))
 	for _, m := range c.members {
-		others = append(others, *m)
+		cp := *m
+		switch cp.State {
+		case "dead", "joining": // or known by the others' word alone
+			c.standingLocked(&cp, now)
+			// A silent one is missed later than it fell silent, and an address of
+			// its own is not taken over before dead_after has passed.
+			if cp.Lost = m.gone; m.Seen.Add(c.opt.DeadAfter / 2).Before(m.gone) {
+				cp.Lost = m.Seen.Add(c.opt.DeadAfter / 2)
+			}
+			cp.Stopped = m.ended
+		case "left":
+			cp.Lost = m.Seen
+		case "alive":
+			cp.Quiet = now.Sub(m.Confirmed) > c.leaseTime()
+			cp.Late = now.Sub(m.Confirmed) > c.opt.DeadAfter/2 || !m.proven
+		}
+		if cp.State != "left" {
+			c.latestLocked(&cp)
+		}
+		cp.DirectClaims = cp.Said == m.Said && c.directClaimsLocked(&cp, now)
+		cp.Said = 0 // between the nodes only
+		others = append(others, cp)
 	}
 	c.mu.RUnlock()
 	sort.Slice(others, func(i, j int) bool {
@@ -2083,36 +2656,101 @@ func rendezvous(key, name string) uint64 {
 	return h.Sum64()
 }
 
+// newFor is how many heartbeats a node counts as new for the pools.
+const newFor = 3
+
 // Pool lists the live nodes running a function, best first: this node,
 // then nodes at its site (spread by key), then other sites by round-trip
-// time.
+// time. A node that has only just come, or come back, is named last: it is
+// still fetching what it missed, and knows neither the newest registrations
+// nor the newest calls.
 func (c *Cluster) Pool(role, key string) []Member {
-	self := c.selfCopy()
+	return c.rankedPool(role, key, c.selfCopy())
+}
+
+// SIPPool returns only the SIP endpoints in Pool order. Do not collect
+// operational counters, which can walk every registered phone, just to
+// select a target for a request. No route or membership is cached.
+func (c *Cluster) SIPPool(role, key string) []string {
+	var endpoints []string
+	for _, m := range c.rankedPool(role, key, c.localMember()) {
+		endpoints = append(endpoints, m.SIP[role]...)
+	}
+	return endpoints
+}
+
+func (c *Cluster) rankedPool(role, key string, self Member) []Member {
 	c.mu.RLock()
-	var site, other []Member
-	for _, m := range c.members {
-		if m.State != "alive" || !m.Has(role) {
-			continue
+	members, leaving := c.members, c.heirs != nil
+	if leaving {
+		members = c.heirs
+	}
+	// Keep pointers only under the read lock. Most pools fit on the
+	// stack here, and even a sparse role gets an exact-sized result.
+	var small [8]*Member
+	peers := small[:0]
+	for _, m := range members {
+		if m.State == "alive" && m.Has(role) {
+			peers = append(peers, m)
 		}
-		if m.Site == self.Site {
-			site = append(site, *m)
+	}
+	n := len(peers)
+	includeSelf := self.Has(role)
+	if includeSelf {
+		n++
+	}
+	if n == 0 {
+		c.mu.RUnlock()
+		return nil
+	}
+	out := make([]Member, n)
+	ranked := out
+	if includeSelf {
+		if leaving {
+			out[n-1] = self
+			ranked = out[:n-1]
 		} else {
-			other = append(other, *m)
+			self.joined = self.Started
+			out[0] = self
+			ranked = out[1:]
 		}
+	}
+	for i, m := range peers {
+		ranked[i] = *m
 	}
 	c.mu.RUnlock()
-	sort.Slice(site, func(i, j int) bool { return rendezvous(key, site[i].Name) > rendezvous(key, site[j].Name) })
-	sort.Slice(other, func(i, j int) bool {
-		if other[i].RTT != other[j].RTT {
-			return other[i].RTT < other[j].RTT
-		}
-		return rendezvous(key, other[i].Name) > rendezvous(key, other[j].Name)
-	})
-	var out []Member
-	if self.Has(role) {
-		out = append(out, self)
+	if len(ranked) > 1 {
+		sort.Slice(ranked, func(i, j int) bool {
+			a, b := &ranked[i], &ranked[j]
+			local := a.Site == self.Site
+			if local != (b.Site == self.Site) {
+				return local
+			}
+			if !local && a.RTT != b.RTT {
+				return a.RTT < b.RTT
+			}
+			return rendezvous(key, a.Name) > rendezvous(key, b.Name)
+		})
 	}
-	return append(append(out, site...), other...)
+	if leaving {
+		return out
+	}
+	return knownFirst(out, time.Now().Add(-newFor*c.opt.Heartbeat))
+}
+
+// knownFirst preserves the ranking within each age group. The usual
+// all-established pool needs no second copy of the member list.
+func knownFirst(out []Member, since time.Time) []Member {
+	seenNew := false
+	for i := range out {
+		if out[i].joined.After(since) {
+			seenNew = true
+		} else if seenNew {
+			known := slices.DeleteFunc(slices.Clone(out), func(m Member) bool { return m.joined.After(since) })
+			return append(known, slices.DeleteFunc(out, func(m Member) bool { return !m.joined.After(since) })...)
+		}
+	}
+	return out
 }
 
 // Owner names the node that acts for a record last written by origin:
@@ -2258,12 +2896,13 @@ func (c *Cluster) serveJoin(nc *tls.Conn) {
 
 // Status is a summary for the console.
 type Status struct {
-	Cluster    string    `json:"cluster"`
-	Node       string    `json:"node"`
-	Site       string    `json:"site"`
-	Addr       string    `json:"addr"`
-	CanAdmit   bool      `json:"can_admit"`
-	CertExpiry time.Time `json:"cert_expiry"`
+	Replies    ReplyStatus `json:"replies"`
+	Cluster    string      `json:"cluster"`
+	Node       string      `json:"node"`
+	Site       string      `json:"site"`
+	Addr       string      `json:"addr"`
+	CanAdmit   bool        `json:"can_admit"`
+	CertExpiry time.Time   `json:"cert_expiry"`
 	// CertIssuer is the authority that issued this node's certificate;
 	// Authorities those it trusts (two while the authority is rotated).
 	CertIssuer  string         `json:"cert_issuer"`
@@ -2283,6 +2922,8 @@ type Status struct {
 	// other nodes left out because this node was behind applying those
 	// before (fetched again by anti-entropy once it caught up).
 	ApplyDrops int64 `json:"apply_drops,omitempty"`
+	// ShadowPlacement is local only and omitted unless the comparison is enabled.
+	ShadowPlacement *PlacementStats `json:"shadow_placement,omitempty"`
 	// What the last checkpoint of the replicated state wrote and took,
 	// and how many large items are kept in files of their own.
 	CheckpointBytes  int64 `json:"checkpoint_bytes,omitempty"`
@@ -2293,10 +2934,11 @@ type Status struct {
 // Status reports this node's view of the cluster.
 func (c *Cluster) Status() Status {
 	id := c.ident()
-	st := Status{Cluster: c.info.Name, Node: c.self.Name, Site: c.self.Site, Addr: c.Addr(), CanAdmit: c.CanAdmit(),
+	st := Status{Replies: c.replies.snapshot(), Cluster: c.info.Name, Node: c.self.Name, Site: c.self.Site, Addr: c.Addr(), CanAdmit: c.CanAdmit(),
 		CertExpiry: id.expiry, CertIssuer: id.issuerFP, Authorities: id.caFPs(), Members: c.Members(), Items: c.st.counts(),
 		Sent: c.sent.Load(), Received: c.recv.Load(), Applied: c.applied.Load(), JoinsRefused: c.joinsRefused.Load(),
 		HandshakesRefused: c.handshakesRefused.Load(), ApplyDrops: c.applyDrops.Load(),
+		ShadowPlacement: c.shadow.snapshot(),
 		CheckpointBytes: c.st.savedBytes.Load(), CheckpointMillis: c.st.savedMillis.Load(),
 		LargeItemFiles: c.st.largeFiles.Load()}
 	if t := c.lastAE.Load(); t > 0 {

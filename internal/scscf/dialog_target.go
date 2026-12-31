@@ -10,6 +10,7 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -185,10 +186,11 @@ func (s *SCSCF) watchPeers(r *proxy.Request, key string) {
 // S-CSCF reads route entries: the URI between the angle brackets that
 // follow the display name, never one written inside a quoted display
 // name, which says nothing of where the entry routes. A value that does
-// not parse is no entry of this node's.
+// not parse is no entry of this node's, nor is one at a floating address
+// that another node holds.
 func (s *SCSCF) ownEntry(v string) bool {
 	a, err := sip.ParseAddr(v)
-	return err == nil && s.Node.IsLocal(&a.URI)
+	return err == nil && s.Node.IsLocal(&a.URI) && !s.Node.Elsewhere(&a.URI, nil)
 }
 
 // learnTargets keeps the remote targets of the tracked legs a subsequent
@@ -199,7 +201,9 @@ func (s *SCSCF) learnTargets(r *proxy.Request, legs []trackedLeg) {
 		return
 	}
 	in := r.In
-	if contact := contactOf(in); contact != "" {
+	contact := contactOf(in)
+	var from []trackedLeg // the legs whose sender this contact is
+	if contact != "" {
 		// Across a trunk, the tags say which party sent a request but
 		// nothing checks them: where it came from decides. A carrier's
 		// target is learnt only from that carrier, the core side's only
@@ -215,14 +219,20 @@ func (s *SCSCF) learnTargets(r *proxy.Request, legs []trackedLeg) {
 				continue
 			}
 			s.notePeer(l.key, side, false, false, contact)
+			from = append(from, l)
 		}
 	}
 	prev := r.OnReply
 	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
 		if resp.StatusCode/100 == 2 {
+			// The other party has taken the request's contact as well now.
+			for _, l := range from {
+				s.retarget(l.key, l.side(in, true), contact)
+			}
 			if contact := contactOf(resp); contact != "" {
 				for _, l := range legs {
 					s.notePeer(l.key, l.side(in, false), false, false, contact)
+					s.retarget(l.key, l.side(in, false), contact)
 				}
 			}
 		}
@@ -246,6 +256,10 @@ func targetRefresh(method string) bool {
 type trackedLeg struct {
 	key     string
 	fromTag string // the caller's From tag
+	// For an ACK the live leg may disappear between translation and
+	// forwarding. Keep its immutable destination until this ACK leaves.
+	ackPeer  *peerSide
+	ackTrunk *config.Trunk // for a late ACK, from this configuration only
 }
 
 // side names the party of the leg that sent a request (sender) or that
@@ -430,6 +444,29 @@ func misdirected(code int, reason string) bool {
 	return code == 400 || reason == notRemoteTarget
 }
 
+// passStoppedTAS takes the entry of a TAS that has died with its node off
+// the route, if the route goes on after it. The TAS relayed such a call and
+// no other knows it: there is nothing for it to do any more, and a hang-up
+// sent to it would reach nobody. What a TAS keeps from the other party stays
+// away: the header that names a SIP account, and a request to record a
+// malicious call, which is for the TAS alone and goes nowhere instead.
+func (s *SCSCF) passStoppedTAS(out *sip.Message) {
+	if strings.HasPrefix(out.Get(sip.HdrContentType), "application/vnd.etsi.mcid+xml") {
+		return
+	}
+	for len(out.Values(sip.HdrRoute)) > 1 && s.stoppedTAS(out.First(sip.HdrRoute)) {
+		out.PopFirst(sip.HdrRoute)
+		out.Del(core.HdrAccount)
+	}
+}
+
+// stoppedTAS reports whether a route entry is that of a TAS which has died
+// with its node.
+func (s *SCSCF) stoppedTAS(entry string) bool {
+	a, err := sip.ParseAddr(entry)
+	return err == nil && a.URI.HasParam("tas") && s.StoppedTAS != nil && s.StoppedTAS(&a.URI)
+}
+
 // dialogHop decides where a subsequent request goes once this node's own
 // Route entries are removed (in as received, out as it will be sent on):
 // the target to forward it with, or the final response that refuses it.
@@ -437,6 +474,14 @@ func misdirected(code int, reason string) bool {
 // then finds one its Call-ID and route name).
 func (s *SCSCF) dialogHop(ctx context.Context, in, out *sip.Message, popped []sip.Addr, leg *trackedLeg) (proxy.Target, int, string) {
 	t := trunkTarget(popped)
+	var saved *config.Trunk
+	if leg != nil && leg.ackTrunk != nil {
+		saved = s.dialogTrunk(popped, nil)
+		if saved != leg.ackTrunk {
+			return t, 403, notRemoteTarget
+		}
+	}
+	s.passStoppedTAS(out)
 	if top := out.First(sip.HdrRoute); top != "" {
 		return s.routeHop(ctx, in, out, t, top)
 	}
@@ -459,7 +504,7 @@ func (s *SCSCF) dialogHop(ctx context.Context, in, out *sip.Message, popped []si
 			// Route, or for a party it does not know (the P-CSCF gives the
 			// handset's requests the caller's identity in To), has its
 			// tags swapped.
-			p, known := s.Calls.Value(leg.key, leg.side(in, false)).(peerSide)
+			p, known := s.outgoingPeer(leg, in)
 			if known && p.Beyond || !known && s.setUpHere(leg) {
 				return t, 403, notRemoteTarget
 			}
@@ -469,7 +514,10 @@ func (s *SCSCF) dialogHop(ctx context.Context, in, out *sip.Message, popped []si
 		// name, a request goes where it says, only where no rule forbids
 		// (trunkExitHop). Requests to a carrier, or to the target the
 		// carrier gave, go there (trunkPeerHop).
-		tr := s.dialogTrunk(popped, leg)
+		tr := saved
+		if tr == nil {
+			tr = s.dialogTrunk(popped, leg)
+		}
 		if tr == nil || s.fromTrunkOf(in, tr) {
 			as := s.asEnds(ctx, &u, out)
 			dsts, code, reason := s.trunkExitHop(ctx, in, out, &u, as)
@@ -522,7 +570,7 @@ func (s *SCSCF) dialogHop(ctx context.Context, in, out *sip.Message, popped []si
 		pin(&t, dsts, s.configured(ctx, dsts, as))
 		return t, 0, ""
 	}
-	legs := legsOf(popped)
+	legs := legKinds(popped)
 	vmBye := in.Method == sip.MethodBye && slices.Contains(legs, "vm")
 	which := unanchored
 	if vmBye {
@@ -563,6 +611,14 @@ func (s *SCSCF) setUpHere(leg *trackedLeg) bool {
 	return setUp && !more
 }
 
+func (s *SCSCF) outgoingPeer(leg *trackedLeg, in *sip.Message) (peerSide, bool) {
+	if leg.ackPeer != nil {
+		return *leg.ackPeer, true
+	}
+	p, ok := s.Calls.Value(leg.key, leg.side(in, false)).(peerSide)
+	return p, ok
+}
+
 // peerTarget reports whether a request of a tracked leg goes to a remote
 // target that the party it is for gave, and that party is reached without
 // other hops.
@@ -570,7 +626,7 @@ func (s *SCSCF) peerTarget(leg *trackedLeg, in *sip.Message, ruri string) bool {
 	if leg == nil {
 		return false
 	}
-	p, ok := s.Calls.Value(leg.key, leg.side(in, false)).(peerSide)
+	p, ok := s.outgoingPeer(leg, in)
 	return ok && !p.Beyond && slices.Contains(p.Targets, targetKey(ruri))
 }
 

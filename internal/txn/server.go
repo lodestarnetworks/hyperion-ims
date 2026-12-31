@@ -43,6 +43,8 @@ type ServerTx struct {
 	onCancel  func(cancel *sip.Message)
 	cancelMsg *sip.Message
 	quiet     atomic.Bool
+	ending    atomic.Pointer[ending] // EndSetups
+	answered  time.Time              // when an INVITE got its 2xx
 }
 
 // Quiet makes the transaction answer once and say no more than it must:
@@ -153,6 +155,16 @@ func (st *ServerTx) unanswered() *sip.Message {
 // final response are ignored, except further 2xx to INVITE (forking proxies
 // forward every 2xx, RFC 6026 §7.1).
 func (st *ServerTx) Respond(resp *sip.Message) error {
+	if e := st.ending.Load(); e != nil && resp.StatusCode >= 300 && !st.FinalSent() {
+		if e.code == 0 {
+			st.terminate()
+			return nil
+		}
+		if resp.StatusCode == 487 { // but its sender has cancelled nothing
+			resp.StatusCode, resp.Reason = e.code, sip.ReasonPhrase(e.code)
+			resp.Set(sip.HdrReason, e.reason)
+		}
+	}
 	if s := st.l.ServerHeader.Load(); s != nil && resp.Get(sip.HdrServer) == "" && *s != "" && !st.quiet.Load() {
 		resp.Headers = append(resp.Headers, sip.Header{Name: sip.HdrServer, Value: *s})
 	}
@@ -199,8 +211,11 @@ func (st *ServerTx) advance(resp *sip.Message) (b []byte, pooled *[]byte, target
 		st.lastCode = code
 		if !reliable && pooled == nil {
 			st.last = b // kept only where retransmissions can happen
-		} else if !reliable {
-			st.last = append([]byte(nil), b...) // provisional: kept until the final replaces it
+		} else if !reliable || st.invite {
+			// A provisional is kept until the final replaces it. An INVITE
+			// can come again on a stream too, when the connection it came on
+			// closed before the response got through (ClientTx.connLost).
+			st.last = append([]byte(nil), b...)
 		}
 	}
 	tm := st.l.Timers()
@@ -213,7 +228,7 @@ func (st *ServerTx) advance(resp *sip.Message) (b []byte, pooled *[]byte, target
 		st.Req, st.onCancel, st.cancelMsg = nil, nil, nil
 		if st.invite {
 			if st.state != stAccepted {
-				st.state = stAccepted
+				st.state, st.answered = stAccepted, time.Now()
 				st.endIn(tm.wait()) // Timer L starts with the first 2xx on every transport.
 			}
 		} else {
@@ -263,6 +278,9 @@ func (st *ServerTx) endIn(d time.Duration) {
 func (st *ServerTx) terminate() {
 	st.stop()
 	if st.l.srv.del(st.key, st) {
+		if st.invite {
+			st.l.invites.Add(-1)
+		}
 		st.slot.release()
 	}
 }
@@ -309,8 +327,8 @@ func (st *ServerTx) fireH() {
 // retransmission re-sends the last response for a retransmitted request.
 // It runs on the reader that delivered the request: Post, which does not
 // wait on the network.
-func (st *ServerTx) retransmission() {
-	b, target, sock := st.lastResponse()
+func (st *ServerTx) retransmission(req *sip.Message) {
+	b, target, sock := st.lastResponse(req)
 	if b == nil || sock == nil {
 		return
 	}
@@ -318,10 +336,20 @@ func (st *ServerTx) retransmission() {
 }
 
 // lastResponse returns the response to repeat for a retransmitted request.
-func (st *ServerTx) lastResponse() ([]byte, transport.Target, *transport.Listener) {
+// On a stream a request comes again only when its connection has closed: the
+// responses go from now on where it came from. A 2xx is repeated as well then.
+// Its user repeats it over datagrams until the ACK comes (RFC 6026 §7.1), but
+// relies on a stream to deliver it.
+func (st *ServerTx) lastResponse(req *sip.Message) ([]byte, transport.Target, *transport.Listener) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.state == stAccepted || st.state == stConfirmed || st.state == stTerminated {
+	moved := false
+	if c := st.target.Conn; c != nil && c.Closed() && req.Recv != nil && req.Recv.Src.Addr() == c.Remote().Addr() {
+		if t, sock := ResponseTarget(req); sock != nil && t.Conn != nil {
+			st.target, st.sock, moved = t, sock, true
+		}
+	}
+	if st.state == stAccepted && !moved || st.state == stConfirmed || st.state == stTerminated {
 		return nil, transport.Target{}, nil
 	}
 	return st.last, st.target, st.sock

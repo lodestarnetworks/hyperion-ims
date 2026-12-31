@@ -13,6 +13,9 @@ package app
 //	cfg   shared configuration sections (see the api package)
 //	smsq  texts waiting for handsets, sealed with a key from the cluster's
 //	      secret; smsd what became of them; smsw handsets to try again
+//	mem/phones/ADDRESS, mem/calls/ADDRESS  the phones of an edge and their
+//	      calls, sealed, for the nodes that stand by for its address
+//	      (edgephones.go); never on disk
 
 import (
 	"context"
@@ -20,8 +23,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
-	"lodestarnetworks.co.uk/hyperion-ims/internal/scscf"
 	"net/netip"
 	"slices"
 	"sort"
@@ -30,10 +31,13 @@ import (
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/accounts"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/cluster"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/registrar"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/rf"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/scscf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/smsc"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/tas"
@@ -42,23 +46,25 @@ import (
 
 // Replicated namespaces.
 const (
-	NSReg  = "reg"
-	NSAcct = "acct"
-	NSBind = "bind"
-	NSSvc  = "svc"
-	NSVMM  = "vmm"
-	NSVMA  = "vma"
-	NSVMG  = "vmg"
-	NSBan  = "ban"
-	NSCfg  = "cfg"
-	NSBusy = "busy" // subscribers' calls in progress, by node
-	NSCC   = "cc"   // call completion requests
-	NSFax  = "fax"  // fax records (box|id)
-	NSFaxD = "faxd" // fax documents (box|id)
-	NSDlg  = "dlg"  // answered S-CSCF call legs, so another core can carry them on
-	NSSMS  = "smsq" // messages waiting for handsets, sealed (id)
-	NSSMSD = "smsd" // what became of them, for a day (id; no text, no numbers)
-	NSSMSW = "smsw" // handsets that can take messages again (number)
+	NSCarrierHangup = "acctrunk" // sealed release state for an outbound account call
+	NSAccountDialog = "accdlg"   // sealed release state for a pair of verified SIP account legs
+	NSReg           = "reg"
+	NSAcct          = "acct"
+	NSBind          = "bind"
+	NSSvc           = "svc"
+	NSVMM           = "vmm"
+	NSVMA           = "vma"
+	NSVMG           = "vmg"
+	NSBan           = "ban"
+	NSCfg           = "cfg"
+	NSBusy          = "busy" // subscribers' calls in progress, by node
+	NSCC            = "cc"   // call completion requests
+	NSFax           = "fax"  // fax records (box|id)
+	NSFaxD          = "faxd" // fax documents (box|id)
+	NSDlg           = "dlg"  // answered S-CSCF call legs, so another core can carry them on
+	NSSMS           = "smsq" // messages waiting for handsets, sealed (id)
+	NSSMSD          = "smsd" // what became of them, for a day (id; no text, no numbers)
+	NSSMSW          = "smsw" // handsets that can take messages again (number)
 )
 
 // smsAdoptAfter is how long an SMS server must have been gone before
@@ -73,7 +79,8 @@ func (a *App) startCluster(cfg *config.Config) error {
 	cl, err := cluster.New(cluster.Options{Dir: cfg.ClusterDir(), Node: cfg.Node.Name, Site: cfg.Node.Site,
 		Listen: cfg.Cluster.Listen, Advertise: cfg.Cluster.Advertise, Peers: cfg.Cluster.Peers,
 		Heartbeat: cfg.Cluster.Heartbeat.Duration, DeadAfter: cfg.Cluster.DeadAfter.Duration,
-		Tombstones: cfg.Cluster.Tombstones.Duration, Version: Version, Log: a.Log})
+		ShadowReplicas: cfg.Cluster.ShadowReplicas,
+		Tombstones:     cfg.Cluster.Tombstones.Duration, Version: Version, Log: a.Log})
 	if err != nil {
 		return err
 	}
@@ -88,6 +95,17 @@ func (a *App) startCluster(cfg *config.Config) error {
 	wants := clusterWants(roles)
 	if a.float != nil && len(a.float.addrs) > 0 {
 		wants = append(wants, NSMedia)
+		if cfg.Cluster.RecoverAccountDialogs && a.A != nil {
+			wants = append(wants, NSAccountDialog)
+		}
+		if cfg.Cluster.RecoverCarrierHangups && a.A != nil {
+			wants = append(wants, NSCarrierHangup)
+		}
+	}
+	if a.edge != nil {
+		wants = append(wants, a.edge.phones.ns, a.edge.calls.ns)
+		a.edge.start(cl)
+		cl.SetSPIs(edgeSPIs(cfg))
 	}
 	cl.SetLocal(roles, sipAddrs, wants, cfg.HTTP.Listen)
 	// This build's P-CSCF vouches for its handsets' transfers; a TAS lets
@@ -98,11 +116,17 @@ func (a *App) startCluster(cfg *config.Config) error {
 		a.T.SetOlderPCSCF(func(path string) bool { return olderPCSCF(cl.Members(), path) })
 	}
 	cl.SetStats(a.clusterStats)
-	cl.OnMember = a.onMember
+	// Read the adoption interval once. Callbacks and the ticker can outlive
+	// the caller of Close and must never consult a later startup's settings.
+	adoptAfter := smsAdoptAfter
+	cl.OnMember = func(m cluster.Member, prev string) { a.onMember(m, prev, adoptAfter) }
 	cl.OnCertificate = func(exp time.Time) {
 		a.Env.Emit("cluster.certificate", "cluster", cl.Name(), "Cluster certificate renewed, valid until "+exp.Format("2 Jan 2006"), nil)
 	}
 	a.Engine.FailoverTimeout.Store(int64(cfg.Cluster.FailoverTimeout.Duration))
+	// A node that falls silent is missed after dead_after, and its addresses go
+	// to the next one then.
+	a.Engine.KeepAcks(cfg.Cluster.DeadAfter.Duration + 2*ackMargin)
 	a.Res.SetPools(a.resolvePool)
 	a.replicateRegistrations(cl)
 	if err := a.replicateAccounts(cl); err != nil {
@@ -111,9 +135,24 @@ func (a *App) startCluster(cfg *config.Config) error {
 	a.replicateTAS(cl)
 	a.replicateBans(cl)
 	a.replicateDialogs(cl, cfg)
-	a.replicateSMS(cl)
+	if cfg.Cluster.RecoverAccountDialogs || cfg.Cluster.RecoverCarrierHangups {
+		if err := a.replicateAccountReleases(cl, cfg.Cluster); err != nil {
+			return err
+		}
+	}
+	a.replicateSMS(cl, adoptAfter)
+	if a.float != nil && a.float.permit != nil {
+		if err := a.float.permit.open(); err != nil {
+			return fmt.Errorf("opening cluster.floating_permit: %w", err)
+		}
+	}
 	a.startFailover(cl, cfg)
+	a.shareExits(cl)
+	a.watchGone(cl)
 	if err := cl.Start(); err != nil {
+		if a.float != nil && a.float.permit != nil {
+			a.stopFailover()
+		}
 		return err
 	}
 	a.watchCore(cl)
@@ -218,10 +257,13 @@ func (a *App) clusterStats() map[string]int64 {
 		ues, _ := a.P.Count()
 		st["ues"] = int64(ues)
 	}
+	if a.edge != nil {
+		st["standby_phones"] = int64(a.P.StandbyPhones())
+	}
 	return st
 }
 
-func (a *App) onMember(m cluster.Member, prev string) {
+func (a *App) onMember(m cluster.Member, prev string, adoptAfter time.Duration) {
 	msg := ""
 	switch m.State {
 	case "alive":
@@ -241,7 +283,7 @@ func (a *App) onMember(m cluster.Member, prev string) {
 	if a.SMS != nil && m.State != "alive" {
 		// The messages it held for handsets are delivered from elsewhere
 		// if it stays away.
-		time.AfterFunc(smsAdoptAfter, a.adoptSMS)
+		time.AfterFunc(adoptAfter, a.adoptSMS)
 	}
 	// Cluster nodes are never banned by the flood guard.
 	a.applyGuard(a.Env.Cfg())
@@ -286,22 +328,20 @@ func (a *App) resolvePool(host string, port int, proto, key string) ([]transport
 		return nil, false
 	}
 	var exact, other []transport.Target
-	for _, m := range cl.Pool(fn, key) {
-		for _, s := range m.SIP[fn] {
-			p, hp, ok := strings.Cut(s, ":")
-			if !ok {
-				continue
-			}
-			ap, err := netip.ParseAddrPort(hp)
-			if err != nil {
-				continue
-			}
-			t := transport.Target{Proto: strings.ToUpper(p), Addr: netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())}
-			if strings.EqualFold(p, proto) {
-				exact = append(exact, t)
-			} else {
-				other = append(other, t)
-			}
+	for _, s := range cl.SIPPool(fn, key) {
+		p, hp, ok := strings.Cut(s, ":")
+		if !ok {
+			continue
+		}
+		ap, err := netip.ParseAddrPort(hp)
+		if err != nil {
+			continue
+		}
+		t := transport.Target{Proto: strings.ToUpper(p), Addr: netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())}
+		if strings.EqualFold(p, proto) {
+			exact = append(exact, t)
+		} else {
+			other = append(other, t)
 		}
 	}
 	if len(exact) > 0 {
@@ -431,7 +471,7 @@ type smsReport struct {
 // other SMS servers (smsc.Share): sealed copies of waiting messages, the
 // take-over of a stopped node's messages, wake-ups and delivery reports
 // across nodes.
-func (a *App) replicateSMS(cl *cluster.Cluster) {
+func (a *App) replicateSMS(cl *cluster.Cluster, adoptAfter time.Duration) {
 	if a.SMS == nil {
 		return
 	}
@@ -505,7 +545,7 @@ func (a *App) replicateSMS(cl *cluster.Cluster) {
 	// Messages of nodes that were already gone when this one started, and
 	// any a take-over missed.
 	go func() {
-		tick := time.NewTicker(smsAdoptAfter)
+		tick := time.NewTicker(adoptAfter)
 		defer tick.Stop()
 		for {
 			select {
@@ -1003,6 +1043,21 @@ func (a *App) ClusterUnbanned(ip netip.Addr) {
 type dialogRecord struct {
 	Call  calls.Call      `json:"call"`
 	Trunk *scscf.TrunkLeg `json:"trunk,omitempty"`
+	// Dialog is what the leg's owner needs to end the call. Nodes of earlier
+	// versions neither write nor read it.
+	Dialog *proxy.DialogState `json:"dialog,omitempty"`
+	// Answers are the tags of its answers when several phones have given one.
+	Answers []string `json:"answers,omitempty"`
+	// Credit and Accounting are its charging sessions, for a node that takes
+	// the leg over (cluster.recover_charging).
+	Credit     *scscf.CreditState `json:"credit,omitempty"`
+	Accounting *rf.Session        `json:"accounting,omitempty"`
+	// Started is when the process that owns the leg started: one that has
+	// started again since does not have it any more (servingdialog.go).
+	Started time.Time `json:"started,omitzero"`
+	// Ending is how the leg ended at a node that carried it along, for its
+	// owner to record.
+	Ending *legEnding `json:"ending,omitempty"`
 }
 
 // replicateDialogs keeps calls going when a core fails: the S-CSCF (and
@@ -1030,7 +1085,11 @@ func (a *App) replicateDialogs(cl *cluster.Cluster, cfg *config.Config) {
 	if a.S == nil {
 		return
 	}
-	self := cl.Name()
+	me, _ := cl.Member(cl.Name())
+	started := me.Started
+	if u, err := sip.ParseURI(cfg.SCSCF.Name); err == nil {
+		a.S.OwnURI = ownURI(me, "scscf", u.PortOrDefault(), func(ip netip.Addr) bool { return a.float != nil && a.float.candidate(ip) })
+	}
 	prevAnswer := a.Calls.OnAnswer
 	a.Calls.OnAnswer = func(c calls.Call) {
 		if prevAnswer != nil {
@@ -1039,13 +1098,17 @@ func (a *App) replicateDialogs(cl *cluster.Cluster, cfg *config.Config) {
 		if c.Function != "scscf" {
 			return
 		}
-		tl, _ := a.Calls.Value(c.Key, "trunk").(*scscf.TrunkLeg)
-		rec := dialogRecord{Call: c}
-		if tl != nil {
-			cp := *tl
-			rec.Trunk = &cp
+		if c.Trunk != "" && a.float != nil && !c.Emergency {
+			// The answer goes on to the caller when the other nodes are being
+			// told. If this one fails then, the next holder of the trunk's
+			// address has to know the call as the carrier does, and where the
+			// carrier wants the audio.
+			a.publishServingLeg(cl, c, started)
+			a.mediaChanged(c.Key, false)
+			cl.Flush(NSDlg, tellWait)
+			return
 		}
-		go func() { _, _ = cl.Put(NSDlg, c.Key, rec, time.Now().Add(12*time.Hour)) }()
+		a.legs.later(func() { a.publishServingLeg(cl, c, started) })
 	}
 	prevEnd := a.Calls.OnEnd
 	a.Calls.OnEnd = func(c calls.Call) {
@@ -1053,22 +1116,64 @@ func (a *App) replicateDialogs(cl *cluster.Cluster, cfg *config.Config) {
 			prevEnd(c)
 		}
 		if c.Function == "scscf" {
-			go func() {
-				if _, ok := cl.Get(NSDlg, c.Key); ok {
-					cl.Delete(NSDlg, c.Key)
-				}
-			}()
+			// Before anything else: a node that stopped just now would leave a
+			// leg behind at whoever has it as well.
+			a.legs.recorded(c)
 		}
 	}
-	a.S.ReplicaDialog = func(key string) (calls.Call, *scscf.TrunkLeg, bool) {
-		it, ok := cl.Get(NSDlg, key)
-		if !ok || it.Del || it.Node == self || it.Expired(time.Now()) {
-			return calls.Call{}, nil, false
-		}
-		var d dialogRecord
-		if json.Unmarshal(it.Data, &d) != nil || d.Call.Key != key {
-			return calls.Call{}, nil, false
-		}
-		return d.Call, d.Trunk, true
+	a.S.StoppedTAS = func(u *sip.URI) bool { return stoppedFunction(cl.Members(), "tas", u) }
+	a.shareServingLegs(cl, started)
+}
+
+// stoppedFunction reports whether a URI is where a function of a member that
+// has stopped listened, as that member advertised it, and where none of a
+// member that goes on does.
+func stoppedFunction(members []cluster.Member, fn string, u *sip.URI) bool {
+	if u.Scheme != "sip" || u.Host == "" {
+		return false
 	}
+	proto := u.Transport()
+	if proto == "" {
+		proto = "udp"
+	}
+	at := proto + ":" + sip.HostPort(u.HostAddr(), u.PortOrDefault())
+	stopped := false
+	for _, m := range members {
+		if slices.ContainsFunc(m.SIP[fn], func(s string) bool { return strings.EqualFold(s, at) }) {
+			if m.Self || standing(m) {
+				return false
+			}
+			stopped = true
+		}
+	}
+	return stopped
+}
+
+// End and answer callbacks may run out of order. Identify the original
+// live leg even after a replacement has reused its key.
+func sameServingLeg(a, b calls.Call) bool {
+	return calls.SameServingLeg(&a, &b)
+}
+
+// publishServingLeg shares a leg this node owns as it is now, unless the leg
+// has ended or its key is another's since.
+func (a *App) publishServingLeg(cl *cluster.Cluster, c calls.Call, started time.Time) {
+	cl.Publish(NSDlg, c.Key, func() (any, time.Time, bool) {
+		leg, ok := scscf.Share(a.Calls, c.Key, a.sharesCharging())
+		if !ok || leg.Call.State != "answered" || leg.Call.Guest != "" || !sameServingLeg(leg.Call, c) {
+			return nil, time.Time{}, false
+		}
+		rec := dialogRecord{Call: leg.Call, Trunk: leg.Trunk, Dialog: leg.Dialog, Answers: leg.Answers, Credit: leg.Credit, Started: started}
+		if a.Rf != nil && a.sharesCharging() {
+			rec.Accounting = a.Rf.SessionFor(c)
+		}
+		return rec, time.Now().Add(legRecordLife), true
+	})
+}
+
+func withdrawServingLeg(cl *cluster.Cluster, c calls.Call) {
+	cl.DeleteMatching(NSDlg, c.Key, func(it cluster.Item) bool {
+		var rec dialogRecord
+		return json.Unmarshal(it.Data, &rec) == nil && sameServingLeg(rec.Call, c)
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -179,13 +180,41 @@ func (v *Versions) List() []VersionInfo {
 
 // Load returns a saved configuration and its YAML.
 func (v *Versions) Load(id int) (*config.Config, []byte, error) {
+	return v.load(id, os.ReadFile)
+}
+
+// MaxLookupVersionBytes limits each of the two files read for a number lookup.
+const MaxLookupVersionBytes = 256 << 10
+
+// LoadForLookup returns only redacted settings. Bound the read independently
+// of the index in case the file was replaced or grew after the save.
+func (v *Versions) LoadForLookup(id int) (*config.Config, error) {
+	cfg, _, err := v.load(id, func(path string) ([]byte, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, MaxLookupVersionBytes+1))
+		if len(b) > MaxLookupVersionBytes {
+			return nil, errors.New("configuration exceeds lookup size limit")
+		}
+		return b, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return RedactedVersion(cfg), nil
+}
+
+func (v *Versions) load(id int, readFile func(string) ([]byte, error)) (*config.Config, []byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	i := sort.Search(len(v.index), func(i int) bool { return v.index[i].ID >= id })
 	if i >= len(v.index) || v.index[i].ID != id {
 		return nil, nil, os.ErrNotExist
 	}
-	b, err := os.ReadFile(filepath.Join(v.dir, fmt.Sprintf("%06d.yaml", id)))
+	b, err := readFile(filepath.Join(v.dir, fmt.Sprintf("%06d.yaml", id)))
 	if err != nil {
 		return nil, nil, err
 	}

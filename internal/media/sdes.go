@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -161,9 +162,14 @@ type srtpPair struct {
 
 // sdesSide is a stream's SDES state with one party (session lock).
 type sdesSide struct {
-	offered   []cryptoLine // lines of an offer the relay sent the party
-	peerOffer *cryptoLine  // the line the relay accepts from the party's offer
-	profile   string       // RTP/SAVP or RTP/SAVPF while the party uses SRTP
+	offered []cryptoLine // lines of an offer the relay sent the party
+	// forked says that the lines on offer went to every device that rings
+	// (secureOffer). Each of them counts for itself, and former holds the
+	// contexts of those that answered before the present one.
+	forked    bool
+	former    []*srtpPair
+	peerOffer *cryptoLine // the line the relay accepts from the party's offer
+	profile   string      // RTP/SAVP or RTP/SAVPF while the party uses SRTP
 }
 
 // sdesIn handles an SDP from a party the relay speaks SRTP with: it keeps
@@ -209,7 +215,12 @@ func (st *stream) sdesIn(m *sdp.Media, side int, offer bool) error {
 		o := *ours
 		o.Key.UnencryptedSRTP, o.Key.UnencryptedSRTCP, o.Key.UnauthenticatedSRTP =
 			theirs.Key.UnencryptedSRTP, theirs.Key.UnencryptedSRTCP, theirs.Key.UnauthenticatedSRTP
-		if err := st.useSRTP(side, o, *theirs); err != nil {
+		if sd.forked {
+			err := st.useFork(side, o, *theirs)
+			if err != nil {
+				return err
+			}
+		} else if err := st.useSRTP(side, o, *theirs, true); err != nil {
 			return err
 		}
 		sd.profile = m.Proto
@@ -231,7 +242,7 @@ func (st *stream) sdesIn(m *sdp.Media, side int, offer bool) error {
 func (st *stream) sdesOut(m *sdp.Media, side int, offer bool) error {
 	sd := &st.sdes[side]
 	if offer {
-		sd.offered = nil
+		sd.offered, sd.forked, sd.former = nil, false, nil
 		if cur := st.sec[side].Load(); cur != nil {
 			// RFC 4568 §7.1.4: a new offer may keep the keys in use.
 			sd.offered = []cryptoLine{cur.ours}
@@ -246,8 +257,11 @@ func (st *stream) sdesOut(m *sdp.Media, side int, offer bool) error {
 		sd.profile = ""
 		return nil
 	}
+	// The relay's key stays while the party's does. A party that brings a new
+	// key may begin afresh in both directions: it gets a new one too, so that
+	// both ends count from the start.
 	var reuse *cryptoLine
-	if cur := st.sec[side].Load(); cur != nil {
+	if cur := st.sec[side].Load(); cur != nil && cur.theirs.Inline == sd.peerOffer.Inline {
 		reuse = &cur.ours
 	}
 	ours, err := answerTo(*sd.peerOffer, reuse)
@@ -256,7 +270,7 @@ func (st *stream) sdesOut(m *sdp.Media, side int, offer bool) error {
 	}
 	// peerOffer stays until the party's next offer: the same answer may
 	// go out again (in a 183 and then the 200 OK).
-	if err := st.useSRTP(side, ours, *sd.peerOffer); err != nil {
+	if err := st.useSRTP(side, ours, *sd.peerOffer, true); err != nil {
 		return err
 	}
 	m.Proto = sd.profile
@@ -283,6 +297,7 @@ func (st *stream) secureOffer(m *sdp.Media, side int, suites []string) error {
 			sd.offered = append(sd.offered, c)
 			tag++
 		}
+		sd.forked = true
 		if len(sd.offered) == 0 {
 			return ErrNoCrypto
 		}
@@ -299,20 +314,61 @@ func (st *stream) secureOffer(m *sdp.Media, side int, suites []string) error {
 	return nil
 }
 
-// useSRTP installs the keys of one party; unchanged keys keep their
-// contexts (rollover counters, replay windows).
-func (st *stream) useSRTP(side int, ours, theirs cryptoLine) error {
-	if cur := st.sec[side].Load(); cur != nil && cur.ours.Inline == ours.Inline && cur.theirs.Inline == theirs.Inline &&
-		cur.ours.Key.Suite == ours.Key.Suite && cur.theirs.Key.Suite == theirs.Key.Suite {
-		return nil
+func sameKey(a, b cryptoLine) bool { return a.Inline == b.Inline && a.Key.Suite == b.Key.Suite }
+
+// maxFormer bounds how many devices that have answered are remembered.
+const maxFormer = 16
+
+// useFork installs the keys of a device that answers an offer several devices
+// got. They share the relay's key, and each has seen only the packets sent to
+// itself: one that answers after another had early media begins at the start,
+// and one that comes back goes on where it was.
+func (st *stream) useFork(side int, ours, theirs cryptoLine) error {
+	sd, cur := &st.sdes[side], st.sec[side].Load()
+	if cur == nil || sameKey(cur.theirs, theirs) {
+		return st.useSRTP(side, ours, theirs, true)
 	}
-	send, err := newSRTPContext(ours.Key)
-	if err != nil {
-		return err
+	if len(sd.former) == maxFormer {
+		sd.former = sd.former[1:]
 	}
-	recv, err := newSRTPContext(theirs.Key)
-	if err != nil {
-		return err
+	sd.former = append(sd.former, cur)
+	for i, p := range sd.former {
+		if sameKey(p.ours, ours) && sameKey(p.theirs, theirs) {
+			sd.former = slices.Delete(sd.former, i, i+1)
+			st.sec[side].Store(p)
+			return nil
+		}
+	}
+	return st.useSRTP(side, ours, theirs, false)
+}
+
+// useSRTP installs the keys of one party. Each direction has its own key, and
+// with keep, an unchanged one keeps its context (rollover counter, replay
+// window, SRTCP numbers): the same device goes on counting under it, and no
+// number may be used twice.
+func (st *stream) useSRTP(side int, ours, theirs cryptoLine, keep bool) error {
+	var send, recv *srtpContext
+	if cur := st.sec[side].Load(); cur != nil {
+		if sameKey(cur.ours, ours) && sameKey(cur.theirs, theirs) {
+			return nil
+		}
+		if keep && sameKey(cur.ours, ours) {
+			send = cur.send
+		}
+		if keep && sameKey(cur.theirs, theirs) {
+			recv = cur.recv
+		}
+	}
+	var err error
+	if send == nil {
+		if send, err = newSRTPContext(ours.Key); err != nil {
+			return err
+		}
+	}
+	if recv == nil {
+		if recv, err = newSRTPContext(theirs.Key); err != nil {
+			return err
+		}
 	}
 	st.sec[side].Store(&srtpPair{recv: recv, send: send, ours: ours, theirs: theirs, name: ours.Key.Suite.Name})
 	return nil

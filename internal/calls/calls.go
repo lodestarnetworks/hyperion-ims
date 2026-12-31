@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -46,16 +47,34 @@ type Call struct {
 	// Not part of the record.
 	Rang    bool `json:"-"`
 	Charged bool `json:"charged,omitempty"`
+	// RoFinal is the observed disposition of this leg's last usage
+	// request. It says nothing about a monetary debit or settlement.
+	// RoOutstanding means an earlier usage update was still unanswered.
+	RoFinal       string `json:"ro_final,omitempty"`
+	RoOutstanding bool   `json:"ro_outstanding,omitempty"`
 	// Emergency marks an emergency call.
 	Emergency bool   `json:"emergency,omitempty"`
 	FromTag   string `json:"from_tag,omitempty"`
 	ToTag     string `json:"to_tag,omitempty"`
 	UE        string `json:"ue,omitempty"`
 	// ICID is the IMS charging identifier (P-Charging-Vector).
-	ICID     string  `json:"icid,omitempty"`
+	ICID string `json:"icid,omitempty"`
+	// Within is the key of the leg that the call came through before an
+	// application server sent it to several numbers. This leg is that of one of
+	// them, and is charged and accounted for with that one.
+	Within   string  `json:"within,omitempty"`
 	Duration float64 `json:"duration_seconds"`
 	// MediaStats is what the media anchor relayed for this leg.
 	MediaStats *media.Stats `json:"media_stats,omitempty"`
+	// Guest names the node this leg belongs to, when this one only carries
+	// it along: a request of the call came here while its own node goes on.
+	// That node writes its record (Table.GuestEnd). Adopted says that this
+	// node took the leg over from one that is gone.
+	// Bequeathed says that the other node had said goodbye before, so that
+	// nobody else can still take the leg for its own.
+	Guest      string `json:"guest,omitempty"`
+	Adopted    bool   `json:"-"`
+	Bequeathed bool   `json:"-"`
 	cleanups   []func(c *Call)
 	done       bool
 	Data       map[string]any `json:"-"`
@@ -74,6 +93,14 @@ type Table struct {
 	finishing int // End calls collecting final media and policy statistics
 	closing   bool
 	OnEnd     func(c Call)
+	// OnWritten is told of a leg that has ended once its record is on the disk,
+	// where records are kept there. It may come before OnEnd, and the next record
+	// waits for it. Nothing is said of a record that could not be written.
+	OnWritten func(c Call)
+	// ReserveAnswer registers an accounting writer under the table lock.
+	// It must not call back into the table or do I/O. The returned function
+	// runs after unlock, even if an immediate hangup has already queued STOP.
+	ReserveAnswer func(c Call) func()
 	// OnAnswer is called once when a leg is first answered.
 	OnAnswer func(c Call)
 	// Observe, when set, is told once of each step in a leg's life:
@@ -81,6 +108,10 @@ type Table struct {
 	// end "ended" (it had been answered) or "failed". It is called outside
 	// the table's lock, with a copy that holds no dialog or media state.
 	Observe func(event string, c Call)
+	// GuestEnd is told, outside the lock, that a guest leg has ended here.
+	// It reports whether the leg's own node takes the end from there: this
+	// node then keeps no record of it.
+	GuestEnd func(c Call) bool
 }
 
 // NewTable keeps n recent records and writes CDRs under dir (empty: none).
@@ -91,8 +122,16 @@ func NewTable(n int, dir string) *Table {
 	t := &Table{live: map[string]*Call{}, recent: make([]Call, n), dir: dir}
 	if dir != "" {
 		t.cdr = newCDRWriter(cdrCapacity, func(day string) (cdrFile, error) { return openCDR(dir, day) })
+		t.cdr.wrote = t.wrote
 	}
 	return t
+}
+
+func (t *Table) wrote(rec Call) {
+	if t.OnWritten != nil {
+		defer func() { _ = recover() }()
+		t.OnWritten(rec)
+	}
 }
 
 // Key builds a leg key. Functions in one process share the table, so the
@@ -196,14 +235,42 @@ func (t *Table) AnsweredAt(key string) (time.Time, bool) {
 // cleanup with exactly the leg which requested it. On false the caller must
 // release the resource itself. The commit callback runs under the table lock.
 func (t *Table) AttachResource(key string, owner *Call, commit, release func(*Call)) bool {
+	return t.AttachResourceIf(key, owner, nil, commit, release)
+}
+
+// AttachResourceIf checks a resource-specific condition on the same live
+// owner under the table lock. A declined resource leaves no cleanup behind.
+// The condition may inspect the call but must not mutate it or reenter t.
+func (t *Table) AttachResourceIf(key string, owner *Call, allow func(*Call) bool, commit, release func(*Call)) bool {
+	accepted := false
+	t.attach(key, owner, func(c *Call) {
+		if allow != nil && !allow(c) {
+			return
+		}
+		t.mutate(c, commit)
+		c.cleanups = append(c.cleanups, release)
+		accepted = true
+	})
+	return accepted
+}
+
+// AttachFirst is AttachResource for what has to be done before anything that the
+// leg holds is released.
+func (t *Table) AttachFirst(key string, owner *Call, commit, release func(*Call)) bool {
+	return t.attach(key, owner, func(c *Call) {
+		t.mutate(c, commit)
+		c.cleanups = slices.Insert(c.cleanups, 0, release)
+	})
+}
+
+func (t *Table) attach(key string, owner *Call, f func(*Call)) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c := t.live[key]
 	if c == nil || c != owner || c.done {
 		return false
 	}
-	t.mutate(c, commit)
-	c.cleanups = append(c.cleanups, release)
+	f(c)
 	return true
 }
 
@@ -242,6 +309,7 @@ func (t *Table) Early(key string) {
 
 // Answer marks a call answered.
 func (t *Table) Answer(key, toTag string) {
+	var report func()
 	first := false
 	var snap Call
 	t.Update(key, func(c *Call) {
@@ -251,8 +319,14 @@ func (t *Table) Answer(key, toTag string) {
 			c.ToTag = toTag
 			first, snap = true, *c
 			snap.Data, snap.cleanups = nil, nil
+			if t.ReserveAnswer != nil {
+				report = t.ReserveAnswer(snap)
+			}
 		}
 	})
+	if report != nil {
+		report()
+	}
 	if first && t.Observe != nil {
 		t.Observe("answered", snap)
 	}
@@ -263,7 +337,7 @@ func (t *Table) Answer(key, toTag string) {
 
 // End finishes a call leg, releases its resources once and records it.
 func (t *Table) End(key string, code int, reason, by string) (Call, bool) {
-	return t.end(key, nil, code, reason, by)
+	return t.end(key, nil, nil, false, code, reason, by, time.Time{})
 }
 
 // EndOwned is End for exactly the leg owner (as Get returned it): when the
@@ -271,19 +345,64 @@ func (t *Table) End(key string, code int, reason, by string) (Call, bool) {
 // owner ended, it ends nothing, as AttachResource then commits nothing. A
 // nil owner ends nothing.
 func (t *Table) EndOwned(key string, owner *Call, code int, reason, by string) (Call, bool) {
+	return t.EndOwnedAt(key, owner, code, reason, by, time.Time{})
+}
+
+// EndOwnedAt is EndOwned for a leg that ended at another node at an earlier
+// time, of which this node hears only now.
+func (t *Table) EndOwnedAt(key string, owner *Call, code int, reason, by string, at time.Time) (Call, bool) {
 	if owner == nil {
 		return Call{}, false
 	}
-	return t.end(key, owner, code, reason, by)
+	return t.end(key, owner, nil, false, code, reason, by, at)
+}
+
+// SameServingLeg compares the identities sent between serving cores.
+// Node-local state such as the credit session and guest owner can change.
+func SameServingLeg(a, b *Call) bool {
+	return a.Key == b.Key && a.CallID == b.CallID && a.Function == "scscf" && b.Function == "scscf" && a.Leg == b.Leg &&
+		a.Created.Equal(b.Created) && a.Answered.Equal(b.Answered) && a.FromTag == b.FromTag && a.ToTag == b.ToTag
+}
+
+// EndServingAt also matches the replicated identity while removing the
+// exact owner. Start may have returned a different call using the same key.
+func (t *Table) EndServingAt(owner *Call, expected Call, code int, reason, by string, at time.Time) (Call, bool) {
+	if owner == nil {
+		return Call{}, false
+	}
+	return t.end(expected.Key, owner, &expected, false, code, reason, by, at)
+}
+
+// EndHandedAt accepts a matching end on behalf of the local owner, even
+// if this node has since yielded the call. A mismatch must not clear Guest.
+func (t *Table) EndHandedAt(owner *Call, expected Call, code int, reason, by string, at time.Time) (Call, bool) {
+	if owner == nil {
+		return Call{}, false
+	}
+	return t.end(expected.Key, owner, &expected, true, code, reason, by, at)
+}
+
+// endedAt sets when a leg ended: now, or at an earlier time that is given.
+func (c *Call) endedAt(at time.Time) {
+	c.Ended = time.Now().UTC()
+	if !at.IsZero() && at.Before(c.Ended) {
+		c.Ended = at.UTC()
+		if c.Ended.Before(c.Answered) {
+			c.Ended = c.Answered // the clocks of two nodes differ a little
+		}
+	}
 }
 
 // end is End, of the leg owner alone when owner is not nil.
-func (t *Table) end(key string, owner *Call, code int, reason, by string) (Call, bool) {
+func (t *Table) end(key string, owner, expected *Call, handed bool, code int, reason, by string, at time.Time) (Call, bool) {
 	t.mu.Lock()
 	c, ok := t.live[key]
-	if !ok || c.done || owner != nil && c != owner {
+	if !ok || c.done || owner != nil && c != owner || expected != nil && !SameServingLeg(c, expected) {
 		t.mu.Unlock()
 		return Call{}, false
+	}
+	if handed {
+		c.Guest = ""
 	}
 	c.done = true
 	if t.cdr != nil {
@@ -293,7 +412,7 @@ func (t *Table) end(key string, owner *Call, code int, reason, by string) (Call,
 	if c.State == "answered" {
 		t.answered--
 	}
-	c.Ended = time.Now().UTC()
+	c.endedAt(at)
 	if c.Code == 0 {
 		c.Code = code
 	}
@@ -318,6 +437,16 @@ func (t *Table) end(key string, owner *Call, code int, reason, by string) (Call,
 			f(c)
 		}()
 	}
+	if c.Guest != "" && t.GuestEnd != nil {
+		rec := *c
+		rec.cleanups, rec.Data = nil, nil
+		if t.GuestEnd(rec) {
+			t.mu.Lock()
+			t.finished()
+			t.mu.Unlock()
+			return rec, true
+		}
+	}
 	t.mu.Lock()
 	rec := *c
 	rec.cleanups = nil
@@ -330,10 +459,7 @@ func (t *Table) end(key string, owner *Call, code int, reason, by string) (Call,
 	var drops uint64
 	if t.cdr != nil {
 		drops = t.cdr.enqueue(rec)
-		t.finishing--
-		if t.closing && t.finishing == 0 {
-			t.cdr.shutdown()
-		}
+		t.finished()
 	}
 	t.mu.Unlock()
 	reportCDRDrops(drops)
@@ -342,6 +468,9 @@ func (t *Table) end(key string, owner *Call, code int, reason, by string) (Call,
 	}
 	if t.OnEnd != nil {
 		t.OnEnd(rec)
+	}
+	if t.cdr == nil {
+		t.wrote(rec)
 	}
 	return rec, true
 }
@@ -437,6 +566,63 @@ func (t *Table) Legs() (legs map[[3]string]int, policy map[string]int) {
 	return
 }
 
+// Has reports whether a function has a leg of a call in progress.
+func (t *Table) Has(function, callID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, c := range t.live {
+		if c.CallID == callID && c.Function == function {
+			return true
+		}
+	}
+	return false
+}
+
+// LegsOf lists the legs that a function has of a call in progress.
+func (t *Table) LegsOf(function, callID string) (legs []Call) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, c := range t.live {
+		if c.CallID == callID && c.Function == function {
+			cp := *c
+			cp.cleanups, cp.Data = nil, nil
+			legs = append(legs, cp)
+		}
+	}
+	return legs
+}
+
+// Emergency reports whether an emergency call has a leg here.
+func (t *Table) Emergency(callID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, c := range t.live {
+		if c.Emergency && c.CallID == callID {
+			return true
+		}
+	}
+	return false
+}
+
+// InProgress lists those of the given calls that one of the functions has a leg
+// of.
+func (t *Table) InProgress(callIDs, functions []string) []string {
+	want := make(map[string]bool, len(callIDs))
+	for _, id := range callIDs {
+		want[id] = true
+	}
+	var out []string
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, c := range t.live {
+		if want[c.CallID] && slices.Contains(functions, c.Function) {
+			delete(want, c.CallID)
+			out = append(out, c.CallID)
+		}
+	}
+	return out
+}
+
 // Count returns calls in progress and answered calls.
 func (t *Table) Count() (live, answered int) {
 	t.mu.Lock()
@@ -468,6 +654,76 @@ func (t *Table) Recent(limit int, filter string) []Call {
 		out = append(out, c)
 	}
 	return out
+}
+
+// finished notes that a leg's end has been dealt with. t.mu is held.
+func (t *Table) finished() {
+	if t.cdr == nil {
+		return
+	}
+	t.finishing--
+	if t.closing && t.finishing == 0 {
+		t.cdr.shutdown()
+	}
+}
+
+// Yield leaves a live leg to another node, whose guest it is from now on.
+func (t *Table) Yield(key string, owner *Call, to string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c := t.live[key]
+	if c == nil || c != owner || c.done {
+		return false
+	}
+	c.Guest = to
+	return true
+}
+
+// Drop removes a live leg that ended at another node, which has recorded it:
+// what the leg holds here is released, and nothing is recorded.
+func (t *Table) Drop(key string, owner *Call, at time.Time) bool {
+	release, ok := t.Detach(key, owner, at)
+	if ok {
+		release()
+	}
+	return ok
+}
+
+// Detach is Drop in two steps: the leg is out of the table when it returns, and
+// release then releases what the leg holds. For a leg that goes on at another
+// node, nobody calls that. It reports false for a leg that has just ended.
+func (t *Table) Detach(key string, owner *Call, at time.Time) (release func(), ok bool) {
+	return t.detach(key, owner, nil, at)
+}
+
+// DetachServing checks the full snapshot under the same lock as removal.
+func (t *Table) DetachServing(owner *Call, expected Call, at time.Time) (func(), bool) {
+	return t.detach(expected.Key, owner, &expected, at)
+}
+
+func (t *Table) detach(key string, owner, expected *Call, at time.Time) (release func(), ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c := t.live[key]
+	if c == nil || c != owner || c.done || expected != nil && !SameServingLeg(c, expected) {
+		return nil, false
+	}
+	c.done = true
+	c.endedAt(at)
+	delete(t.live, key)
+	if c.State == "answered" {
+		t.answered--
+	}
+	cleanups := c.cleanups
+	c.cleanups = nil
+	return func() {
+		for _, f := range cleanups {
+			func() {
+				defer func() { _ = recover() }()
+				f(c)
+			}()
+		}
+	}, true
 }
 
 // Sweep ends calls older than maxAge that never ended (lost BYE) and setup

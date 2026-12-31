@@ -159,16 +159,14 @@ func TestTASOwnRequestsRatedCallee(t *testing.T) {
 	if err := os.WriteFile(password, []byte("testing\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	esl := l.Addr().String()
-	l.Close()
 	a, newUE, carrier := tasOwnRig(t, func(cfg *config.Config) {
 		cfg.TAS.Rating = config.Rating{Command: []string{script}, For: "all"}
-		cfg.TAS.Scripts.EventSocket = config.EventSocket{Listen: esl, PasswordFile: password, Command: []string{"/bin/false"}}
+		cfg.TAS.Scripts.EventSocket = config.EventSocket{Listen: "127.0.0.1:0", PasswordFile: password, Command: []string{"/bin/false"}}
 	})
+	esl := a.T.EventSocketAddr()
+	if esl == "" {
+		t.Fatal("event socket did not start")
+	}
 	alice, _ := newUE("001010000000001")
 	fromNetwork := tasHVWatch(alice)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

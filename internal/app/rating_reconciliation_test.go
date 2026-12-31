@@ -32,20 +32,18 @@ func TestRatedReservationEventSocket(t *testing.T) {
 	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	esl := l.Addr().String()
-	l.Close()
 	a, _ := startTAS(t, func(cfg *config.Config) {
 		cfg.Listeners = append(cfg.Listeners, config.Listener{Name: "accounts-reconciliation", Proto: "udp", Address: "127.0.0.1:28060"})
 		cfg.Accounts = config.Accounts{Enabled: true, Listeners: []string{"accounts-reconciliation"}, Domain: voiceDomain, Realm: "lodestar"}
 		cfg.Routing.Trunks = []config.Trunk{{ID: "carrier", Enabled: true, Address: carrier.tr.Local().String(), Transport: "udp", DialFormat: "e164"}}
 		cfg.Routing.Rules = []config.Rule{{ID: "offnet", Enabled: true, Priority: 100, Match: config.Match{Direction: "originating"}, Action: "route", Trunks: []string{"carrier"}}}
-		cfg.TAS.Scripts.EventSocket = config.EventSocket{Listen: esl, PasswordFile: password, Command: []string{"/bin/false"}}
+		cfg.TAS.Scripts.EventSocket = config.EventSocket{Listen: "127.0.0.1:0", PasswordFile: password, Command: []string{"/bin/false"}}
 		cfg.TAS.Rating = config.Rating{Command: []string{helper}, For: "all"}
 	})
+	esl := a.T.EventSocketAddr()
+	if esl == "" {
+		t.Fatal("event socket did not start")
+	}
 	if err := a.A.Users.Put(accounts.User{Username: deskNumber, HA1: accounts.HA1(deskNumber, "lodestar", deskPass), Enabled: true, PSTN: true}); err != nil {
 		t.Fatal(err)
 	}

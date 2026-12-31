@@ -44,6 +44,7 @@ import (
 
 // Accounts is the SIP accounts function.
 type Accounts struct {
+	releaseHooks atomic.Pointer[ReleaseHooks]
 	*core.Env
 	Node  *proxy.Node
 	Users *Users
@@ -91,6 +92,7 @@ type Accounts struct {
 	// but at a SIP listener (hops.go).
 	subs      subscriptions
 	hostAddrs hostAddrs
+	ended     endedCalls // what ACKs of calls that are over go by
 	// refused counts the subsequent requests and ACKs not relayed, by
 	// kind and reason (dialog_target.go).
 	refused *metrics.Vec
@@ -1019,7 +1021,7 @@ func (a *Accounts) coreURI(ruri string) string {
 // phoneHeaders are removed from what phones send before it enters the IMS.
 var phoneHeaders = []string{sip.HdrPAssertedIdentity, sip.HdrPPreferredIdentity, sip.HdrPServedUser, sip.HdrPChargingVector,
 	sip.HdrPChargingFunctionAddresses, sip.HdrPAccessNetworkInfo, sip.HdrPAssertedService, sip.HdrProxyAuthorization, sip.HdrAuthorization,
-	core.HdrAccount, hdrLocalOnly}
+	core.HdrAccount, core.HdrExit, hdrLocalOnly}
 
 // hdrLocalOnly marks a call another node of the cluster forked here: ring
 // this node's phones only.
@@ -1144,6 +1146,7 @@ func (a *Accounts) terminating(r *proxy.Request, number string) {
 		if orig, shown := a.presentCaller(r.Out); shown != "" {
 			shownFrom = shown
 			a.Calls.Update(key, func(c *calls.Call) { c.Data[dataFrom] = [2]string{orig, shown} })
+			ds.show(shown)
 			prev := r.OnReply
 			r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
 				resp.Set(sip.HdrFrom, orig)
@@ -1165,7 +1168,7 @@ func (a *Accounts) terminating(r *proxy.Request, number string) {
 		secure := ml != nil && a.offerSRTP(&b)
 		t := proxy.Target{URI: b.Contact, Dst: &dst, Listener: l, Data: &b, RecordRoute: true, RRParams: ";acc=t",
 			Modify: func(m *sip.Message) {
-				for _, h := range []string{core.HdrAccount, sip.HdrPServedUser, sip.HdrPChargingVector, sip.HdrPChargingFunctionAddresses,
+				for _, h := range []string{core.HdrAccount, core.HdrExit, sip.HdrPServedUser, sip.HdrPChargingVector, sip.HdrPChargingFunctionAddresses,
 					sip.HdrPAccessNetworkInfo, sip.HdrPCalledPartyID, sip.HdrPAssertedService} {
 					m.Del(h)
 				}
@@ -1678,6 +1681,9 @@ func (a *Accounts) inDialog(r *proxy.Request) {
 		ds = a.dialogOf(leg, r.In)
 	}
 	if ds == nil {
+		if ok && a.recoverRelease(r, leg) {
+			return
+		}
 		a.refuse("request", refusedNoDialog, r.In)
 		r.Reply(481, "Call/Transaction Does Not Exist", nil)
 		return
@@ -1719,7 +1725,16 @@ func (a *Accounts) inDialog(r *proxy.Request) {
 	// Other requests go on, and their responses lose theirs (a 200 to an
 	// OPTIONS may carry one, RFC 3261 §11.2).
 	inLeg := !ds.call || a.carriesLeg(key, r.In, toCallee)
+	if inLeg && ds.call && known {
+		// Once either party can change a confirmed dialog, its ACK-time
+		// targets and sequence floors are no longer sufficient for takeover.
+		a.disableRelease(r.In.CallID())
+	}
 	bye := r.In.Method == sip.MethodBye && ds.call && inLeg
+	var byeOwner *calls.Call
+	if bye {
+		byeOwner, _ = a.Calls.Get(key)
+	}
 	if !inLeg {
 		ends := r.In.Method == sip.MethodBye || r.In.Method == sip.MethodCancel
 		if !ends && (core.HasSDP(r.In) || r.In.Method == sip.MethodInvite || r.In.Method == sip.MethodUpdate) {
@@ -1752,7 +1767,7 @@ func (a *Accounts) inDialog(r *proxy.Request) {
 			if code != 403 {
 				reason = "BYE (next hop unreachable)"
 			}
-			a.Calls.End(key, 200, reason, "party")
+			a.Calls.EndOwned(key, byeOwner, 200, reason, "party")
 		}
 		r.Reply(code, phrase, nil)
 		return
@@ -1885,11 +1900,16 @@ func (a *Accounts) inDialog(r *proxy.Request) {
 		}
 		a.DialogSeen([]string{key}, r.In, r.Out)
 	}
+	forwarded := r.ForwardOrFail(t)
 	if bye {
-		r.OnDone = func(*sip.Message) { a.Calls.End(key, 200, "", "party") }
-	}
-	if !r.ForwardOrFail(t) && bye {
-		a.Calls.End(key, 200, "BYE (next hop unreachable)", "party")
+		// The verified sender has ended its leg, even if the other
+		// phone is silent. Waiting for the response can hold media and
+		// postpone the call record until after the writer has closed.
+		reason := ""
+		if !forwarded {
+			reason = "BYE (next hop unreachable)"
+		}
+		a.Calls.EndOwned(key, byeOwner, 200, reason, "party")
 	}
 }
 
@@ -1969,8 +1989,8 @@ const ackResolve = 2 * time.Second
 
 // OnAck implements proxy.Function: the ACK of a 2xx in a call this
 // function set up is relayed as its other subsequent requests are
-// (inDialog), with SDP answering a late offer through the media anchor;
-// any other ACK is dropped.
+// (inDialog), with SDP answering a late offer through the media anchor,
+// also when the call has just ended (endedCalls); any other ACK is dropped.
 func (a *Accounts) OnAck(ack *proxy.Ack) {
 	leg, ok := legOf(ack.PoppedRoutes)
 	var ds *dialogSet
@@ -1997,15 +2017,11 @@ func (a *Accounts) OnAck(ack *proxy.Ack) {
 		a.refuse("ack", why, ack.In)
 		return
 	}
-	if leg == "t" {
-		key := calls.Key("accounts", ack.In.CallID(), leg)
-		if c, ok := a.Calls.Get(key); ok {
-			if pair, ok := a.Calls.Value(key, dataFrom).([2]string); ok && core.FromCaller(ack.In, c.FromTag) {
-				ack.Out.Set(sip.HdrFrom, pair[1])
-			}
-		}
+	if shown := ds.shownFrom(); shown != "" && core.FromCaller(ack.In, ds.callerTag) {
+		ack.Out.Set(sip.HdrFrom, shown)
 	}
 	a.ackAnswer(ack)
+	a.publishRelease(ack, leg)
 	_ = ack.Forward(t)
 }
 
@@ -2033,8 +2049,14 @@ func (a *Accounts) ackAnswer(ack *proxy.Ack) {
 		}
 		done = append(done, key)
 		c, ok := a.Calls.Get(key)
+		if !ok {
+			// The call is over, and there is no audio to settle. What the ACK
+			// says of its sender's is nobody's business.
+			dropSDP(ack.Out)
+			return
+		}
 		ml := a.MediaLegOf(key)
-		if !ok || ml == nil {
+		if ml == nil {
 			continue
 		}
 		fromCaller := core.FromCaller(ack.In, c.FromTag)

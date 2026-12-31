@@ -45,7 +45,7 @@ var ErrNoUE = errors.New("no handset is registered here with that contact")
 func (p *PCSCF) Check(contact string, timeout time.Duration) (Reach, error) {
 	key := contactKey(contact)
 	p.ues.mu.RLock()
-	u := p.ues.byContact[key]
+	u := copyUE(p.ues.byContact[key])
 	p.ues.mu.RUnlock()
 	if u == nil {
 		return Reach{}, ErrNoUE
@@ -121,7 +121,7 @@ var ErrBearerCheckRunning = errors.New("a bearer check of this handset is still 
 func (p *PCSCF) CheckBearer(contact string, hold time.Duration) (BearerCheck, error) {
 	key := contactKey(contact)
 	p.ues.mu.RLock()
-	u := p.ues.byContact[key]
+	u := copyUE(p.ues.byContact[key])
 	p.ues.mu.RUnlock()
 	if u == nil {
 		return BearerCheck{}, ErrNoUE
@@ -168,7 +168,7 @@ func (p *PCSCF) CheckBearer(contact string, hold time.Duration) (BearerCheck, er
 	}
 	ctx, cancel := p.Ctx(context.Background())
 	start := time.Now()
-	sid, ans, err := p.Rx.AAR(ctx, &rx.AAR{UE: ue, Subscriber: u.Default(), ICID: icid, Media: rx.MediaFromSDP(offer, answer, true), Actions: actions})
+	sid, ans, err := p.authorise(ctx, u, &rx.AAR{UE: ue, Subscriber: u.Default(), ICID: icid, Media: rx.MediaFromSDP(offer, answer, true), Actions: actions})
 	cancel()
 	took := time.Since(start)
 	res.Millis = math.Round(float64(took.Microseconds())/100) / 10
@@ -187,6 +187,7 @@ func (p *PCSCF) CheckBearer(contact string, hold time.Duration) (BearerCheck, er
 	p.DiameterDone("Rx", "AAR", start, ans.String())
 	res.Result = ans.String()
 	p.rxMap.Store(sid, test)
+	p.checkAllocation(sid)
 	t := time.NewTimer(hold)
 	defer t.Stop()
 	select {
@@ -199,7 +200,7 @@ func (p *PCSCF) CheckBearer(contact string, hold time.Duration) (BearerCheck, er
 	}
 	p.rxMap.Delete(sid)
 	ctx, cancel = p.Ctx(context.Background())
-	err = p.Rx.STR(ctx, sid, 1)
+	err = p.releasePolicy(ctx, sid)
 	cancel()
 	res.OK = true
 	res.Text = fmt.Sprintf("Policy control accepted a voice bearer for the handset (result %s, %s) and it stayed up for %s.", ans, took.Round(time.Millisecond), hold)

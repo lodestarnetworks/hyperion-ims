@@ -211,11 +211,8 @@ func exercise(t *testing.T, s *Server, c *tclient) {
 }
 
 func TestTURN(t *testing.T) {
-	s, err := New(Config{Listen: "127.0.0.1:0", Relay: netip.MustParseAddr("127.0.0.1"), PortMin: 29900, PortMax: 29999, Realm: "test",
+	s := serve(t, Config{Listen: "127.0.0.1:0", Relay: netip.MustParseAddr("127.0.0.1"), PortMin: 29900, PortMax: 29999, Realm: "test",
 		Secret: "s3cret", Users: map[string]string{"fixed": "pw"}, PeerRanges: []PeerRange{{Prefix: netip.MustParsePrefix("127.0.0.0/8"), Min: 1024, Max: 65535}}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer s.Close()
 	user, pass := RESTCredentials("s3cret", "alice", time.Hour)
 	t.Run("udp", func(t *testing.T) {

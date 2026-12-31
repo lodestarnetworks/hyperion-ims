@@ -373,6 +373,205 @@ func TestPCSCFTrustProtectedPort(t *testing.T) {
 	}
 }
 
+// PCSCF-08: a call that was set up over a security association is changed over
+// one alone (TS 33.203 §7). Where the signalling is not encrypted, anybody on
+// the way can read the route entry that the P-CSCF has signed for the handset.
+// It is of no use to him, neither from an address of his own nor from the
+// handset's when the P-CSCF does not know the handset, nor over an association
+// that he has himself. Only a BYE is taken from anywhere: a call must not
+// outlive a lost association. A handset without IPsec may ask from another port,
+// as before.
+func TestPCSCFTrustProtectedDialog(t *testing.T) {
+	hss := &fakeHSS{subs: map[string]string{"001010000000004": davePhone}}
+	hss.start(t)
+	startTrustIMS(t, hss, trustIPsec, func(a *App) { a.IPsec.Disabled = true })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	alice := trustUE(t, "001010000000001", "127.0.0.64:0", true)
+	bob := trustUE(t, "001010000000002", "127.0.0.62:0", true)
+	carol := trustUE(t, "001010000000003", "127.0.0.67:0", false)
+	dave := trustUE(t, "001010000000004", "127.0.0.68:0", true)
+	heard := make(chan string, 64)
+	for _, u := range []*ua.UA{alice, bob, carol, dave} {
+		if err := u.Register(ctx, 600); err != nil {
+			t.Fatal(err)
+		}
+		u.SetOnReinvite(func(*sip.Message) { heard <- "a re-INVITE" })
+		u.SetHooks(func(*sip.Message) { heard <- "an INFO" }, nil)
+		u.SetOnAck(func(m *sip.Message) {
+			if len(m.Body) > 0 {
+				heard <- "an ACK with a session description"
+			}
+		})
+	}
+	protectedPort := netip.MustParseAddrPort(trustIP + ":25101")
+	ask := func(from *ua.Transport, d *ua.Dialog, method string) string {
+		t.Helper()
+		to := trustPCSCF
+		if from == dave.T {
+			to = protectedPort
+		}
+		m := inDialogTo(d, method)
+		m.SetBody("application/sdp", pcmaSDPAt("127.0.0.63", 40000, "sendrecv"))
+		if method == sip.MethodAck {
+			m.Set(sip.HdrCSeq, "1 ACK")
+			m.Prepend(sip.HdrVia, sip.FormatVia("UDP", from.Local().Addr().String(), int(from.Local().Port()), sip.NewBranch(), true))
+			if err := from.Send(m, to); err != nil {
+				t.Fatal(err)
+			}
+			return ""
+		}
+		res, err := from.Do(ctx, m, to, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return strconv.Itoa(res.StatusCode) + " " + res.Reason
+	}
+	const refused = "403 Forbidden (use the protected port)"
+	quiet := func(what string) {
+		t.Helper()
+		select {
+		case got := <-heard:
+			t.Errorf("%s: %s reached the other party", what, got)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	d, res, err := alice.Call(ctx, "tel:+"+bobPhone)
+	if err != nil {
+		t.Fatalf("call: %v %+v", err, res)
+	}
+	stranger := trustRaw(t, "127.0.0.63:0")
+	for _, side := range []*ua.Dialog{d, bob.Dialog(d.CallID)} {
+		if !strings.Contains(side.RouteSet[0], ":25101;lr;ue;") {
+			t.Fatalf("the route entry does not name the protected port: %s", side.RouteSet[0])
+		}
+		for _, method := range []string{sip.MethodInvite, sip.MethodUpdate, sip.MethodPrack, sip.MethodInfo, sip.MethodRefer, sip.MethodMessage,
+			sip.MethodSubscribe, sip.MethodNotify, sip.MethodOptions} {
+			if got := ask(stranger, side, method); got != refused {
+				t.Errorf("%s from an address that is no handset's: %s", method, got)
+			}
+			if got := ask(dave.T, side, method); got != refused {
+				t.Errorf("%s over another subscriber's association: %s", method, got)
+			}
+		}
+		ask(stranger, side, sip.MethodAck)
+		ask(dave.T, side, sip.MethodAck)
+	}
+	quiet("from a stranger or another subscriber")
+	if res, err := alice.Send(ctx, d, sip.MethodInfo, "", nil); err != nil || res.StatusCode != 200 {
+		t.Fatalf("INFO over the association: %v %+v", err, res)
+	}
+	<-heard
+
+	// The call goes on when the P-CSCF does not know the handset any more.
+	if err := alice.Register(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	same := trustRaw(t, "127.0.0.64:0")
+	if got := ask(same, d, sip.MethodInvite); got != refused {
+		t.Errorf("a re-INVITE from the address of a handset that is not known: %s", got)
+	}
+	quiet("from the address of a handset that is not known")
+	if got := ask(stranger, d, sip.MethodBye); got != "200 OK" {
+		t.Errorf("BYE outside the association: %s", got)
+	}
+
+	d, res, err = carol.Call(ctx, "tel:+"+bobPhone)
+	if err != nil {
+		t.Fatalf("call without IPsec: %v %+v", err, res)
+	}
+	if got := ask(trustRaw(t, "127.0.0.67:0"), d, sip.MethodInfo); got != "200 OK" {
+		t.Errorf("INFO of a handset without IPsec, from another port: %s", got)
+	}
+}
+
+// PCSCF-08: so is a call to a handset registered with IPsec answered over its own
+// association alone. Somebody who has read the INVITE on its way, or a re-INVITE,
+// is quicker than the handset with an answer: in the clear, from an address of
+// his own or from the handset's, or over an association that he has himself. The
+// caller hears of the handset's answer only, and of all of them with
+// pcscf.unprotected: allow, as before.
+func TestPCSCFTrustProtectedAnswer(t *testing.T) {
+	protectedPort := netip.MustParseAddrPort(trustIP + ":25101")
+	for _, c := range []struct {
+		name, from string // no address: dave, over his association
+		allow      bool
+	}{
+		{name: "stranger", from: "127.0.0.63:0"},
+		{name: "same address", from: "127.0.0.62:0"},
+		{name: "another subscriber"},
+		{name: "allowed", from: "127.0.0.63:0", allow: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hss := &fakeHSS{subs: map[string]string{"001010000000004": davePhone}}
+			hss.start(t)
+			startTrustIMS(t, hss, func(cfg *config.Config) {
+				trustIPsec(cfg)
+				if c.allow {
+					cfg.PCSCF.Unprotected = "allow"
+				}
+			}, func(a *App) { a.IPsec.Disabled = true })
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			alice := trustUE(t, "001010000000001", "127.0.0.64:0", true)
+			bob := trustUE(t, "001010000000002", "127.0.0.62:0", true)
+			dave := trustUE(t, "001010000000004", "127.0.0.68:0", true)
+			for _, u := range []*ua.UA{alice, bob, dave} {
+				if err := u.Register(ctx, 600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			impostor, to := dave.T, protectedPort
+			if c.from != "" {
+				impostor, to = trustRaw(t, c.from), trustPCSCF
+			}
+			answers := func(m *sip.Message) {
+				for _, code := range []int{180, 200} {
+					r := sip.NewResponse(m, code, "", "impostor")
+					for _, v := range m.GetAll(sip.HdrRecordRoute) {
+						r.Add(sip.HdrRecordRoute, v)
+					}
+					r.Add(sip.HdrContact, "<sip:impostor@"+impostor.Local().String()+">")
+					r.SetBody("application/sdp", pcmaSDPAt("127.0.0.63", 40000, "sendrecv"))
+					if err := impostor.Send(r, to); err != nil {
+						t.Error(err)
+					}
+				}
+				time.Sleep(100 * time.Millisecond) // the handset is slower
+			}
+			bob.SetOnInvite(func(_ *ua.Dialog, m *sip.Message) (int, []byte) {
+				answers(m)
+				return 200, bob.SDP(41000)
+			})
+			d, res, err := alice.Call(ctx, "tel:+"+bobPhone)
+			if err != nil {
+				t.Fatalf("call: %v %+v", err, res)
+			}
+			if c.allow {
+				if res.ToTag() != "impostor" {
+					t.Errorf("with pcscf.unprotected: allow the first answer was not taken: %d from %q", res.StatusCode, res.ToTag())
+				}
+				return
+			}
+			his := func(what string, res *sip.Message) {
+				t.Helper()
+				if res.StatusCode != 200 || res.ToTag() == "impostor" || !bytes.Contains(res.Body, []byte("127.0.0.62")) {
+					t.Errorf("%s: %d from %q, audio to\n%s", what, res.StatusCode, res.ToTag(), res.Body)
+				}
+			}
+			his("the answer to the call", res)
+			bob.SetOnReinvite(answers)
+			if res, err = alice.Send(ctx, d, sip.MethodInvite, "application/sdp", alice.SDP(40000)); err != nil {
+				t.Fatal(err)
+			}
+			his("the answer to a re-INVITE", res)
+			if bye, err := alice.Hangup(ctx, d); err != nil || bye.StatusCode != 200 {
+				t.Fatalf("BYE: %v %+v", err, bye)
+			}
+		})
+	}
+}
+
 // trustReadFrame reads one SIP message from a stream.
 func trustReadFrame(t *testing.T, conn net.Conn, r *bufio.Reader) *sip.Message {
 	t.Helper()

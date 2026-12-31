@@ -122,3 +122,59 @@ func TestSCSCFODIFromOutside(t *testing.T) {
 		t.Fatalf("the request from outside the core was answered %d", res.StatusCode)
 	}
 }
+
+// TestODIComesBackToItsCore: a core that has just come back names itself last in
+// its own pools for a while, and so does one that is about to stop. A request
+// that its S-CSCF sends to an application server has to come back to it all the
+// same. No other core knows the token: it would take the call for one that comes
+// in, without what the caller is served and charged by, and refuse one that is for
+// a carrier with 480.
+func TestODIComesBackToItsCore(t *testing.T) {
+	hss := &fakeHSS{}
+	hss.start(t)
+	york := clusterNode(t, hss, "york-1", "york", "full", 24410, nil)
+	bristol := clusterNode(t, hss, "bristol-1", "bristol", "full", 24420, york)
+	edge := clusterNode(t, hss, "edge-1", "york", "edge", 25411, york)
+	for _, a := range []*App{york, bristol, edge} {
+		eventuallyApp(t, a.Cluster.Name()+" sees the cluster", func() bool {
+			return a.Cluster.Alive("york-1") && a.Cluster.Alive("bristol-1") && a.Cluster.Alive("edge-1")
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	phone := func(imsi string) *ua.UA {
+		tr, err := ua.Listen("127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tr.Close)
+		u, err := ua.New(tr, ua.Config{IMSI: imsi, Domain: testDomain, K: testK, OPc: testOPc, PCSCF: netip.MustParseAddrPort("127.0.0.1:25411")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := u.Register(ctx, 600); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	alice, _ := phone("001010000000001"), phone("001010000000002")
+	eventuallyApp(t, "both phones known to both cores", func() bool {
+		_, a, _ := york.S.Reg.Counts()
+		_, b, _ := bristol.S.Reg.Counts()
+		return a == 2 && b == 2
+	})
+	york.Cluster.Leave()
+	if p := york.Cluster.Pool("scscf", ""); len(p) != 2 || p[0].Name != "bristol-1" {
+		t.Fatalf("york's pool of S-CSCFs begins with %s", p[0].Name)
+	}
+	d, res, err := alice.Call(ctx, "tel:+447700900102")
+	if err != nil {
+		t.Fatalf("the call: %v %s", err, statusOf(res))
+	}
+	if !york.Calls.Has("scscf", d.CallID) {
+		t.Error("the core at the edge's site does not serve the caller")
+	}
+	if bye, err := alice.Hangup(ctx, d); err != nil || bye.StatusCode != 200 {
+		t.Errorf("hanging up: %v %s", err, statusOf(bye))
+	}
+}

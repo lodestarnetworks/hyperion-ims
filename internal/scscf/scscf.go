@@ -7,7 +7,6 @@ package scscf
 
 import (
 	"context"
-	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
 	"net/netip"
 	"strings"
 	"sync"
@@ -41,18 +40,52 @@ type SCSCF struct {
 	// does. Nil means always.
 	ActsFor func(rec *registrar.Record) bool
 	// ReplicaDialog finds a call leg another node of a cluster set up (and
-	// answered), with its trunk translation, so this node can carry the
-	// dialog on when that node has gone.
-	ReplicaDialog func(key string) (calls.Call, *TrunkLeg, bool)
+	// answered), so this node can carry the dialog on: for its owner, or in
+	// its place when that node has gone.
+	ReplicaDialog func(key string) (SharedLeg, bool)
+	// StoppedTAS reports whether a Route entry names the TAS of a cluster
+	// node that has stopped, at an address no other node's TAS has.
+	StoppedTAS func(u *sip.URI) bool
+	// LegChanged is told that what the cluster keeps of a leg this node owns
+	// has changed since it was answered. It returns once the change is on its
+	// way to the other nodes.
+	LegChanged func(key string)
+	// Adopted is told of a leg this node has taken over (not of a guest).
+	Adopted func(leg SharedLeg)
+	// OwnURI is where requests reach this core and no other, in a cluster: its
+	// Server-Name leads to any core there ("": it leads here).
+	OwnURI string
+	// ExitsAt reports whether a core is known that holds this address and
+	// takes requests to carriers from others (exit.go).
+	ExitsAt func(at netip.AddrPort) bool
+	// Floating reports whether an address is one that this core and others
+	// take over from one another, and Held whether another has it now.
+	Floating, Held func(ip netip.Addr) bool
+	// UnknownBye is told of a hang-up that this node passes on although it
+	// knows no leg of its call, with the keys the call's route stands for.
+	UnknownBye func(keys []string, m *sip.Message)
+	// PrepareCarrierHangup can replace the route to a recovered account
+	// after checking the carrier's BYE against the account's release record.
+	// On success it rewrites r.Out in place and returns the pinned local
+	// next hop. On failure it leaves the request unchanged.
+	PrepareCarrierHangup func(r *proxy.Request, key string) (proxy.Target, bool)
+	// MayCharge reports whether this node may report the use of a charged
+	// call, or cut it off, without a party's hang-up. adopted says that it
+	// has taken the call over from a node that may still go on. Nil means
+	// always.
+	MayCharge func(adopted bool) bool
+	// CreditSettle replaces creditSettle in tests.
+	CreditSettle time.Duration
 
 	restoreMu   sync.Mutex
 	restoreLast map[string]time.Time
 
-	auth   *authCache
-	odi    *odiTable
-	trunks *trunkManager
-	stop   chan struct{}
-	once   sync.Once
+	auth     *authCache
+	odi      *odiTable
+	lateAcks lateAckBook
+	trunks   *trunkManager
+	stop     chan struct{}
+	once     sync.Once
 
 	// outsideWarned is when a request from outside the core was last
 	// logged as refused (refuseOutside), in Unix nanoseconds.
@@ -76,6 +109,9 @@ type SCSCF struct {
 func New(env *core.Env, dia *d.Node) *SCSCF {
 	s := &SCSCF{Env: env, Dia: dia, Reg: registrar.New(), auth: newAuthCache(), odi: newODITable(), stop: make(chan struct{})}
 	cfg := env.Cfg()
+	if cfg.SCSCF.ServingRestoration {
+		s.Reg.EnableServingRestoration()
+	}
 	s.Cx = &cx.Client{Node: dia, Open5GS280Domain: env.Open5GS280Domain, DestRealm: cfg.SCSCF.HSSRealm, DestHost: cfg.SCSCF.HSSHost}
 	s.Ro = &ro.Client{Node: dia, DestRealm: cfg.SCSCF.Charging.OCSRealm, DestHost: cfg.SCSCF.Charging.OCSHost}
 	s.ServeDiameter(dia)
@@ -91,12 +127,6 @@ func (s *SCSCF) ServeDiameter(n *d.Node) {
 
 // Name implements proxy.Function.
 func (s *SCSCF) Name() string { return "scscf" }
-
-// EndCall cuts off an answered call this S-CSCF carries (one of its legs):
-// BYE to both parties along the call's route set.
-func (s *SCSCF) EndCall(key string, rel core.Release, wait time.Duration) (caller, callee int, ok bool) {
-	return s.EndCallFrom(s.Node, key, rel, wait)
-}
 
 // Reconfigure applies a new configuration generation.
 func (s *SCSCF) Reconfigure(c *config.Config) {
@@ -163,6 +193,7 @@ func (s *SCSCF) housekeeping(path string) {
 			}
 			s.auth.sweep(now)
 			s.odi.sweep(now)
+			s.lateAcks.sweep(now)
 			if every := s.Cfg().Data.SnapshotEvery.Duration; now.Sub(lastSave) >= every {
 				lastSave = now
 				if err := s.Reg.SaveFile(path, false); err != nil {
@@ -211,6 +242,7 @@ func (s *SCSCF) OnRequest(r *proxy.Request) {
 		resp := r.Response(200, "OK")
 		resp.Headers = append(resp.Headers, sip.Header{Name: sip.HdrAllow, Value: "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PRACK, UPDATE, MESSAGE, INFO, REFER, PUBLISH"})
 		r.Send(resp)
+	case s.exitCall(r):
 	default:
 		s.session(r)
 	}
@@ -223,7 +255,13 @@ func (s *SCSCF) OnRequest(r *proxy.Request) {
 // ACK may go is decided as for other subsequent requests (dialogHop).
 func (s *SCSCF) OnAck(a *proxy.Ack) {
 	s.stripDialogAccount(a.In, a.Out, a.PoppedRoutes)
+	if s.passAckToHolder(a) {
+		return
+	}
 	leg := s.ackForTrunk(a)
+	if leg == nil {
+		leg = s.lateTrunkAck(a)
+	}
 	if leg == nil && (!s.fromCoreOrTrunk(a.In) || len(a.PoppedRoutes) == 0 && s.carrierSent(a.In)) {
 		return
 	}

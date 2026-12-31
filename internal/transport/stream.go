@@ -13,8 +13,10 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/gopool"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 )
@@ -95,6 +97,10 @@ type Conn struct {
 	limit limitSlot
 	// spoke is set once a message from the peer has been parsed.
 	spoke atomic.Bool
+
+	// onClose are the functions to run when the connection closes (OnClose).
+	cmu     sync.Mutex
+	onClose map[any]func()
 }
 
 // Remote returns the peer address.
@@ -118,7 +124,38 @@ func (c *Conn) Close() {
 		if c.done != nil {
 			close(c.done)
 		}
+		c.cmu.Lock()
+		waiting := c.onClose
+		c.onClose = nil
+		c.cmu.Unlock()
+		for _, f := range waiting {
+			gopool.Default.Go(f)
+		}
 	}
+}
+
+// OnClose has f run, on a goroutine of its own, when the connection
+// closes, unless Forget is called with the same key first. It reports
+// false, and f does not run, when the connection has closed already.
+func (c *Conn) OnClose(key any, f func()) bool {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	// Close marks the connection before it takes what is in the map.
+	if c.closed.Load() {
+		return false
+	}
+	if c.onClose == nil {
+		c.onClose = map[any]func(){}
+	}
+	c.onClose[key] = f
+	return true
+}
+
+// Forget withdraws what OnClose was given for key.
+func (c *Conn) Forget(key any) {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	delete(c.onClose, key)
 }
 
 func (c *Conn) write(b []byte) error {
@@ -335,6 +372,13 @@ func (m *Manager) dialShared(l *Listener, t Target) (*Conn, error) {
 	return c, err
 }
 
+// portWait is how long a connection from a fixed port waits for the port to
+// be free, trying every portRetry.
+const (
+	portWait  = time.Second
+	portRetry = 25 * time.Millisecond
+)
+
 func (m *Manager) dial(l *Listener, t Target) (*Conn, error) {
 	// One deadline for the whole attempt: connect and TLS handshake.
 	ctx, cancel := context.WithTimeout(m.ctx, m.timeouts().dial)
@@ -355,6 +399,17 @@ func (m *Manager) dial(l *Listener, t Target) (*Conn, error) {
 		}
 	}
 	nc, err := d.DialContext(ctx, "tcp", t.Addr.String())
+	// From a fixed port there can be one connection to a peer at a time. One
+	// that the peer has just closed keeps the port until the peer has
+	// acknowledged our end of it, a round trip later.
+	for end := time.Now().Add(portWait); l.Cfg.DialFromPort && errors.Is(err, syscall.EADDRNOTAVAIL) && time.Now().Before(end); {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(portRetry):
+		}
+		nc, err = d.DialContext(ctx, "tcp", t.Addr.String())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -570,6 +625,9 @@ func (c *Conn) readFailed(err error) {
 // doing so ends that message only.
 func (m *Manager) deliverStream(c *Conn, data []byte) {
 	defer safe.Recover(m.log, "sip stream message")
+	if m.mobileAway(c.local.Addr()) {
+		return
+	}
 	c.rx.Add(1)
 	c.lastUsed.Store(time.Now().UnixNano())
 	m.Stats.RxMessages.Add(1)

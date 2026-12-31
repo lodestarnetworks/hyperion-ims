@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/mrf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
@@ -376,7 +377,11 @@ func (t *TAS) flexAlert(r *proxy.Request, s served, fa FlexAlert) bool {
 	r.Out.DelFunc(sip.HdrAlertInfo, func(v string) bool { return strings.Contains(v, "call-waiting") })
 	t.watchAnswer(r, s)
 	target := func(uri string) proxy.Target {
-		return proxy.Target{URI: uri, RecordRoute: true, RRParams: ";tas=t"}
+		tg := proxy.Target{URI: uri, RecordRoute: true, RRParams: ";tas=t"}
+		if len(members) > 1 {
+			tg.Modify = markFork
+		}
+		return tg
 	}
 	if !fa.Sequential {
 		sent := 0
@@ -417,6 +422,15 @@ func (t *TAS) flexAlert(r *proxy.Request, s served, fa FlexAlert) bool {
 		r.Reply(480, "Temporarily Unavailable", nil)
 	}
 	return true
+}
+
+// markFork tells the S-CSCF that a request is one of several (core.ParamFork),
+// on the entry that its odi token is on.
+func markFork(m *sip.Message) {
+	if a, err := sip.ParseAddr(m.First(sip.HdrRoute)); err == nil && a.URI.HasParam("odi") {
+		a.URI.SetParam(core.ParamFork, "")
+		m.ReplaceFirst(sip.HdrRoute, a.String())
+	}
 }
 
 // ---------------------------------------------------------------- ringing signal

@@ -20,6 +20,7 @@ type ocCarrier struct {
 	invites  atomic.Int32
 	marked   atomic.Int32 // INVITEs whose Via said the sender takes part
 	overload atomic.Bool
+	asks     atomic.Bool // for credentials (407)
 }
 
 func newOCCarrier(t *testing.T) *ocCarrier {
@@ -38,6 +39,11 @@ func newOCCarrier(t *testing.T) *ocCarrier {
 				c.marked.Add(1)
 			}
 			resp := sip.NewResponse(m, 200, "OK", "oc1")
+			asks := c.asks.Load() && !m.Has(sip.HdrProxyAuthorization)
+			if asks {
+				resp = sip.NewResponse(m, 407, "Proxy Authentication Required", "oc1")
+				resp.Set(sip.HdrProxyAuthenticate, `Digest realm="carrier.example", nonce="n", algorithm=MD5, qop="auth"`)
+			}
 			if c.overload.Load() {
 				vias := resp.Values(sip.HdrVia)
 				resp.Del(sip.HdrVia)
@@ -45,6 +51,10 @@ func newOCCarrier(t *testing.T) *ocCarrier {
 				for _, v := range vias[1:] {
 					resp.Add(sip.HdrVia, v)
 				}
+			}
+			if asks {
+				_ = tr.Send(resp, m.Recv.Src)
+				return
 			}
 			for _, v := range m.GetAll(sip.HdrRecordRoute) {
 				resp.Headers = append(resp.Headers, sip.Header{Name: sip.HdrRecordRoute, Value: v})

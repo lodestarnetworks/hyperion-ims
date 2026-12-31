@@ -4,25 +4,30 @@
 
 Hyperion IMS brings VoLTE call control, a media relay, subscriber calling features and a web console together in one Linux service written in Go. Run it with your existing LTE packet core and subscriber database (HSS). Start with two simulated phones, then work through the same call on your own equipment.
 
-[Install Hyperion](docs/INSTALL.md) | [Try the two-phone lab](docs/HYPERION.md#run-the-temporary-lab) | [Release notes](docs/RESILIENCE.md) | [Compare VectorCore IMS and Kamailio IMS](COMPARISON.md)
+[Install Hyperion](docs/INSTALL.md) | [Try the two-phone lab](docs/HYPERION.md#run-the-temporary-lab) | [What changed](CONTINUITY.md) | [Compare VectorCore IMS and Kamailio IMS](COMPARISON.md)
 
-## The Resilience Release
+## The Call Continuity Release
 
-**Two phones ring. One answers. The other stops ringing. The conversation should carry on.**
+**What if a voice server could disappear halfway through a call and the next server knew how to finish it?**
 
-That simple promise takes coordination. Both phones can reply at almost the same time. One might use encrypted audio while the other uses plain RTP. Hyperion now tracks the ringing phones together, keeps the media path with the phone that answers and clears the unused branch. [See the encrypted ring-group test](internal/app/accounts_forks_srtp_test.go).
+The breakthrough is how much of the conversation can survive a change of server. Hyperion can give a standby the state of an answered call, the media it needs to carry and the charging work still outstanding. And when a caller reports silence, an engineer can follow that call across the network from a single phone number.
 
-The bigger change is what happens when something goes wrong. A stalled sync should never convince one site that another has gone offline. A faulty call script should never drop every other call on the server. This release brings those goals into the software and more than doubles the automated Go test suite.
-
-| What changes | What it means for a network |
+| On the previous Hyperion IMS | With the Call Continuity Release |
 | --- | --- |
-| [Call ownership](internal/accounts/dialog_target.go) | Home Voice checks the call record, sender and destination before relaying an instruction to change or end a call. |
-| [Forwarding](internal/tas/forwarding.go) and [transfers](internal/tas/transfer_proof.go) | Forwarded calls follow outbound restrictions and applicable credit checks. The upgraded edge can tie a transfer request to the subscriber’s device. |
-| [Fault containment](internal/safe/safe.go) and [SMS queue limits](internal/smsc/limits_test.go) | Many software faults can end a single task while other calls continue. A busy sender has less scope to crowd out other users. |
-| [Cluster health](internal/cluster/liveness_test.go) | A slow copy of subscriber data need not make a healthy peer look offline. |
-| [Service health](internal/api/health.go) | The service exercises its timers, workers and responsive SIP listeners so monitoring can tell when work has stalled. |
+| An engineer pieced together registrations, events and call records. | [Number lookup](docs/OPERATIONS.md) brings together the serving node, last failure, latest call, audio in each direction and policy and charging replies. |
+| The serving core could fail while the original phone connection and audio relay stayed up. | [Recovery options](docs/CLUSTER.md#phones-on-a-floating-address) can prepare a standby to continue eligible answered calls when the phone-facing edge also changes. |
+| A packet counter could show that audio had flowed. | Compare gaps at each relay, then [rehearse a real route change](docs/ORDINARY-LAB.md#check-a-lost-reply-after-a-real-route-change) with the first confirmation deliberately lost. |
+| Operators compared configuration files and coordinated shutdowns. | [Preview a restore](docs/OPERATIONS.md#review-a-configuration-restore), test a route and [drain a server](docs/MAINTENANCE.md) while watching unfinished calls and records. |
 
-**607 additional Go tests and 10 new fuzz targets** cover areas including call handling, media, recovery and unusual inputs. [Read the upgrade notes and test scope](docs/RESILIENCE.md) before moving an existing installation.
+[Compare both releases feature by feature](CONTINUITY.md) | [See the previous release](docs/RESILIENCE.md)
+
+### Try the operations console in a minute
+
+Download [the offline demonstration](https://github.com/lodestarnetworks/hyperion-ims/raw/refs/heads/main/docs/number-lookup.html) and open the file in your browser. Explore 15 fictional cases using the same number lookup renderer as the server. It needs no account, network connection or running IMS.
+
+[![An offline lookup shows the serving node, call path and two directions of audio in a fictional example](docs/number-lookup.png)](CONTINUITY.md#try-the-console)
+
+Recovery features are opt-in. Keeping an answered call depends on the surviving network paths, compatible standby state and exclusive control of the service address. [Check the deployment limits](CONTINUITY.md#what-happens-when-the-serving-process-disappears) before enabling them.
 
 ## What runs where
 
@@ -70,7 +75,7 @@ The [temporary lab](docs/HYPERION.md#run-the-temporary-lab) uses a separate Linu
 
 - [Contributing and testing changes](CONTRIBUTING.md)
 - [Routing and the optional subscriber directory](docs/ROUTING.md)
-- [Clustering](docs/CLUSTER.md) and [call scripts](docs/SCRIPTS.md)
+- [Clustering](docs/CLUSTER.md), [losing a site without losing a call](docs/THREE-SITES.md) and [call scripts](docs/SCRIPTS.md)
 - Run `make check` for vet, Go tests, builds and console number-format tests. Use `make race` for the Go race detector. Run tests on an idle lab machine with loopback ports available. Tests that require extra devices, codecs or configured backends report skips.
 - The kernel media forwarder is optional. Its embedded object is built from [forward.c](internal/ebpf/bpf/forward.c). Rebuild it from that directory with the command in the source header. The [SQLite fixtures](internal/sqlite/testdata/make.py) are synthetic.
 - The optional media libraries load at runtime. External codecs, SIM data, operator configurations and carrier credentials are outside this source distribution.

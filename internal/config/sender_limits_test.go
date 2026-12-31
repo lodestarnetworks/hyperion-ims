@@ -7,6 +7,23 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestAdmissionRetryAfterSettings(t *testing.T) {
+	c, err := Parse([]byte("ims:\n  domain: ims.example\nadmission:\n  retry_after_max_seconds: 300\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := c.Admission.RetryAfterMaxSeconds; n != 300 {
+		t.Fatalf("retry_after_max_seconds: %d", n)
+	}
+	for _, n := range []int{-1, 0, 1, 300, 301} {
+		c.Admission.RetryAfterMaxSeconds = n
+		err := c.Validate()
+		if refused := err != nil && strings.Contains(err.Error(), "admission.retry_after_max_seconds"); refused != (n < 0 || n > 300) {
+			t.Errorf("window %d: %v", n, err)
+		}
+	}
+}
+
 // TestSenderLimitSettings: sip_guard.ipv6_prefix and the per-sender
 // admission shares load, are checked whether or not the guard is on, and
 // are left out of a written file when not set (so that an earlier version
@@ -42,7 +59,7 @@ func TestSenderLimitSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := string(out); strings.Contains(s, "ipv6_prefix") || strings.Contains(s, "per_source") {
+	if s := string(out); strings.Contains(s, "ipv6_prefix") || strings.Contains(s, "per_source") || strings.Contains(s, "retry_after_max_seconds") {
 		t.Fatalf("unset settings written out:\n%s", s)
 	}
 }

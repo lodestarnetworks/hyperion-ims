@@ -93,7 +93,7 @@ func TestWithheldNumber(t *testing.T) {
 	if inv.Has(sip.HdrPAssertedIdentity) || !sip.Withheld(inv) {
 		t.Errorf("at the called handset: P-Asserted-Identity %q, Privacy %q", inv.Get(sip.HdrPAssertedIdentity), inv.Get(sip.HdrPrivacy))
 	}
-	if !strings.Contains(inv.RequestURI+inv.Get(sip.HdrTo), bobPhone[2:]) || strings.Contains(inv.RequestURI, "141") {
+	if !withheldTarget(inv.RequestURI, inv.Get(sip.HdrTo)) {
 		t.Errorf("the prefix reached the called handset: %s", inv.RequestURI)
 	}
 	if f := res.Get(sip.HdrFrom); !strings.Contains(f, "001010000000001") && !strings.Contains(f, alicePhone) {
@@ -215,5 +215,39 @@ func TestWithheldNumber(t *testing.T) {
 	// 141 with nothing after it is not a call.
 	if _, res, err := alice.Call(ctx, dial("141")); err == nil || res == nil || res.StatusCode != 484 {
 		t.Errorf("141 alone: %v %+v, want 484", err, res)
+	}
+}
+
+// This fixture's two possible destination identities contain no 141.
+// The transport address is unrelated to the dialled digits. In particular,
+// a randomly allocated port such as 41410 must not trigger a failure.
+func withheldTarget(raw, to string) bool {
+	u, err := sip.ParseURI(raw)
+	if err != nil || u.User == "" || strings.Contains(u.User, "141") {
+		return false
+	}
+	called, err := sip.ParseAddr(to)
+	return err == nil && (strings.Contains(u.User, bobPhone[2:]) || strings.Contains(called.URI.User, bobPhone[2:]))
+}
+
+func TestWithheldTarget(t *testing.T) {
+	const to = "<tel:+447700900102>"
+	for _, tc := range []struct {
+		uri  string
+		want bool
+	}{
+		{"sip:001010000000002@127.0.0.1:41410", true},
+		{"sip:+447700900102@192.0.2.141:5060", true},
+		{"sip:14107700900102@127.0.0.1:41410", false},
+		{"tel:14107700900102", false},
+		{"sip:127.0.0.1:5060", false},
+		{"invalid", false},
+	} {
+		if got := withheldTarget(tc.uri, to); got != tc.want {
+			t.Errorf("withheldTarget(%q) = %t, want %t", tc.uri, got, tc.want)
+		}
+	}
+	if withheldTarget("sip:001010000000002@127.0.0.1:41410", "<tel:+447700900103>") {
+		t.Error("an invite without the called number was accepted")
 	}
 }

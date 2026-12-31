@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -129,19 +130,46 @@ type Accounting struct {
 	// Done is told each request's outcome (type, result).
 	Done func(kind, result string)
 
-	mu       sync.Mutex
-	sessions map[string]*acct
+	mu sync.Mutex
+	// The table frees a key before its cleanup finishes. A new answer
+	// can therefore arrive while the old leg still owes a STOP.
+	sessions map[string][]*acct
+	active   int
 }
 
 type acct struct {
 	rec                 Record
+	leg, fromTag        string
+	every               time.Duration // between INTERIM records, 0 for none
 	destRealm, destHost string
 	stop                chan final
 }
 
+// final ends an accounting session: with a STOP, or without when another node
+// goes on with it.
 type final struct {
 	ended time.Time
 	cause int32
+	leave bool
+}
+
+// Session is what another node needs to go on with the accounting of an
+// answered leg. The rest is in the leg itself: records are numbered by the
+// time since the answer (numberAt), so that a node that takes the leg over
+// neither uses a number twice nor needs to be told which were used.
+type Session struct {
+	ID    string        `json:"id"`
+	Every time.Duration `json:"every,omitempty"`
+}
+
+// numberAt is the number of the last INTERIM due by a time. START is number 0,
+// the INTERIM due after n intervals is number n, and STOP is one more than the
+// last that was due.
+func (ac *acct) numberAt(t time.Time) uint32 {
+	if ac.every <= 0 {
+		return 0
+	}
+	return uint32(max(t.Sub(ac.rec.Answered), 0) / ac.every)
 }
 
 // SetNode updates the connection used by subsequent accounting requests.
@@ -152,8 +180,8 @@ func (a *Accounting) SetNode(n *d.Node) {
 }
 
 func (a *Accounting) wanted(c calls.Call) (Settings, bool) {
-	if c.Function != "scscf" {
-		return Settings{}, false
+	if c.Function != "scscf" || c.Within != "" {
+		return Settings{}, false // the leg it came through is accounted for
 	}
 	s := a.Settings()
 	if !s.Enabled {
@@ -169,60 +197,168 @@ func (a *Accounting) wanted(c calls.Call) (Settings, bool) {
 
 // Answered sends START for a leg just answered.
 func (a *Accounting) Answered(c calls.Call) {
+	if begin := a.ReserveAnswer(c); begin != nil {
+		begin()
+	}
+}
+
+// ReserveAnswer makes the writer visible at the instant a leg is answered.
+// It queues no traffic. A STOP can arrive before begin because the writer
+// owns its buffered final command and always sends START first.
+func (a *Accounting) ReserveAnswer(c calls.Call) func() {
 	s, ok := a.wanted(c)
 	if !ok {
-		return
+		return nil
 	}
+	ac := a.register(c, s, Session{Every: s.Interim}, true)
+	if ac == nil {
+		return nil
+	}
+	return func() { go a.report(ac, true) }
+}
+
+// Resume goes on with the accounting of an answered leg that another node
+// began: without a START, from the next INTERIM due.
+func (a *Accounting) Resume(c calls.Call, at Session) {
+	if s, ok := a.wanted(c); ok && at.ID != "" {
+		if ac := a.register(c, s, at, false); ac != nil {
+			go a.report(ac, false)
+		}
+	}
+}
+
+func (a *Accounting) register(c calls.Call, s Settings, at Session, fresh bool) *acct {
 	role := uint32(0)
 	if c.Leg == "term" {
 		role = 1
 	}
 	a.mu.Lock()
-	if a.sessions[c.Key] != nil {
-		a.mu.Unlock()
-		return
+	defer a.mu.Unlock()
+	if _, existing := a.findLocked(c.Key, &c); existing != nil {
+		return nil
 	}
-	ac := &acct{rec: Record{SessionID: a.Client.Node.NewSessionID(), Role: role, CallID: c.CallID, Calling: c.Caller,
-		Called: c.Callee, ICID: c.ICID, Created: c.Created, Answered: c.Answered, Interim: uint32(s.Interim.Seconds())},
-		destRealm: s.DestRealm, destHost: s.DestHost, stop: make(chan final, 1)}
+	if fresh {
+		at.ID = a.Client.Node.NewSessionID()
+	}
+	ac := &acct{rec: Record{SessionID: at.ID, Role: role, CallID: c.CallID, Calling: c.Caller,
+		Called: c.Callee, ICID: c.ICID, Created: c.Created, Answered: c.Answered, Interim: uint32(at.Every.Seconds())},
+		leg: c.Leg, fromTag: c.FromTag, every: at.Every, destRealm: s.DestRealm, destHost: s.DestHost, stop: make(chan final, 1)}
 	if a.sessions == nil {
-		a.sessions = map[string]*acct{}
+		a.sessions = map[string][]*acct{}
 	}
-	a.sessions[c.Key] = ac
-	a.mu.Unlock()
-	go a.report(ac, s.Interim)
+	a.sessions[c.Key] = append(a.sessions[c.Key], ac)
+	a.active++
+	return ac
+}
+
+// Only the immutable identity of the accounted leg follows it to STOP.
+// The callee tag can change when another fork keeps the same answered leg.
+// A key alone is unambiguous only while there is a single writer for it.
+func (a *Accounting) findLocked(key string, c *calls.Call) (int, *acct) {
+	writers := a.sessions[key]
+	if c == nil {
+		if len(writers) == 1 {
+			return 0, writers[0]
+		}
+		return -1, nil
+	}
+	for i, ac := range writers {
+		if c.Function == "scscf" && c.Within == "" && c.Leg == ac.leg && c.FromTag == ac.fromTag &&
+			c.CallID == ac.rec.CallID && c.Created.Equal(ac.rec.Created) && c.Answered.Equal(ac.rec.Answered) {
+			return i, ac
+		}
+	}
+	return -1, nil
+}
+
+// Session looks up a unique session by key. Use SessionFor for replication.
+func (a *Accounting) Session(key string) *Session {
+	return a.session(key, nil)
+}
+
+// SessionFor returns only the session belonging to the supplied leg.
+func (a *Accounting) SessionFor(c calls.Call) *Session {
+	return a.session(c.Key, &c)
+}
+
+func (a *Accounting) session(key string, c *calls.Call) *Session {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ac := a.findLocked(key, c)
+	if ac == nil {
+		return nil
+	}
+	return &Session{ID: ac.rec.SessionID, Every: ac.every}
+}
+
+// Leave stops a unique session by key without a STOP.
+func (a *Accounting) Leave(key string) {
+	if ac := a.take(key, nil); ac != nil {
+		ac.stop <- final{leave: true}
+	}
+}
+
+// LeaveLeg stops accounting only for the transferred leg. Another node
+// goes on with it or has ended it, so this writer must send no STOP.
+func (a *Accounting) LeaveLeg(c calls.Call) {
+	if ac := a.take(c.Key, &c); ac != nil {
+		ac.stop <- final{leave: true}
+	}
+}
+
+// take removes a leg's session, which only its writer has from then on.
+func (a *Accounting) take(key string, c *calls.Call) *acct {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i, ac := a.findLocked(key, c)
+	if ac == nil {
+		return nil
+	}
+	if len(a.sessions[key]) == 1 {
+		delete(a.sessions, key)
+	} else {
+		a.sessions[key] = slices.Delete(a.sessions[key], i, i+1)
+	}
+	a.active--
+	return ac
 }
 
 // One writer per accounting session keeps START, INTERIM and STOP in order.
 // The SIP goroutines never wait on the CDF, even for an immediate hangup.
-func (a *Accounting) report(ac *acct, every time.Duration) {
-	a.send(ac, Start)
+func (a *Accounting) report(ac *acct, fresh bool) {
+	last := ac.numberAt(time.Now())
+	if fresh {
+		last = 0
+		a.send(ac, Start, 0)
+	}
+	due := func() time.Duration { return time.Until(ac.rec.Answered.Add(time.Duration(last+1) * ac.every)) }
+	var next *time.Timer
 	var tick <-chan time.Time
-	if every > 0 {
-		ticker := time.NewTicker(every)
-		defer ticker.Stop()
-		tick = ticker.C
+	if ac.every > 0 {
+		next = time.NewTimer(due())
+		defer next.Stop()
+		tick = next.C
 	}
 	for {
 		select {
 		case end := <-ac.stop:
-			ac.rec.Ended, ac.rec.Cause = end.ended, end.cause
-			a.send(ac, Stop)
+			if !end.leave {
+				ac.rec.Ended, ac.rec.Cause = end.ended, end.cause
+				a.send(ac, Stop, max(last, ac.numberAt(end.ended))+1)
+			}
 			return
 		case <-tick:
-			if len(ac.stop) == 0 {
-				a.send(ac, Interim)
+			if last = max(last+1, ac.numberAt(time.Now())); len(ac.stop) == 0 {
+				a.send(ac, Interim, last)
 			}
+			next.Reset(due())
 		}
 	}
 }
 
 // Ended sends STOP for a leg that was answered.
 func (a *Accounting) Ended(c calls.Call) {
-	a.mu.Lock()
-	ac := a.sessions[c.Key]
-	delete(a.sessions, c.Key)
-	a.mu.Unlock()
+	ac := a.take(c.Key, &c)
 	if ac == nil {
 		return
 	}
@@ -240,10 +376,9 @@ func cause(c calls.Call) int32 {
 	return int32(c.Code)
 }
 
-func (a *Accounting) send(ac *acct, typ uint32) {
+func (a *Accounting) send(ac *acct, typ, number uint32) {
 	rec := ac.rec
-	rec.Type = typ
-	ac.rec.Number++
+	rec.Type, rec.Number = typ, number
 	a.mu.Lock()
 	client := *a.Client
 	a.mu.Unlock()
@@ -274,7 +409,7 @@ func (a *Accounting) send(ac *acct, typ uint32) {
 func (a *Accounting) Live() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.sessions)
+	return a.active
 }
 
 // legsOf parses a comma list.

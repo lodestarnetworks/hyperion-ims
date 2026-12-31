@@ -31,7 +31,8 @@ import (
 type proxiedCall struct {
 	pd     *proxy.Dialog
 	s      served
-	caller bool // the served user is the caller
+	caller bool       // the served user is the caller
+	grant  *ratedCall // grant captured at answer, never selected by a later REFER
 	// account is the number of the Home Voice account the served user is
 	// (servedAccount), "" for an IMS subscriber.
 	account string
@@ -69,6 +70,52 @@ func (c *proxiedCall) ofTags(from, to string) bool {
 	}
 	caller, callee := tagOf(c.pd.Caller.To), tagOf(c.pd.Callee.To)
 	return from == caller && to == callee || from == callee && to == caller
+}
+
+// servedDialog matches the transferor's local and remote dialog tags.
+// A consultation may have been set up in either direction.
+func (c *proxiedCall) servedDialog(from, to string) bool {
+	if c.pd == nil || from == "" || to == "" {
+		return false
+	}
+	if !c.caller {
+		from, to = to, from
+	}
+	return from == tagOf(c.pd.Caller.To) && to == tagOf(c.pd.Callee.To)
+}
+
+// consultation matches one answered call of the served user. A stale
+// Replaces must not select another dialog that reused its Call-ID.
+func (p *proxiedTable) consultation(key, replaces string) *proxiedCall {
+	parts := sip.SplitParameters(replaces)
+	var from, to string
+	for _, param := range parts[1:] {
+		name, value, _ := strings.Cut(param, "=")
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "from-tag":
+			if from != "" || strings.TrimSpace(value) == "" {
+				return nil
+			}
+			from = strings.TrimSpace(value)
+		case "to-tag":
+			if to != "" || strings.TrimSpace(value) == "" {
+				return nil
+			}
+			to = strings.TrimSpace(value)
+		case "early-only":
+			return nil
+		}
+	}
+	var match *proxiedCall
+	for _, c := range p.byCallID(parts[0]) {
+		if c.s.key == key && c.servedDialog(from, to) {
+			if match != nil {
+				return nil
+			}
+			match = c
+		}
+	}
+	return match
 }
 
 // servedAccount is the number of the SIP account of the accounts function
@@ -254,6 +301,14 @@ func (t *TAS) sideDialog(pd *proxy.Dialog, side *proxy.DialogSide, l string) *di
 // answer; it returns the answer.
 func (t *TAS) reinvite(ctx context.Context, d *dialog, offer []byte) ([]byte, error) {
 	m := d.request(sip.MethodInvite)
+	if tk := d.held.Load(); tk != nil && tk.rated != nil {
+		// The re-INVITE originates here, so it never passes ratedDialog.
+		// A later credit BYE must use a higher sequence number.
+		tk.rated.Seen(m, m)
+		if tk.left() {
+			return nil, context.Canceled
+		}
+	}
 	m.SetBody("application/sdp", offer)
 	dst, err := d.hop(ctx, m, proxy.Target{})
 	if err != nil {
@@ -362,6 +417,11 @@ func (t *TAS) transfer(r *proxy.Request, pc *proxiedCall) bool {
 		t.refuseTransfer(r, pc, why)
 		return true
 	}
+	if !pc.servedDialog(r.In.FromTag(), r.In.ToTag()) {
+		pc.pd.Unclaim()
+		r.Reply(481, "Call/Transaction Does Not Exist", nil)
+		return true
+	}
 	target, hdrs, _, err := parseReferTo(r.In.Get(sip.HdrReferTo))
 	if err != nil {
 		pc.pd.Unclaim()
@@ -400,12 +460,17 @@ func (t *TAS) transfer(r *proxy.Request, pc *proxiedCall) bool {
 		r.Reply(403, "Forbidden", nil)
 		return true
 	}
+	tk := newTakeover(db, hopName(pc.s), da.routes)
+	if !pc.bindGrant(tk) {
+		pc.pd.Unclaim()
+		r.Reply(481, "Call/Transaction Does Not Exist", nil)
+		return true
+	}
 	resp := r.Response(202, "Accepted")
 	r.Send(resp)
 	// The transferee's requests in the call, by its tag and from its side
 	// (towards the transferor's, da's route set), are the TAS's dialog's
 	// from now on (takeover.go).
-	tk := newTakeover(db, hopName(pc.s), da.routes)
 	pc.held.Store(tk)
 	pc.taken.Store(true)
 	t.Emit("tas.transfer", "tas", pc.s.key, "Transfer to "+target, nil)
@@ -558,13 +623,7 @@ func (t *TAS) runTransfer(pc *proxiedCall, tk *takeover, da, db *dialog, target,
 	defer cancel()
 	if replaces != "" {
 		// Attended transfer: the consultation call is one we proxy too.
-		callID, _, _ := strings.Cut(replaces, ";")
-		var consult *proxiedCall
-		for _, x := range t.proxied.byCallID(callID) {
-			if x.s.key == pc.s.key {
-				consult = x
-			}
-		}
+		consult := t.proxied.consultation(pc.s.key, replaces)
 		if consult == nil || !consult.pd.Claim() {
 			epB.Close()
 			epC.Close()
@@ -579,14 +638,29 @@ func (t *TAS) runTransfer(pc *proxiedCall, tk *takeover, da, db *dialog, target,
 		dc = t.sideDialog(consult.pd, cSide, "")
 		dc.contact = "<" + t.Node.DefaultListener().URI(dc.id, false) + ">"
 		dc.ep = epC
+		tkC := newTakeover(dc, hopName(consult.s), aSide2.Routes)
+		if !consult.bindGrant(tkC) {
+			dc.end("tas")
+			epB.Close()
+			cons = nil
+			consult.pd.Unclaim()
+			fail("SIP/2.0 481 Call Does Not Exist")
+			return
+		}
+		cons.tk = tkC
 		t.track(dc)
 		tk.at("consultation")
 		cons.sent = true
-		ans, err := t.reinvite(ctx, dc, epC.Offer())
+		cctx, ccancel := tkC.untilGone(ctx)
+		ans, err := t.reinvite(cctx, dc, epC.Offer())
+		ccancel()
 		if err == nil {
 			err = epC.Accept(ans)
 		}
 		if err != nil {
+			if !tkC.state.CompareAndSwap(takeoverPending, takeoverDropped) {
+				t.release(consult, tkC)
+			}
 			dc.end("tas")
 			epB.Close()
 			cons = nil
@@ -605,12 +679,16 @@ func (t *TAS) runTransfer(pc *proxiedCall, tk *takeover, da, db *dialog, target,
 		// are the TAS's dialog's from now on, as the transferee's are in
 		// the call transferred.
 		tk.at("consultation answered")
-		tkC := newTakeover(dc, hopName(consult.s), aSide2.Routes)
-		tkC.state.Store(takeoverReady)
 		dc.whenEnded(func(string) { t.release(consult, tkC) })
 		consult.held.Store(tkC)
 		consult.taken.Store(true)
-		cons.tk = tkC
+		if !tkC.state.CompareAndSwap(takeoverPending, takeoverReady) {
+			dc.end("tas")
+			epB.Close()
+			cons = nil
+			fail("SIP/2.0 481 Call Does Not Exist")
+			return
+		}
 		tk.at("consultation taken")
 		da2 := t.sideDialog(consult.pd, aSide2, t.Node.DefaultListener().URI("", false))
 		safe.Go(t.Log, "tas transfer: consultation call release", func() { da2.hangup("") })
@@ -683,8 +761,15 @@ func (t *TAS) runTransfer(pc *proxiedCall, tk *takeover, da, db *dialog, target,
 	// The call's records go as soon as the TAS's dialog with the
 	// transferee ends, before the call to the target is ended.
 	db.whenEnded(func(string) { t.release(pc, tk) })
-	db.whenEnded(func(string) { unbridge(); dc.hangup("") })
-	dc.whenEnded(func(string) { unbridge(); db.hangup("") })
+	endPeer := func(peer *dialog) {
+		unbridge()
+		// Close starts a separate hang-up on every scheduled dialog.
+		if !peer.shutdownHangup.Load() {
+			peer.hangup("")
+		}
+	}
+	db.whenEnded(func(string) { endPeer(dc) })
+	dc.whenEnded(func(string) { endPeer(db) })
 	if !tk.state.CompareAndSwap(takeoverPending, takeoverReady) {
 		// The transferee hung up as it was moved, its BYE answered
 		// (takenRequest): the TAS's dialog ends without one, and with it

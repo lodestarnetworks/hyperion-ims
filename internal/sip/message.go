@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -70,6 +71,10 @@ type Message struct {
 	// Recv describes where an inbound message came from (nil for locally
 	// generated messages).
 	Recv *RecvInfo
+
+	// ACKRetired is shared by local copies of one forwarded ACK. Only
+	// the transaction layer sets it. It never appears on the wire.
+	ACKRetired *atomic.Bool `json:"-"`
 }
 
 // RecvInfo is the transport metadata of a received message.

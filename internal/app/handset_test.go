@@ -131,6 +131,80 @@ func TestLargeRequestToHandset(t *testing.T) {
 	}
 }
 
+// TestHandsetClosesStreamAsCallArrives: a handset closes the connection an
+// earlier large request came on just as the next call's INVITE is sent on
+// it, and takes no new one. TCP took the INVITE and nobody answers it. The
+// call must ring by datagram within moments: the caller would otherwise
+// hear nothing until the no-response timer ran out, half a minute later.
+func TestHandsetClosesStreamAsCallArrives(t *testing.T) {
+	hss := &fakeHSS{}
+	hss.start(t)
+	a, newUE := startIMS(t, hss, func(cfg *config.Config) {
+		cfg.Listeners = append(cfg.Listeners, config.Listener{Name: "p-tcp", Proto: "tcp", Address: "127.0.0.1:25060", DialFromPort: true})
+		cfg.PCSCF.Listeners = []string{"p", "p-tcp"}
+	})
+	alice, bob := newUE("001010000000001"), newUE("001010000000002")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, u := range []*ua.UA{alice, bob} {
+		if err := u.Register(ctx, 600); err != nil {
+			t.Fatalf("register %s: %v", u.IMPU, err)
+		}
+	}
+	ln, err := net.Listen("tcp", bob.T.Local().String())
+	if err != nil {
+		t.Skipf("cannot listen on the handset's port over TCP: %v", err)
+	}
+	defer ln.Close()
+	second := make(chan *sip.Message, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		r := bufio.NewReader(c)
+		inv := readSIP(t, r)
+		_, _ = c.Write(sip.NewResponse(inv, 486, "Busy Here", "tcp-ue").Bytes())
+		// The connection stays open for the next call, and closes on it. The ACK of
+		// the busy answer is another transaction's, and can come behind that INVITE.
+		ln.Close()
+		next := readSIP(t, r)
+		if next.Method == sip.MethodAck {
+			next = readSIP(t, r)
+		}
+		second <- next
+	}()
+	rang := make(chan *sip.Message, 1)
+	bob.SetOnInvite(func(d *ua.Dialog, inv *sip.Message) (int, []byte) { rang <- inv; return 200, pcmaSDP(41300) })
+	if _, res, err := alice.InviteBody(ctx, "tel:+447700900102", "application/sdp", pcmaSDP(41100), voLTEHeaders...); err == nil || res == nil || res.StatusCode != 486 {
+		t.Fatalf("call over the stream: %v %+v", err, res)
+	}
+	start := time.Now()
+	dlg, res, err := alice.InviteBody(ctx, "tel:+447700900102", "application/sdp", pcmaSDP(41100), voLTEHeaders...)
+	if err != nil {
+		t.Fatalf("the call the handset closed its connection on: %v %+v", err, res)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("connected after %v", d)
+	}
+	lost := <-second
+	select {
+	case inv := <-rang:
+		if inv.CallID() != lost.CallID() || !strings.HasPrefix(inv.First(sip.HdrVia), "SIP/2.0/UDP ") {
+			t.Errorf("the call that rang: Call-ID %s for %s, Via %s", inv.CallID(), lost.CallID(), inv.First(sip.HdrVia))
+		}
+	default:
+		t.Fatal("the call connected without ringing the handset")
+	}
+	if n := a.TL.Stats.ConnLost.Load(); n != 1 {
+		t.Errorf("%d requests given up with their connection, want 1", n)
+	}
+	if _, err := alice.Hangup(ctx, dlg); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAddressReuse: with pcscf.own_addresses, a subscriber registering
 // from an address replaces what another subscriber registered from it.
 // The gateway on the packet core hands the same few addresses out again, and a

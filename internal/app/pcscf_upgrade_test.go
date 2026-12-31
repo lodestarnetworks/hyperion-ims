@@ -61,10 +61,11 @@ func ownRegSubscription(ctx context.Context, t *testing.T, u *ua.UA) *ua.Dialog 
 
 // regEventHeld returns the P-CSCF's reg event subscription for a
 // subscriber's registration (identified by impi), once the S-CSCF holds
-// it too (registered under impu).
+// it too (registered under impu) and the P-CSCF has its answer: without
+// that it takes the subscription for failed when the core goes.
 func regEventHeld(p, s *App, impi, impu string) (callID, tag string) {
 	for _, u := range p.P.UEs("") {
-		if u.IMPI != impi || u.RegDialog == nil {
+		if u.IMPI != impi || u.RegDialog == nil || !u.Subscribed {
 			continue
 		}
 		rec, ok := s.S.Reg.Get(impu)

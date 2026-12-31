@@ -35,7 +35,7 @@ func (s *SCSCF) refuseOutside(r *proxy.Request, why string) {
 // request), whose session it is and who is calling.
 func stripOutside(m *sip.Message) {
 	m.Del(sip.HdrRoute)
-	for _, h := range []string{sip.HdrPServedUser, sip.HdrPAssertedIdentity, core.HdrAccount} {
+	for _, h := range []string{sip.HdrPServedUser, sip.HdrPAssertedIdentity, core.HdrAccount, core.HdrExit} {
 		m.Del(h)
 	}
 }

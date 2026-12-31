@@ -274,9 +274,11 @@ type PCSCF struct {
 	// security associations. reject (the default) refuses it with 403, as
 	// TS 33.203 §7 and TS 24.229 §5.2.6.3 expect: once registered, a
 	// handset's requests must arrive integrity protected. A BYE is still
-	// let through, so that a call never outlives its signalling. allow
-	// keeps the earlier behaviour (the handset is recognised by its
-	// address alone).
+	// let through, so that a call never outlives its signalling. An answer
+	// to a request that went to the handset over its security associations
+	// counts only if it comes over them too. allow keeps the earlier
+	// behaviour (the handset is recognised by its address alone, and an
+	// answer by the request it carries).
 	Unprotected string `yaml:"unprotected" json:"unprotected"`
 	// VisitedNetworkID is the P-Visited-Network-ID this P-CSCF puts in
 	// every REGISTER (TS 24.229 §5.2.2.1): the pre-provisioned name of the
@@ -362,16 +364,20 @@ type Rx struct {
 	ReleaseOnAbort    bool  `yaml:"release_on_abort" json:"release_on_abort"`
 	DeregOnBearerLoss bool  `yaml:"dereg_on_bearer_loss" json:"dereg_on_bearer_loss"`
 	// Interface is "rx" (Diameter to a PCRF, 4G) or "n5" (HTTP/2 to a 5G
-	// PCF, TS 29.514) for VoNR on a 5G standalone core.
-	Interface string `yaml:"interface,omitempty" json:"interface"`
+	// PCF, TS 29.514), or "mixed" for per-registration selection.
+	LTEPools  []string `yaml:"lte_pools,omitempty" json:"lte_pools,omitempty"`
+	NRPools   []string `yaml:"nr_pools,omitempty" json:"nr_pools,omitempty"`
+	Interface string   `yaml:"interface,omitempty" json:"interface"`
 	// N5: the PCF's address, or the BSF that finds each UE's PCF; and where
 	// the PCF sends notifications (this node's listener and its address).
-	PCF          string `yaml:"pcf,omitempty" json:"pcf"`
-	BSF          string `yaml:"bsf,omitempty" json:"bsf"`
-	NotifyListen string `yaml:"notify_listen,omitempty" json:"notify_listen"`
-	NotifyURI    string `yaml:"notify_uri,omitempty" json:"notify_uri"`
-	AFAppID      string `yaml:"af_app_id,omitempty" json:"af_app_id"`
-	DNN          string `yaml:"dnn,omitempty" json:"dnn"`
+	N5Recovery      bool   `yaml:"n5_recovery,omitempty" json:"n5_recovery,omitempty"`
+	N5RecoveryLimit int    `yaml:"n5_recovery_limit,omitempty" json:"n5_recovery_limit,omitempty"`
+	PCF             string `yaml:"pcf,omitempty" json:"pcf"`
+	BSF             string `yaml:"bsf,omitempty" json:"bsf"`
+	NotifyListen    string `yaml:"notify_listen,omitempty" json:"notify_listen"`
+	NotifyURI       string `yaml:"notify_uri,omitempty" json:"notify_uri"`
+	AFAppID         string `yaml:"af_app_id,omitempty" json:"af_app_id"`
+	DNN             string `yaml:"dnn,omitempty" json:"dnn"`
 }
 
 // N5Config returns the N5 client settings.
@@ -455,8 +461,12 @@ type SCSCF struct {
 	Auth         Auth             `yaml:"auth" json:"auth"`
 	Registration RegTimes         `yaml:"registration" json:"registration"`
 	MaxContacts  int              `yaml:"max_contacts" json:"max_contacts"`
+	MaxLateAcks  int              `yaml:"max_late_acks,omitempty" json:"max_late_acks,omitempty"`
 	RegEvent     bool             `yaml:"reg_event" json:"reg_event"`
 	ThirdParty   bool             `yaml:"third_party_registration" json:"third_party_registration"`
+	// ServingRestoration allows a cold S-CSCF to recover a single binding
+	// from a pinned HSS when the local P-CSCF still owns the authenticated flow.
+	ServingRestoration bool `yaml:"serving_restoration,omitempty" json:"serving_restoration,omitempty"`
 	// PCSCFRestoration asks the HSS to move a user to a working P-CSCF
 	// when the one their calls go through stops answering (TS 23.380 §5.4,
 	// SAR-Flags). On by default; HSSs without it ignore the flag.
@@ -608,6 +618,9 @@ type Trunk struct {
 	DialFormat  string   `yaml:"dial_format" json:"dial_format"` // e164 | plus | national | asis
 	Codecs      []string `yaml:"codecs" json:"codecs"`           // allowed audio codecs, in order (empty: any)
 	AnchorMedia bool     `yaml:"anchor_media" json:"anchor_media"`
+	// RequireMediaRelay makes anchoring mandatory for ordinary outbound
+	// calls on a route containing this enabled trunk, including retries.
+	RequireMediaRelay bool `yaml:"require_media_relay,omitempty" json:"require_media_relay,omitempty"`
 	// Transcode: the carrier gets only Codecs, and the built-in relay
 	// translates when the caller has none of them (AMR-WB phones to a G.711
 	// carrier) instead of the call failing with 488.
@@ -747,12 +760,17 @@ type Media struct {
 // recording is a stereo WAV (caller left, callee right). Recording calls
 // needs a lawful basis and, usually, telling the parties.
 type Recording struct {
+	// Enabled: switching it off ends the recordings that are running.
 	Enabled bool   `yaml:"enabled" json:"enabled"`
 	Dir     string `yaml:"dir,omitempty" json:"dir"` // default <data.dir>/recordings
-	All     bool   `yaml:"all,omitempty" json:"all"`
+	// All: every call. Switching it off ends the recordings that have no other
+	// reason. A node that takes a call over goes by its own All.
+	All bool `yaml:"all,omitempty" json:"all"`
 	// Rate is the WAV's sample rate: 8000, 16000 (default, keeps wideband
 	// calls wideband) or 48000.
-	Rate          int `yaml:"rate,omitempty" json:"rate"`
+	Rate int `yaml:"rate,omitempty" json:"rate"`
+	// RetentionDays removes recordings after this many days, also while
+	// recording is off (0 keeps them).
 	RetentionDays int `yaml:"retention_days,omitempty" json:"retention_days"`
 }
 
@@ -761,6 +779,12 @@ func (c *Config) RecordingDir() string {
 	if !c.Media.Recording.Enabled {
 		return ""
 	}
+	return c.RecordingStore()
+}
+
+// RecordingStore is where recordings are, also those from before recording was
+// switched off.
+func (c *Config) RecordingStore() string {
 	if c.Media.Recording.Dir != "" {
 		return c.Media.Recording.Dir
 	}
@@ -1357,6 +1381,12 @@ func (c *Config) Validate() error {
 			add("admission.%s must be -1 (no limit) or between 0 and 100000000", k)
 		}
 	}
+	if n := c.SCSCF.MaxLateAcks; n < 0 || n > 1000000 {
+		add("scscf.max_late_acks must be between 0 and 1000000")
+	}
+	if n := c.Admission.RetryAfterMaxSeconds; n < 0 || n > 300 {
+		add("admission.retry_after_max_seconds must be between 0 and 300")
+	}
 	// The admission shares use it whether or not the guard is on.
 	if p := c.SIPGuard.IPv6Prefix; p != 0 && (p < 48 || p > 128) {
 		add("sip_guard.ipv6_prefix must be between 48 and 128")
@@ -1628,8 +1658,14 @@ func (c *Config) Validate() error {
 			add("routing.hook.timeout above 5s would leave callers waiting")
 		}
 	}
-	if r := c.PCSCF.Rx; r.Interface != "" && !strings.EqualFold(r.Interface, "rx") && !strings.EqualFold(r.Interface, "n5") {
-		add("pcscf.rx.interface %q: use rx (4G PCRF) or n5 (5G PCF)", r.Interface)
+	if c.PCSCF.Rx.Mixed() && (!c.PCSCF.OwnAddresses || c.PCSCF.NAT) {
+		add("pcscf.rx: mixed requires own_addresses with nat disabled")
+	}
+	if c.PCSCF.Rx.N5Recovery && (!c.PCSCF.Enabled || c.Data.Dir == "") {
+		add("pcscf.rx.n5_recovery requires an enabled P-CSCF and a private data.dir")
+	}
+	if _, err := c.PCSCF.Rx.AccessPools(); err != nil {
+		add("%v", err)
 	}
 	if len(p) > 0 {
 		return p
@@ -1726,6 +1762,9 @@ func (c *Config) validateMedia(add func(string, ...any)) {
 		add("pcscf.transcode needs pcscf.media: builtin (the relay translates)")
 	}
 	for _, t := range c.Routing.Trunks {
+		if t.RequireMediaRelay && (!t.AnchorMedia || (c.SCSCF.Media != "builtin" && c.SCSCF.Media != "rtpengine")) {
+			add("trunk %s: require_media_relay needs anchor_media and scscf.media set to builtin or rtpengine", t.ID)
+		}
 		if !t.Transcode {
 			continue
 		}
@@ -1910,6 +1949,12 @@ type Admission struct {
 	// other nodes of the network, trunks, sip_guard.trusted) have no limit.
 	PerSourceHandlers int64 `yaml:"per_source_handlers,omitempty" json:"per_source_handlers"`
 	PerSourceServer   int64 `yaml:"per_source_server_transactions,omitempty" json:"per_source_server_transactions"`
+	// RetryAfterMaxSeconds spreads ordinary SIP retries after a local
+	// capacity refusal over 1..N seconds. Zero omits Retry-After.
+	RetryAfterMaxSeconds int `yaml:"retry_after_max_seconds,omitempty" json:"retry_after_max_seconds,omitempty"`
+	// ProtectEdgeSessions adds small, independent reserves for known mobile
+	// renewals and releases at the P-CSCF. The existing source caps still apply.
+	ProtectEdgeSessions bool `yaml:"protect_edge_sessions,omitempty" json:"protect_edge_sessions,omitempty"`
 }
 
 // Overload is SIP overload control between servers (RFC 7339, the

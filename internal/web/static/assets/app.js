@@ -57,6 +57,24 @@ const pill = (text, kind) => h('span', { class: 'pill ' + (kind || '') }, text);
 const statePill = (st) => pill(st || 'unknown', { open: 'ok', registered: 'ok', answered: 'ok', active: 'ok', up: 'ok', healthy: 'ok', ended: 'info',
   early: 'info', setup: 'info', suspect: 'warn', 'wait-cea': 'warn', 'wait-cer': 'warn', unregistered: 'warn', closed: 'bad', failed: 'bad', terminated: 'bad', down: 'bad',
   alive: 'ok', dead: 'bad', left: 'warn', joining: 'info' }[st] || '');
+// A node this one has lost may be there all the same: others still hear it.
+const memberState = (m) => {
+  const state = statePill(m.self ? 'alive' : m.state);
+  if (m.self || m.state !== 'dead' || !m.heard_by?.length) return state;
+  return h('div', null, state, h('div', { class: 'muted small' }, `still heard by ${m.heard_by.join(', ')}. Check the path from here to ${m.name}`));
+};
+function floatingState(f, member) {
+  const stale = !member.self && member.state !== 'alive';
+  if (stale) return pill(`${f.address} ownership unknown`, 'warn');
+  if (f.permit && f.permit !== 'granted') {
+    if (f.held) return pill(`${f.address} check ownership`, 'bad');
+    return pill(`${f.address} awaiting permit`, 'warn');
+  }
+  if (f.held) return pill(`${f.address} held`, 'ok');
+  if (f.behind > 1) return pill(`${f.address} catching up`, 'info');
+  if (f.waiting) return pill(`${f.address} waiting for election`, 'info');
+  return pill(`${f.address} ${f.permit ? 'permitted, waiting for election' : 'standing by'}`, 'info');
+}
 const enc = encodeURIComponent;
 const clone = (o) => JSON.parse(JSON.stringify(o ?? null));
 
@@ -92,6 +110,10 @@ try { state.node = sessionStorage.getItem('hims.node') || ''; } catch { /* stora
 const api = {
   async req(method, path, body, contentType) {
     const opt = { method, credentials: 'same-origin', headers: { 'X-Hyperion-CSRF': '1' } };
+    if (path === maintenancePath) {
+      opt.cache = 'no-store';
+      opt.signal = globalThis.AbortSignal?.timeout?.(15000);
+    }
     // Requests go to the node chosen in the header (the cluster's own view excepted).
     if (state.node && !/^\/api\/v1\/(auth|cluster)/.test(path)) opt.headers['X-Hyperion-Node'] = state.node;
     if (body !== undefined) {
@@ -219,7 +241,7 @@ function listenerChooser(name, chosen) {
 }
 
 // ---------------------------------------------------------------- shell
-const NAV = [['overview', 'Overview'], ['registrations', 'Registrations'], ['calls', 'Calls'], ['services', 'Services'], ['accounts', 'SIP accounts'], ['routing', 'Routing'], ['functions', 'CSCFs'],
+const NAV = [['overview', 'Overview'], ['operations', 'Number lookup'], ['registrations', 'Registrations'], ['calls', 'Calls'], ['services', 'Services'], ['accounts', 'SIP accounts'], ['routing', 'Routing'], ['functions', 'CSCFs'],
   ['network', 'Network'], ['media', 'Media & timers'], ['cluster', 'Cluster'], ['trace', 'SIP trace'], ['activity', 'Activity'], ['config', 'Configuration']];
 
 function stopLive() {
@@ -246,7 +268,7 @@ function renderLogin() {
 }
 
 function renderShell() {
-  const nav = h('nav', { class: 'primary-nav', 'aria-label': 'Primary' }, NAV.map(([id, label]) => h('a', { href: '#/' + id, 'data-route': id }, label)));
+  const nav = h('nav', { class: 'primary-nav', 'aria-label': 'Primary' }, NAV.filter(([id]) => id !== 'operations' || operationsRead()).map(([id, label]) => h('a', { href: '#/' + id, 'data-route': id }, label)));
   $('#app').replaceChildren(
     h('header', { class: 'site-header' }, h('div', { class: 'shell header-row' },
       h('a', { class: 'brand', href: '#/overview' }, h('img', { src: '/assets/hyperion.svg', alt: 'Hyperion IMS' }),
@@ -311,7 +333,11 @@ async function route() {
   $('.primary-nav')?.classList.remove('open');
   const page = $('#page');
   const fn = PAGES[name] || PAGES.overview;
-  try { await loadCfg(); await fn(page, ...args); }
+  try {
+    // Number lookup and node maintenance require no configuration access.
+    if (fn !== PAGES.operations && fn !== PAGES.cluster) await loadCfg();
+    await fn(page, ...args);
+  }
   catch (e) { page.replaceChildren(phead({ eyebrow: 'Error', title: 'Something went wrong' }), h('main', null, h('div', { class: 'shell' }, card(null, h('p', null, e.message))))); }
 }
 window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
@@ -323,6 +349,495 @@ async function boot() {
   renderShell();
   route();
 }
+
+// ---------------------------------------------------------------- number lookup
+function operationsAdmin() {
+  const me = state.me;
+  return me?.role === 'admin' || (me?.role === 'key' && Array.isArray(me.scopes) && me.scopes.includes('admin'));
+}
+function operationsRead() {
+  return operationsAdmin() || (state.me?.role === 'key' && Array.isArray(state.me.scopes) && state.me.scopes.includes('read'));
+}
+
+function lookupNumber(raw) {
+  // Mirror the endpoint's UK trunk prefix and reject partial identities.
+  const text = raw.replaceAll(' ', '').replace(/^(\+44|0044|44)\(0\)/, '$1');
+  if (raw.length > 48 || !/^\+?(?:\d|\(\d+\))+(?:-(?:\d|\(\d+\))+)*$/.test(text)) return null;
+  const value = text.replace(/[()-]/g, '');
+  const full = value.startsWith('00') ? '+' + value.slice(2) : value.startsWith('0') ? '+44' + value.slice(1) :
+    value.startsWith('+') ? value : '+' + value;
+  if (!/^\+[1-9]\d{7,14}$/.test(full) || (full.startsWith('+44') && !/^\+44[1-9]\d{8,9}$/.test(full))) return null;
+  return full;
+}
+
+function opsTime(at) {
+  if (typeof at !== 'string' || at.startsWith('0001') || !Number.isFinite(Date.parse(at))) return 'Time unavailable';
+  const text = new Date(at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' });
+  return h('time', { datetime: at }, text + ' UTC');
+}
+
+// Only the latest call comes with a path. Use the server's explicit match,
+// never a nearby registration, timestamp or the order of the legs, as proof
+// that the records describe the same attempt. A response can travel back
+// through several servers, so a matching leg is a place to check.
+function opsFailureGuide(fault, call) {
+  const code = fault.code;
+  if (fault.latest !== true || call?.state !== 'failed' || !Number.isInteger(code) || code !== call.code) return;
+  if (fault.step === 'charging') {
+    if (call.charging === 'refused' && (code === 402 || code === 403)) {
+      return ['The charging service declined the credit request.', 'Check the recorded reason for refusal before retrying.'];
+    }
+    if (call.charging === 'unavailable' && code === 503) {
+      return ['The charging service was unavailable at setup.', 'Check the charging service connection and any unanswered credit requests.'];
+    }
+  }
+  if (fault.step === 'media negotiation' && [415, 488, 606].includes(code) && call.policy === 'rejected') {
+    return ['The voice reservation was also refused.', 'Check the policy decision and compare the requested audio settings with those allowed for this line.'];
+  }
+  if (fault.step !== 'signalling') return;
+  const seen = (fn, leg) => Array.isArray(call.path) && call.path.some(p =>
+    p?.function === fn && p.leg === leg && p.state === 'failed' && p.code === code);
+  if ([408, 502, 503, 504].includes(code) && seen('scscf', 'exit')) {
+    return ['The outgoing carrier leg recorded the same response.', 'Check the outbound route and compare the local send and reply times with the carrier records.'];
+  }
+  if (code === 408 && seen('pcscf', 'term')) {
+    return ['The access edge serving the called phone recorded a timeout.', 'Check whether the phone was reachable at the time and whether the edge received a reply.'];
+  }
+  switch (code) {
+    case 401:
+    case 407:
+      return ['Authentication was requested.', 'Look for an authenticated retry and its result before treating this as a login failure.'];
+    case 482:
+    case 483:
+      return [code === 482 ? 'A routing loop was reported.' : 'The response reports too many hops.',
+        'Check the route and forwarding rules for a repeated destination.'];
+    case 484:
+      return ['The response reports an incomplete destination address.', 'Check the country code and prefix changes on the selected route.'];
+    case 513:
+      return ['The request was reported as too large.', 'Check the message size and transport used on the next hop.'];
+    case 580:
+      return ['A required condition for connecting the call was not met.', 'Compare the media requirements at both ends and check the voice reservation at setup.'];
+  }
+}
+
+function opsFault(fault, main, call) {
+  const stage = typeof fault.step === 'string' ? fault.step.replaceAll('_', ' ') : '';
+  const title = main ? 'Last failed call' : stage || 'Observation';
+  const summary = typeof fault.summary === 'string' && fault.summary;
+  const guide = main && opsFailureGuide(fault, call);
+  const action = guide ? guide[1] : typeof fault.action === 'string' && fault.action;
+  return h(main ? 'section' : 'li', { class: main ? 'card flat ops-block ops-diagnosis bad' : 'warn' },
+    h('div', { class: 'ops-context' }, h('span', { class: 'kicker' }, title),
+      main && stage && pill(stage, 'warn'),
+      Number.isInteger(fault.code) && fault.code > 0 && pill('SIP ' + fault.code, main ? 'bad' : 'warn'),
+      h('span', { class: 'muted small' }, opsTime(fault.at))),
+    h(main ? 'h2' : 'b', null, summary || 'No cause recorded'),
+    guide && h('p', null, guide[0]),
+    main && fault.latest === false && h('p', { class: 'muted small' }, 'This failure belongs to an earlier call.'),
+    action && h('p', { class: main ? 'ops-next' : 'muted' }, main && h('b', null, 'Next check'), action));
+}
+
+function opsRegistration(reg) {
+  const source = { local: 'Local records', replica: 'Replicated records', mixed: 'Local and replicated records' };
+  const known = ['registered', 'not_registered'].includes(reg.state);
+  const label = reg.state === 'registered' ? pill('Registered', 'ok') :
+    reg.state === 'not_registered' ? pill('No current registration', 'warn') : pill('Registration unknown');
+  return h('section', { class: 'card flat ops-block ops-registration' }, h('h3', null, 'Current registration'), label,
+    kv([['Serving node', reg.node || 'Unknown'], ['Serving site', reg.site || 'Unknown'],
+      ['Contacts', known && Number.isInteger(reg.contacts) && reg.contacts >= 0 ? fmt.n(reg.contacts) : 'Unknown'],
+      ['Source', Object.hasOwn(source, reg.source) ? source[reg.source] : 'Unknown']]),
+    reg.state !== 'registered' && h('p', { class: 'explain' }, known ?
+      'Check the last registration and contact expiry on the serving node.' :
+      'Check the registrar and replication status before retrying.'));
+}
+
+function opsLegLabel(p) {
+  const place = { pcscf: 'Access edge', scscf: 'Core', tas: 'Services', accounts: 'SIP accounts' };
+  const side = { orig: 'caller', term: 'phone called', exit: 'on the way to the carrier', inbound: 'from the carrier', vm: 'to voicemail', as: 'to a service' };
+  const name = (labels, key, other) => typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : other;
+  return name(place, p.function, 'Server') + ', ' + name(side, p.leg, 'other part');
+}
+
+function opsNodeName(name) {
+  return typeof name === 'string' && name.length <= 96 && !/[\r\n\0]/.test(name) && name.trim() ? name : 'Server unknown';
+}
+
+function opsLegHeading(part, leg) {
+  return h('th', { scope: 'row' }, h('b', null, 'Leg ' + leg), h('span', null, opsNodeName(part.node)),
+    h('span', { class: 'muted' }, opsLegLabel(part)), part.taken_over === true && h('span', null, 'Taken over'));
+}
+
+// Keep the path numbering even when only some legs report media.
+function opsPath(parts) {
+  if (!parts.length) return null;
+  const audio = { two_way: ['Packets both ways', 'ok'], one_way: ['Packets one way', 'warn'], no_packets: ['No packets', 'warn'] };
+  return h('div', { class: 'ops-path' }, h('h4', null, 'Path through the servers'),
+    parts.length === 24 && h('p', { class: 'small muted' }, 'This view shows at most 24 call legs.'),
+    h('ul', { class: 'ops-steps' }, parts.map(({ part: p, leg, readings }) => {
+      const stateOnly = p.media && p.media.from_caller === undefined && p.media.from_callee === undefined;
+      const heard = (readings || stateOnly) && typeof p.media.state === 'string' && Object.hasOwn(audio, p.media.state) && audio[p.media.state];
+      const details = opsMediaDetails(readings);
+      return h('li', { class: p.state === 'failed' ? 'bad' : p.state === 'answered' || p.state === 'ended' ? 'ok' : '' },
+        h('div', { class: 'ops-context' }, h('span', { class: 'small muted' }, 'Leg ' + leg), h('b', null, opsLegLabel(p)),
+          statePill(p.state), Number.isInteger(p.code) && p.code > 0 && pill('SIP ' + p.code),
+          p.taken_over === true && pill('Taken over', 'info'), heard && pill(heard[0], heard[1])),
+        h('p', { class: 'muted' }, opsNodeName(p.node), p.site ? ', ' + p.site : ''),
+        details && h('details', null, h('summary', null, 'Relay measurements'), details));
+    })));
+}
+
+const packetCount = (n) => Number.isSafeInteger(n) && n >= 0;
+
+// A gap needs two arrivals. Accept the same nanosecond to duration range
+// as the relay and never round a small positive interval down to zero.
+function rtpGap(packets, ms) {
+  if (!packetCount(packets) || packets < 2 || !Number.isFinite(ms) || ms < 0.000001 || ms > 9223372036854.775) return null;
+  return ms < 0.001 ? '<0.001 ms' : fmt.n(ms) + ' ms';
+}
+
+function rtpGapNote() {
+  return h('p', { class: 'muted small' },
+    'The relay measures intervals between incoming audio packets, including normal spacing. Silence suppression can lengthen gaps. ' +
+    'Negotiated hold, kernel forwarding, source changes or failover can interrupt measurement. A gap alone cannot tell you what either party heard.');
+}
+
+function opsMediaReadings(media) {
+  if (!media) return null;
+  const counts = [media.from_caller, media.from_callee];
+  const measured = counts.every(packetCount);
+  const expected = !measured ? null : counts.every((n) => n > 0) ? 'two_way' : counts.some((n) => n > 0) ? 'one_way' : 'no_packets';
+  if (!measured || media.state !== expected) return null;
+  const gaps = [media.max_gap_from_caller_ms, media.max_gap_from_callee_ms];
+  const lost = [media.lost_from_caller, media.lost_from_callee];
+  return counts.map((packets, i) => {
+    const gap = rtpGap(packets, gaps[i]);
+    const loss = packets > 0 && packetCount(lost[i]) && (lost[i] > 0 || gap) ? lost[i] : null;
+    return { packets, gap, ms: gap ? gaps[i] : null, loss };
+  });
+}
+
+const opsSenders = ['From caller', 'From callee'];
+
+function opsMediaDetails(readings) {
+  if (!readings) return null;
+  return h('div', null,
+    h('div', { class: 'ops-counts' }, readings.map(({ packets, gap, loss }, i) =>
+      h('div', null, h('span', null, opsSenders[i]), h('strong', null, fmt.n(packets)), packets === 1 ? ' packet' : ' packets',
+        gap && h('span', null, 'Max RTP gap ' + gap),
+        loss !== null && h('span', null, 'Estimated missing packets ' + fmt.n(loss))))),
+    readings.some((r) => r.gap) && rtpGapNote());
+}
+
+// These are independent snapshots. Compare each sender with itself, never
+// add apparent losses or assume that two relays sampled the same interval.
+function opsDirectionCheck(rows, i) {
+  const values = rows.map(({ leg, readings }) => ({ leg, ...readings[i] }));
+  const empty = values.filter((v) => v.packets === 0);
+  if (empty.length) {
+    if (empty.length === values.length) return 'No packets seen. Check the sender, negotiated ports and media route.';
+    const where = empty.length === 1 ? 'leg ' + empty[0].leg : empty.length + ' legs';
+    return 'No packets on ' + where + '. Match the observation times and check the media route.';
+  }
+  // Only single out a leg if at least two values were recorded and a
+  // unique maximum exists. A lone sample or a tie cannot rank the legs.
+  const peak = (key) => {
+    const known = values.filter((v) => v[key] !== null).sort((a, b) => b[key] - a[key]);
+    if (known.length < 2 || known[0][key] === known[1][key]) return null;
+    if (key === 'ms' && known[0].gap === known[1].gap) return null;
+    return known[0].leg;
+  };
+  const loss = peak('loss'), gap = peak('ms');
+  if (values.some((v) => v.loss > 0)) {
+    return (loss ? 'Highest loss estimate on leg ' + loss + '.' : 'Estimated packet loss.') +
+      (gap && gap !== loss ? ' Longest gap on leg ' + gap + '.' : '') +
+      ' Check the RTP sequence and late arrivals.';
+  }
+  if (values.some((v) => v.gap)) {
+    return (gap ? 'Longest gap on leg ' + gap + '. ' : '') + 'Check packet spacing, pauses and relay scheduling.';
+  }
+  return 'Packet counts only. Check whether the relays sampled audio timing.';
+}
+
+function opsContinuity(parts, selected, incomplete) {
+  // The selected summary repeats a path leg. Older reports can contain
+  // that summary alone, with no reliable way to assign it to a node.
+  const relays = parts.filter(({ part }) => part.media != null);
+  const measured = relays.filter((row) => row.readings);
+  if (!measured.length && !selected) return null;
+  const rows = measured.length ? measured : [{ readings: selected }];
+  const cell = (r) => {
+    if (!r) return h('td', { class: 'muted' }, 'Unknown');
+    if (!r.packets) return h('td', { class: 'ops-attention' }, '0 packets');
+    return h('td', null,
+      h('b', null, r.gap ? r.gap + ' gap' : 'Gap unknown'),
+      h('span', { class: r.loss > 0 ? 'ops-attention' : '' }, r.loss === null ? 'Loss unknown' : fmt.n(r.loss) + ' missing'),
+      h('span', { class: 'muted' }, fmt.n(r.packets) + (r.packets === 1 ? ' packet' : ' packets')));
+  };
+  const compare = relays.length > 1 && measured.length > 0;
+  const checks = opsSenders.map((_, i) => opsDirectionCheck(rows, i));
+  return h('section', { class: 'ops-path ops-continuity', 'aria-label': 'Audio continuity' },
+    h('h4', null, 'Audio continuity'),
+    incomplete && h('p', { class: 'small' }, 'Some servers did not answer. Only the available records are shown.'),
+    parts.some(({ part }) => part.taken_over === true) &&
+      h('p', { class: 'small' }, 'A takeover can reset sampling. Check both owners for a break during the switch.'),
+    compare && h('table', { class: 'ops-compare', 'aria-label': 'Incoming packets by relay and sender' },
+      h('thead', null, h('tr', null, ['Relay leg', ...opsSenders].map((label) => h('th', { scope: 'col' }, label)))),
+      h('tbody', null, relays.map(({ part, leg, readings }) => h('tr', null,
+        opsLegHeading(part, leg),
+        cell(readings?.[0]), cell(readings?.[1]))))),
+    compare ? h('p', { class: 'muted small' }, 'Gaps are maximum intervals. Missing packets are estimates. Match streams and time windows before comparing legs. Never add the losses.') :
+      h('p', { class: 'muted small' }, measured.length ? 'Only leg ' + measured[0].leg + ' supplied usable counts.' : 'Only the selected relay has usable counts.'),
+    checks[0] === checks[1] ? h('p', { class: 'ops-next' }, h('b', null, 'Both directions'), checks[0]) :
+      h('div', { class: 'ops-checks' }, opsSenders.map((sender, i) =>
+        h('p', null, h('b', null, sender), checks[i]))));
+}
+
+// Keep decisions on the path leg that supplied them. A summary for the
+// whole call cannot fill in missing stages or confirm another leg's usage.
+function opsServiceEvidence(parts, incomplete) {
+  const policy = { authorised: 'Authorised', rejected: 'Rejected', error: 'Error', released: 'Release recorded',
+    pending: 'Pending when recorded', unknown: 'Unknown' };
+  const usage = { acknowledged: 'Acknowledged', rejected: 'Rejected', unanswered: 'Unanswered', unknown: 'Unknown' };
+  const known = (labels, value) => typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : null;
+  const entry = (name, result, attention) => h('div', null, h('b', null, name),
+    h('span', { class: attention ? 'ops-attention' : '' }, result));
+  const cell = (items) => items.length ? h('td', null, items) : h('td', { class: 'muted' }, 'No record');
+  const rows = [];
+  let edge = false, core = false, grant = false, acknowledged = false, outstanding = false;
+  for (const { part: p, leg } of parts) {
+    const closed = p.state === 'ended' || p.state === 'failed';
+    const setup = [], later = [];
+    if (p.function === 'pcscf' && (p.leg === 'orig' || p.leg === 'term')) {
+      const initial = known(policy, p.policy_initial), update = known(policy, p.policy_update);
+      if (!initial && !update) continue;
+      edge = true;
+      const decision = (title, value, result, superseded) => {
+        if (value === 'pending' && closed) result = 'Pending at close';
+        if (value === 'pending' && superseded) result = 'Pending at setup';
+        return entry(title, result, ['pending', 'error', 'rejected'].includes(value));
+      };
+      if (initial) setup.push(decision('Policy', p.policy_initial, initial, update));
+      if (update) later.push(decision('Policy update', p.policy_update, update));
+    } else if (p.function === 'scscf' && p.leg === 'orig') {
+      const granted = p.credit_initial === 'granted';
+      const refusal = known({ refused: 'Refused', unavailable: 'Unavailable' }, p.credit_end);
+      if (granted && refusal) continue;
+      if (closed && refusal) setup.push(entry('Credit', refusal, true));
+      if (granted) setup.push(entry('Credit', 'Granted'));
+      if (closed && p.credit_end === 'cut_off') later.push(entry('Credit', 'Cut off', true));
+      if (granted && closed) {
+        const final = known(usage, p.usage_final);
+        if (final) later.push(entry('Final usage', final, ['rejected', 'unanswered'].includes(p.usage_final)));
+        if (p.usage_final === 'acknowledged') acknowledged = true;
+        if (final && p.usage_outstanding === true) {
+          outstanding = true;
+          later.push(entry('Earlier usage', 'Unconfirmed at close', true));
+        }
+      }
+      if (!setup.length && !later.length) continue;
+      grant ||= granted;
+      core = true;
+    } else continue;
+    rows.push(h('tr', null, opsLegHeading(p, leg), cell(setup), cell(later)));
+  }
+  if (!rows.length) return null;
+  return h('section', { class: 'ops-path ops-services', 'aria-label': 'Policy and charging by leg' },
+    h('h4', null, 'Policy and charging by leg'),
+    incomplete && h('p', { class: 'small' }, 'Some servers did not answer. Only the available records are shown.'),
+    h('table', { class: 'ops-compare', 'aria-label': 'Service evidence by call leg' },
+      h('thead', null, h('tr', null, ['Call leg', 'At setup', 'Later records'].map(label => h('th', { scope: 'col' }, label)))),
+      h('tbody', null, rows)),
+    h('div', { class: 'ops-checks' },
+      edge && h('p', null, h('b', null, 'Policy check'),
+        'Verify radio bearer activation and bandwidth separately with the access network.'),
+      core && h('p', null, h('b', null, 'Charging check'),
+        acknowledged && 'An acknowledgement covers the final report only. ',
+        outstanding ? 'Reconcile earlier usage and the billed amount with the provider.' :
+          grant ? 'Verify the final usage response and billed amount with the provider.' :
+            'Review the credit request and reply with the charging service.')));
+}
+
+function opsCall(call, incomplete) {
+  const parts = Array.isArray(call.path) ? call.path.slice(0, 24).map((part, i) =>
+    part && typeof part === 'object' && !Array.isArray(part) ?
+      { part, leg: i + 1, readings: opsMediaReadings(part.media) } : null).filter(Boolean) : [];
+  const services = opsServiceEvidence(parts, incomplete);
+  const closed = call.state === 'ended' || call.state === 'failed';
+  const policy = {
+    authorised: ['Authorised', 'ok', 'Policy control granted the request. Check the access network for bearer activation.'],
+    rejected: ['Rejected', 'bad', 'Review the policy response and subscriber entitlement.'],
+    pending: closed ? ['Pending at close', 'warn', 'Check the policy exchange for this attempt.'] :
+      ['Pending', 'warn', 'Check for a delayed response from policy control.'],
+    error: ['Error', 'bad', 'Check connectivity to policy control and recent timeouts.'],
+    released: ['Release recorded', 'info', 'Check the policy decision at setup.'],
+  };
+  const charging = {
+    initial_grant: ['Initial grant', 'info', 'Confirm final settlement against the provider receipt.'],
+    refused: ['Refused', 'bad', 'Check the charging response before retrying.'],
+    unavailable: ['Unavailable', 'bad', 'Check the charging service and outstanding requests.'],
+    cut_off: ['Cut off', 'warn', 'Review the last grant and any failed renewal.'],
+  };
+  const step = (title, [label, tone, note], extra) => h('li', { class: tone },
+    h('div', { class: 'ops-context' }, h('b', null, title), pill(label, tone)), extra, h('p', { class: 'muted' }, note));
+  const evidence = (labels, value, fallback) => typeof value === 'string' && Object.hasOwn(labels, value) ?
+    labels[value] : ['Unknown', '', fallback];
+  const media = call.media || {};
+  const selected = opsMediaReadings(media);
+  const observed = opsMediaDetails(selected);
+  const audio = {
+    two_way: ['Packets both ways', 'ok', 'The relay saw traffic from both parties. Speech quality is unverified.'],
+    one_way: ['One direction only', 'warn', 'Check the missing sender, negotiated address and return path.'],
+    no_packets: ['No packets', 'warn', 'Check the negotiated ports, relay allocation and firewall.'],
+  };
+  return h('section', { class: 'card flat ops-block' },
+    h('div', { class: 'ops-context' }, h('h3', null, 'Latest call'), statePill(call.state),
+      Number.isInteger(call.code) && call.code > 0 && pill('SIP ' + call.code)),
+    h('p', { class: 'muted small' }, 'Started ', opsTime(call.at)),
+    h('ul', { class: 'ops-steps' },
+      step('Voice reservation', evidence(policy, call.policy, 'No policy result available for this call.')),
+      step('Audio at the relay', evidence(audio, observed ? media.state : '', 'No reliable packet counts available.'), observed),
+      step('Charging', evidence(charging, call.charging, 'No charging outcome available.'))),
+    services,
+    opsContinuity(parts, selected, incomplete),
+    opsPath(parts));
+}
+
+function opsChange(r) {
+  const change = r.change || {};
+  const failed = change.state === 'near_failure';
+  const reference = failed ? r.last_failure : r.last_call;
+  const seconds = (Date.parse(reference?.at) - Date.parse(change.at)) / 1000;
+  const near = (failed || change.state === 'near_call') && Number.isSafeInteger(change.id) &&
+    change.id > 0 && seconds >= 0 && seconds <= 15 * 60;
+  // Display a comparison only for a verified adjacent pair on the selected
+  // member. Older servers send the save time alone. Never print unknown keys.
+  const labels = new Map([
+    ['accounts', 'SIP accounts'], ['admission', 'Admission'], ['cluster', 'Cluster'], ['diameter', 'Diameter'],
+    ['hosts', 'Host names'], ['icscf', 'I-CSCF'], ['ims', 'IMS'], ['listeners', 'Listeners'], ['media', 'Media'],
+    ['overload', 'Overload'], ['pcscf', 'P-CSCF'], ['performance', 'Performance'], ['routing', 'Routing'],
+    ['scscf', 'S-CSCF'], ['sip_guard', 'SIP guard'], ['sms', 'SMS'], ['tas', 'Subscriber services'],
+    ['timers', 'Timers'], ['turn', 'TURN'],
+  ]);
+  const sections = change.sections;
+  const compared = near && change.id > 1 && change.previous_id === change.id - 1 &&
+    Array.isArray(sections) && sections.length <= labels.size && sections.every((key) => labels.has(key)) &&
+    new Set(sections).size === sections.length;
+  return h('section', { class: 'card flat ops-block' }, h('h3', null, 'Configuration history'),
+    near && h('div', { class: 'ops-context' },
+      pill('Version ' + change.id, 'info'), h('span', { class: 'small' }, opsTime(change.at))),
+    h('p', null, near ? 'A version was saved on ' + (r.node || 'the selected server') + ' ' +
+      (seconds < 1 ? 'within a second of ' : fmt.dur(seconds) + ' before ') + (failed ? 'the failure.' : 'call setup.') :
+      change.state === 'none' ? 'No new version found in the preceding 15 minutes.' : 'No configuration evidence available.'),
+    near && failed && change.during_attempt === true &&
+      h('p', { class: 'warn' }, 'This attempt had already started when the version was saved.'),
+    compared && h('div', null, h('b', null, 'Changes from version ' + change.previous_id + ' to ' + change.id),
+      sections.length ? h('div', { class: 'ops-context' }, sections.map((key) => pill(labels.get(key), 'info'))) :
+        h('p', null, 'No visible differences in the call settings compared.')),
+    near && !compared && h('p', null, 'A comparison with the previous version is unavailable.'),
+    near && h('p', { class: 'muted small' }, 'Check the affected call path and timing before attributing a cause.'),
+    h('div', null, h('a', { href: '#/config/history' }, 'Review versions')));
+}
+
+function operationsResult(r) {
+  if (!r?.registration || !Array.isArray(r.faults) || !Array.isArray(r.limits)) throw new Error('Incomplete lookup');
+  const failure = r.last_failure;
+  const related = r.faults.filter((f) => f && f.step !== 'configuration' && (!failure ||
+    ['at', 'step', 'summary', 'action', 'code'].some((key) => f[key] !== failure[key])));
+  const limits = r.limits.filter((line) => typeof line === 'string' && line);
+  // A cluster's servers are all asked for their part of the calls.
+  const asked = Number.isInteger(r.servers?.asked) && Number.isInteger(r.servers?.answered) ? r.servers : null;
+  return h('div', { class: 'ops-result' },
+    h('div', { class: 'ops-context' }, h('h2', null, asked ? 'Evidence from ' + fmt.n(asked.answered) + ' of ' + fmt.n(asked.asked) + ' servers' : 'Evidence on this node'),
+      asked && asked.answered < asked.asked && pill('Incomplete', 'warn'),
+      pill(r.node || 'Node unknown', 'info'), h('span', null, r.site || 'Site unknown'),
+      h('span', { class: 'muted small' }, opsTime(r.at))),
+    h('div', { class: 'ops-columns' },
+      h('div', { class: 'ops-side' },
+        failure ? opsFault(failure, true, r.last_call) : h('section', { class: 'card flat ops-block ops-diagnosis' },
+          h('h3', null, 'Last failed call'), h('p', null, 'No matching failure in the records available here.')),
+        r.last_call ? opsCall(r.last_call, asked && asked.answered < asked.asked) : h('section', { class: 'card flat ops-block' },
+          h('h3', null, 'Latest call'), h('p', null, asked ? 'No matching call in the records of the servers that answered. Check the retention window.' :
+            'No matching call available on this node. Check the serving node and retention window.')),
+        related.length > 0 && h('section', { class: 'card flat ops-block' }, h('h3', null, 'Related observations'),
+          h('ul', { class: 'ops-steps' }, related.map((f) => opsFault(f, false))))),
+      h('div', { class: 'ops-side' }, opsRegistration(r.registration),
+        operationsAdmin() && r.change?.state !== 'restricted' && opsChange(r),
+        limits.length > 0 && h('aside', { class: 'callout info' }, h('b', null, 'Evidence limits'),
+          h('ul', null, limits.map((line) => h('li', null, line)))))));
+}
+
+PAGES.operations = (page) => {
+  const heading = phead({ eyebrow: 'Operations', title: 'Number lookup',
+    lead: 'Check registration, the latest call and the last failure, as every server recorded them.',
+    actions: operationsAdmin() && h('a', { class: 'btn btn-ghost', href: '#/routing/test' }, 'Simulate a route') });
+  heading.className += ' ops-header';
+  if (!operationsRead()) {
+    page.replaceChildren(heading, h('main', null, h('div', { class: 'shell', role: 'alert' }, 'This account cannot look up numbers.')));
+    return;
+  }
+  const me = state.me, node = state.node;
+  const input = h('input', { type: 'tel', maxlength: 48, required: true, autocomplete: 'off', spellcheck: 'false',
+    placeholder: '+44 7700 900123', 'aria-describedby': 'ops-help' });
+  const submit = h('button', { type: 'submit', class: 'btn btn-blue' }, 'Look up number');
+  const hint = 'Enter a UK or international number. This check sends no calls or messages.';
+  const status = h('p', { id: 'ops-help', class: 'muted', role: 'status', 'aria-live': 'polite' }, hint);
+  const out = h('section', { class: 'ops-result', 'aria-label': 'Number lookup results' });
+  let serial = 0;
+  const current = () => me === state.me && state.node === node && operationsRead() && input.isConnected;
+  const reset = () => {
+    serial++;
+    submit.disabled = false;
+    input.removeAttribute('aria-invalid');
+    out.replaceChildren();
+    out.setAttribute('aria-busy', 'false');
+    status.textContent = hint;
+    status.setAttribute('role', 'status');
+  };
+  const error = (text) => {
+    status.setAttribute('role', 'alert');
+    status.textContent = text;
+  };
+  // No URL parameter, storage, clipboard or background polling for this number.
+  // A changed input, node, page or session also invalidates a pending result.
+  const lookup = async (e) => {
+    e.preventDefault();
+    if (!current() || submit.disabled) return;
+    reset();
+    const token = serial, number = lookupNumber(input.value);
+    if (!number) {
+      error('Enter a UK number or a full international number with its country code.');
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
+    submit.disabled = true;
+    out.setAttribute('aria-busy', 'true');
+    status.textContent = 'Checking the records…';
+    try {
+      const result = await api.post('/api/v1/operations/lookup', { number });
+      if (token !== serial || !current()) return;
+      out.replaceChildren(operationsResult(result));
+      status.textContent = 'Lookup complete. Results are a snapshot.';
+    } catch (err) {
+      if (token !== serial || !current()) return;
+      // A proxy error can reflect request data. Keep it out of the page.
+      error(({ 400: 'Check the number and country code.', 403: 'This account cannot look up numbers.',
+        429: 'Too many requests. Wait before trying again.' })[err.status] ||
+        'Lookup unavailable. Check the selected node and try again.');
+    } finally {
+      if (token === serial) {
+        submit.disabled = false;
+        out.setAttribute('aria-busy', 'false');
+      }
+    }
+  };
+  input.addEventListener('input', reset);
+  const form = h('form', { class: 'ops-query', autocomplete: 'off', onsubmit: lookup },
+    field('Telephone number', input), submit,
+    btn('Clear', 'btn-ghost', () => { input.value = ''; reset(); input.focus(); }));
+  page.replaceChildren(heading, h('main', null, h('div', { class: 'shell ops' },
+    h('div', { class: 'card ops-search' }, form, status), out)));
+};
 
 // ---------------------------------------------------------------- overview
 const SERIES = [['reg.register', 'Registrations', '#168eb3'], ['call.answered', 'Answered calls', '#5a9f2e'], ['call.failed', 'Failed or unanswered calls', '#b4233a'],
@@ -357,7 +872,8 @@ PAGES.overview = async (page) => {
     page.replaceChildren(
       phead({ ribbon: true, eyebrow: ['Hyperion IMS', o.node.site || o.node.name], title: 'Voice over LTE, 5G and Wi-Fi',
         lead: `IMS core for ${o.domain}. Everything on this console applies to the running network immediately; every change is versioned and can be rolled back.`,
-        actions: [btn('Registrations', 'btn-lime', () => { location.hash = '#/registrations'; }), btn('Live SIP trace', 'btn-ghost', () => { location.hash = '#/trace'; })] }),
+        actions: [operationsRead() && h('a', { href: '#/operations', class: 'btn btn-lime' }, 'Look up a number'),
+          btn('Registrations', 'btn-ghost', () => { location.hash = '#/registrations'; }), btn('Live SIP trace', 'btn-ghost', () => { location.hash = '#/trace'; })] }),
       h('main', null, h('div', { class: 'shell' },
         gettingStarted(checks.items || []),
         h('div', { class: 'section grid kpis' },
@@ -472,17 +988,35 @@ async function regDetail(impu) {
     'Deregister', async () => { await act(() => api.del('/api/v1/registrations/' + enc(impu)), 'Deregistered'); close(); route(); }))], true);
 }
 
-// audio summarises what the media relay carried for a call leg: packets
-// each way, loss and jitter, and a warning when audio went one way only.
+// Keep optional relay measurements separate from the one-way warning.
 function audio(st) {
   if (!st) return none();
   const a = st.from_caller || {}, b = st.from_callee || {};
-  const loss = (d) => (d.packets + d.lost) ? (100 * d.lost / (d.packets + d.lost)) : 0;
-  const worst = Math.max(loss(a), loss(b)), jitter = Math.max(a.jitter_ms || 0, b.jitter_ms || 0);
-  const oneWay = a.packets > 0 && !b.packets ? 'nothing from the callee' : b.packets > 0 && !a.packets ? 'nothing from the caller' : '';
-  return h('span', { class: 'small' }, oneWay && pill('One-way: ' + oneWay, 'bad'), ' ',
-    h('span', { class: 'mono', title: 'RTP packets from the caller / from the callee' }, `${fmt.n(a.packets || 0)} / ${fmt.n(b.packets || 0)} pkts`),
-    (a.packets || b.packets) ? ` · loss ${worst.toFixed(1)}% · jitter ${jitter.toFixed(1)} ms` : '');
+  const packets = (d) => packetCount(d.packets) ? fmt.n(d.packets) : 'Unknown';
+  const active = [a, b].filter((d) => packetCount(d.packets) && d.packets > 0);
+  const loss = active.length > 0 && active.every((d) => packetCount(d.lost)) &&
+    Math.max(...active.map((d) => 100 * d.lost / (d.packets + d.lost)));
+  const jitter = active.length > 0 && active.every((d) => Number.isFinite(d.jitter_ms) && d.jitter_ms >= 0) &&
+    Math.max(...active.map((d) => d.jitter_ms));
+  const oneWay = active.length === 1 && (a.packets === 0 || b.packets === 0);
+  const gaps = [a, b].map((d, i) => {
+    const gap = rtpGap(d.packets, d.max_gap_ms);
+    return gap && (i ? 'from callee ' : 'from caller ') + gap;
+  }).filter(Boolean);
+  return h('div', { class: 'small' },
+    oneWay && pill('One-way: nothing from the ' + (a.packets === 0 ? 'caller' : 'callee'), 'bad'), ' ',
+    h('span', { class: 'mono', title: 'RTP packets from the caller / from the callee' }, `${packets(a)} / ${packets(b)} pkts`),
+    loss !== false && ` · estimated loss ${loss.toFixed(1)}%`, jitter !== false && ` · jitter ${jitter.toFixed(1)} ms`,
+    gaps.length > 0 && h('details', null, h('summary', null, 'Max RTP gap ' + gaps.join(', ')), rtpGapNote()));
+}
+
+// recordings links to what was recorded of a call: one file, or a part at each
+// of the nodes that the call has been at.
+function recordings(st) {
+  const link = (file, node, text) => h('div', null, h('a', { href: '/api/v1/recordings?file=' + enc(file) + (node ? '&node=' + enc(node) : ''), class: 'small' }, text));
+  const parts = st?.recording_parts || [];
+  if (parts.length) return parts.map((p, i) => link(p.file, p.node, 'Recording' + (parts.length > 1 ? `, part ${i + 1}` : '') + (p.node ? ' at ' + p.node : '')));
+  return st?.recording && link(st.recording, state.node, 'Recording');
 }
 
 // ---------------------------------------------------------------- calls
@@ -516,8 +1050,7 @@ PAGES.calls = async (page, tab = 'live') => {
       { label: 'Caller', render: (c) => h('span', { class: 'mono small' }, phoneLabel(c.caller)) }, { label: 'Callee', render: (c) => h('span', { class: 'mono small' }, phoneLabel(c.callee)) },
       { label: 'Result', render: (c) => c.state === 'ended' ? pill('answered', 'ok') : pill(`${c.code} ${c.reason || ''}`, c.code === 487 ? 'warn' : 'bad') },
       { label: 'Talk time', cls: 'num', render: (c) => c.duration_seconds ? fmt.dur(c.duration_seconds) : none() },
-      { label: 'Ended by', key: 'ended_by' }, { label: 'Audio', render: (c) => [audio(c.media_stats), c.media_stats?.recording && h('div', null,
-        h('a', { href: '/api/v1/recordings?file=' + enc(c.media_stats.recording) + (state.node ? '&node=' + enc(state.node) : ''), class: 'small' }, 'Recording'))] },
+      { label: 'Ended by', key: 'ended_by' }, { label: 'Audio', render: (c) => [audio(c.media_stats), recordings(c.media_stats)] },
       { label: 'Trunk', render: (c) => c.trunk || none() },
       { label: 'Call-ID', render: (c) => h('a', { href: '#/trace?call=' + enc(c.call_id), class: 'mono small' }, c.call_id.slice(0, 18) + '…') }],
     r.items, { empty: 'No call records yet. Records are also written daily under the data directory (cdr-YYYY-MM-DD.jsonl).' }));
@@ -978,7 +1511,7 @@ PAGES.routing = async (page, tab = 'trunks') => {
         { label: 'Registration', render: (t) => t.register ? (t.registration_error ? h('span', { class: 'small', style: 'color:var(--danger)' }, t.registration_error) : t.registered_until ? fmt.until(t.registered_until) : none()) : h('span', { class: 'muted' }, 'IP trust') },
         { label: 'Calls', cls: 'num', render: (t) => `${t.active_calls} active · ${fmt.n(t.total_calls)} total · ${fmt.n(t.failed_calls)} failed` },
         { label: 'Numbers', render: (t) => h('span', { class: 'small' }, `dial ${t.dial_format}, caller ID ${t.cli_format}`) },
-        { label: 'Media', render: (t) => [t.anchor_media && pill('anchored', 'info'), t.transcode && pill('transcoded', 'ok'), t.codecs?.length ? pill(t.codecs.join('/')) : null] }],
+        { label: 'Media', render: (t) => [t.anchor_media && pill(t.require_media_relay ? 'relay required' : 'anchored', 'info'), t.transcode && pill('transcoded', 'ok'), t.codecs?.length ? pill(t.codecs.join('/')) : null] }],
       r.items, { empty: 'No trunks yet.', onRow: (t) => editTrunk(cfg.routing.trunks.find((x) => x.id === t.id)) }));
   } else if (tab === 'rules') {
     const rules = [...(cfg.routing.rules || [])].sort((a, b) => a.priority - b.priority);
@@ -1036,7 +1569,8 @@ PAGES.routing = async (page, tab = 'trunks') => {
       field('Source address', inp('source', '', { placeholder: 'for source rules' })),
       field('Inbound trunk', sel('trunk', '', [['', 'None'], ...(cfg.routing.trunks || []).map((t) => [t.id, t.name || t.id])]))),
     h('div', { class: 'btn-row' }, h('button', { class: 'btn btn-blue', type: 'submit' }, 'Test route')));
-    main.append(kicker('Dry run', 'Route tester'), card(null, f), outBox);
+    main.append(kicker('Dry run', 'Route tester'), card(null,
+      h('p', { class: 'muted' }, 'Routing hooks are skipped. Open a routing rule to compare unsaved edits on a batch of synthetic calls.'), f), outBox);
   }
 };
 
@@ -1063,6 +1597,7 @@ function editTrunk(t) {
         'Map carrier numbers to subscriber identities, one per line')),
     fieldset('Media and limits',
       toggle('anchor_media', t.anchor_media, 'Anchor media through the relay'),
+      toggle('require_media_relay', t.require_media_relay, 'Require the relay on outbound calls and backup trunks (needs anchored media)'),
       toggle('transcode', t.transcode, 'Transcode: offer the carrier only the codecs below and translate (AMR-WB phones to G.711 carriers) instead of refusing the call'),
       toggle('early_ringback', t.early_ringback, 'Play ringback while the carrier\'s early media is silent (needs anchored media)'),
       grid(field('Allowed codecs', inp('codecs', csv(t.codecs), { placeholder: 'PCMA, PCMU (empty: any)' })), field('Maximum calls', num('max_calls', t.max_calls)),
@@ -1077,7 +1612,7 @@ function editTrunk(t) {
       const n = { ...t, id: val(f, 'id'), name: val(f, 'name'), enabled: val(f, 'enabled'), address: val(f, 'address'), transport: val(f, 'transport'), listener: val(f, 'listener'),
         username: val(f, 'username'), password: $('[name=password]', f).value, auth_user: val(f, 'auth_user'), realm: val(f, 'realm'), register: val(f, 'register'),
         register_expires: intv(f, 'register_expires'), options_ping: val(f, 'options_ping') || '0s', dial_format: val(f, 'dial_format'), cli_format: val(f, 'cli_format'),
-        from_domain: val(f, 'from_domain'), send_pai: val(f, 'send_pai'), honour_privacy: val(f, 'honour_privacy'), anchor_media: val(f, 'anchor_media'), transcode: val(f, 'transcode'),
+        from_domain: val(f, 'from_domain'), send_pai: val(f, 'send_pai'), honour_privacy: val(f, 'honour_privacy'), anchor_media: val(f, 'anchor_media'), require_media_relay: val(f, 'require_media_relay'), transcode: val(f, 'transcode'),
         early_ringback: val(f, 'early_ringback'), codecs: list(f, 'codecs'), max_calls: intv(f, 'max_calls'), inbound_ips: list(f, 'inbound_ips'),
         dids: (val(f, 'dids') || '').split('\n').map((l) => l.split('=').map((x) => x.trim())).filter((p) => p.length === 2 && p[0]).map(([did, impu]) => ({ did, impu })) };
       const c = clone(state.cfg);
@@ -1085,6 +1620,75 @@ function editTrunk(t) {
       if (isNew) c.routing.trunks.push(n); else c.routing.trunks = c.routing.trunks.map((x) => x.id === t.id ? n : x);
       if (await applyCfg(c, (isNew ? 'Add' : 'Update') + ' trunk ' + n.id)) { close(); route(); }
     })], true);
+}
+
+// Keep the editor and preview on the same draft, including rule fields which
+// have no control here, such as header operations and portability filters.
+function readRuleDraft(f, original) {
+  const tri = (v) => v === '' ? null : v === 'true';
+  const rule = { ...original, id: val(f, 'id'), name: val(f, 'name'), enabled: val(f, 'enabled'), priority: intv(f, 'priority'),
+    action: val(f, 'action'), trunks: list(f, 'trunks'), code: intv(f, 'code') || undefined, reason: val(f, 'reason') || undefined, charge: tri(val(f, 'charge')),
+    match: { ...original.match, direction: val(f, 'direction'), prefixes: list(f, 'prefixes'), number: val(f, 'number'), from: val(f, 'from'),
+      source: list(f, 'source'), trunk: val(f, 'trunk'), emergency: tri(val(f, 'emergency')), days: list(f, 'days'), hours: val(f, 'hours') } };
+  if (val(f, 'rw_pattern')) rule.rewrite = { pattern: val(f, 'rw_pattern'), replacement: val(f, 'rw_repl') };
+  else delete rule.rewrite;
+  return rule;
+}
+
+function showRouteReplay(replay) {
+  const actions = { local_prefix: 'Home prefix', onnet: 'On-net', none: 'No match, try home network', route: 'Send to trunks', reject: 'Reject', voicemail: 'Voicemail' };
+  const side = (d) => h('div', null,
+    h('b', null, actions[d.action] || d.action, d.code ? ' ' + d.code : ''), d.rule && h('div', null, 'Rule ' + d.rule),
+    h('div', { class: 'mono' }, d.number),
+    (d.trunks || []).map((tr, i) => h('div', null, (i + 1) + '. ' + tr.id + '  ' + tr.dialled, !tr.enabled && pill('disabled', 'warn'))),
+    d.charge != null && h('div', null, d.charge ? 'Online charging' : 'No online charging'),
+    d.record && h('div', null, 'Recording requested'),
+    d.trail?.length > 0 && h('details', null, h('summary', null, 'Rules checked'), d.trail.map((line) => h('div', { class: 'mono' }, line))));
+  return h('div', { class: 'form' },
+    h('b', null, replay.changed + ' of ' + replay.results.length + ' sample decisions changed'),
+    h('small', { class: 'muted' }, 'Evaluated on the selected node at ' + replay.when),
+    (replay.warnings || []).map((msg) => h('small', { class: 'muted' }, msg)),
+    table([{ label: 'Normalised number', render: (r) => h('span', { class: 'mono' }, numberLabel(r.normalised)) },
+      { label: 'Active rules', render: (r) => side(r.active) }, { label: 'Unsaved rules', render: (r) => side(r.candidate) },
+      { label: 'Changes', render: (r) => r.changes.length ? r.changes.join(', ') : 'Unchanged' }], replay.results));
+}
+
+function addRuleReplay(f, readRules, trunkOpts) {
+  const result = h('div', { 'aria-live': 'polite' });
+  let revision = 0;
+  f.addEventListener('input', () => { revision++; result.replaceChildren(); });
+  const preview = btn('Compare routes', 'btn-ghost', async () => {
+    const current = ++revision;
+    const numbers = list(f, 'sample_numbers');
+    if (!numbers.length || numbers.length > 32) {
+      result.replaceChildren('Enter 1 to 32 synthetic numbers.');
+      return;
+    }
+    const direction = val(f, 'sample_direction');
+    const calls = numbers.map((number) => ({ number, direction, from: val(f, 'sample_from'), source: val(f, 'sample_source'),
+      trunk: direction === 'inbound' ? val(f, 'sample_trunk') : '', routing_number: direction === 'originating' ? val(f, 'sample_rn') : '' }));
+    const at = val(f, 'sample_time');
+    preview.disabled = true;
+    result.replaceChildren('Checking the draft…');
+    try {
+      const rules = readRules().map(({ headers, ...rule }) => rule);
+      const response = await api.post('/api/v1/routing/preview', { calls, rules, inherit_headers: true, when: at ? new Date(at).toISOString() : undefined });
+      if (current === revision) result.replaceChildren(showRouteReplay(response));
+    } catch (err) {
+      if (current === revision) result.replaceChildren(err.message);
+    } finally { preview.disabled = false; }
+  });
+  f.append(h('details', null, h('summary', null, 'Preview calls before applying'),
+    fieldset('Synthetic calls',
+      h('p', { class: 'muted' }, 'Use invented numbers only. Compare the current rules with this unsaved edit using the active number plan and trunks. No calls are placed or settings saved.'),
+      field('Dialled numbers', h('textarea', { name: 'sample_numbers', rows: 2, placeholder: '020 7946 0123, 07700 900123' }), 'Up to 32 numbers, separated by commas or new lines'),
+      grid(field('Direction', sel('sample_direction', 'originating', [['originating', 'From a subscriber'], ['inbound', 'From a trunk']])),
+        field('Inbound trunk', sel('sample_trunk', '', [['', 'Choose for inbound calls'], ...trunkOpts])),
+        field('Caller', inp('sample_from', ''), 'Subscriber identity or inbound caller number'),
+        field('Source IP', inp('sample_source', '', { placeholder: '192.0.2.10' })),
+        field('Portability routing number', inp('sample_rn', ''), 'Optional for originating calls'),
+        field('Call time', inp('sample_time', '', { type: 'datetime-local' }), 'Your local time. Leave blank for now.')),
+      h('div', { class: 'btn-row' }, preview), result)));
 }
 
 function editRule(r) {
@@ -1111,6 +1715,8 @@ function editRule(r) {
         field('Reject code', num('code', r.code), '400-699'), field('Reject reason', inp('reason', r.reason)),
         field('Rewrite pattern', inp('rw_pattern', r.rewrite?.pattern, { placeholder: '^44(.*)' })), field('Rewrite to', inp('rw_repl', r.rewrite?.replacement, { placeholder: '0$1' })),
         field('Charge with Ro', sel('charge', r.charge == null ? '' : String(r.charge), [['', 'Default'], ['true', 'Yes'], ['false', 'No']])))));
+  const withDraft = (draft) => isNew ? [...rules, draft] : rules.map((x) => x.id === r.id ? draft : x);
+  addRuleReplay(f, () => withDraft(readRuleDraft(f, r)), trunkOpts);
   modal(isNew ? 'Add routing rule' : 'Rule ' + (r.name || r.id), f, (close) => [
     !isNew && btn('Delete', 'btn-danger', () => confirmBox('Delete this rule?', 'Calls it matched fall through to the next rule.', 'Delete', async () => {
       const c = clone(state.cfg); c.routing.rules = c.routing.rules.filter((x) => x.id !== r.id);
@@ -1118,15 +1724,9 @@ function editRule(r) {
     })),
     h('span', { class: 'spacer' }), btn('Cancel', 'btn-ghost', close),
     btn(isNew ? 'Add rule' : 'Apply', 'btn-blue', async () => {
-      const tri = (v) => v === '' ? null : v === 'true';
-      const n = { id: val(f, 'id'), name: val(f, 'name'), enabled: val(f, 'enabled'), priority: intv(f, 'priority'), action: val(f, 'action'), trunks: list(f, 'trunks'),
-        code: intv(f, 'code') || undefined, reason: val(f, 'reason') || undefined, charge: tri(val(f, 'charge')),
-        match: { direction: val(f, 'direction'), prefixes: list(f, 'prefixes'), number: val(f, 'number'), from: val(f, 'from'), source: list(f, 'source'), trunk: val(f, 'trunk'),
-          emergency: tri(val(f, 'emergency')), days: list(f, 'days'), hours: val(f, 'hours') } };
-      if (val(f, 'rw_pattern')) n.rewrite = { pattern: val(f, 'rw_pattern'), replacement: val(f, 'rw_repl') };
+      const n = readRuleDraft(f, r);
       const c = clone(state.cfg);
-      c.routing.rules = c.routing.rules || [];
-      if (isNew) c.routing.rules.push(n); else c.routing.rules = c.routing.rules.map((x) => x.id === r.id ? n : x);
+      c.routing.rules = withDraft(n);
       if (await applyCfg(c, (isNew ? 'Add' : 'Update') + ' rule ' + n.id)) { close(); route(); }
     })], true);
 }
@@ -1159,7 +1759,9 @@ PAGES.functions = async (page, tab = 'pcscf') => {
         grid(field('Protected client port', num('port_c', ip.port_c)), field('Protected server port', num('port_s', ip.port_s)), field('Address on the UE side', inp('ipsec_addr', ip.address, { placeholder: 'defaults to the listener address' }))),
         h('div', { class: 'chips' }, ['hmac-sha-1-96', 'hmac-md5-96'].map((a) => chk('integrity', (ip.integrity || []).includes(a), a, a)),
           ['null', 'aes-cbc', 'des-ede3-cbc'].map((a) => chk('encryption', (ip.encryption || []).includes(a), 'ealg ' + a, a))),
-        field('Requests outside the security association', sel('unprotected', p.unprotected, [['allow', 'Allow'], ['reject', 'Reject with 403']]))),
+        field('Requests and replies outside the security association',
+          sel('unprotected', p.unprotected, [['allow', 'Allow'], ['reject', 'Reject requests and drop replies']]),
+          'For protected handsets, the reject policy returns 403 for affected requests. It silently discards affected ACKs and replies. This check exempts BYE so a call can end if protection is lost.')),
       fieldset('QoS over Rx', toggle('rx', rx.enabled, 'Request dedicated bearers from the PCRF for each call'),
         grid(field('PCRF realm', inp('pcrf_realm', rx.pcrf_realm)), field('PCRF host', inp('pcrf_host', rx.pcrf_host, { placeholder: 'optional' }))),
         h('p', { class: 'explain' }, 'If the PCRF refuses or does not answer, the call continues on the default bearer and the event is logged.'),
@@ -1466,16 +2068,178 @@ PAGES.activity = async (page) => {
   stream('/api/v1/events/stream', (e) => { if (filter.value && !e.type.startsWith(filter.value)) return; items.unshift(e); items = items.slice(0, 300); render(items); });
 };
 
+// ---------------------------------------------------------------- node maintenance
+const maintenancePath = '/api/v1/maintenance';
+const maintenanceCounters = [
+  ['active_legs', 'Active legs'], ['answered_legs', 'Answered legs'], ['invite_transactions', 'INVITE transactions'],
+  ['active_relays', 'Active relays'], ['standby_relays', 'Standby relays'], ['pending_records', 'Pending records'], ['rejected', 'Rejected attempts'],
+];
+const maintenanceFlags = ['rating_enabled', 'rating_degraded', 'n5_enabled'];
+const maintenanceJobs = ['rating_active', 'rating_pending', 'rating_unresolved', 'n5_creates', 'n5_deletes'];
+const maintenanceDetails = [...maintenanceFlags, ...maintenanceJobs, 'n5_sessions'];
+
+// Keep one write in flight, even when an operator leaves and reopens the page.
+let maintenanceWrite = null;
+
+function maintenanceSnapshot(s, target) {
+  if (!s || typeof s.node !== 'string' || !s.node.trim() || (target && s.node !== target) ||
+      typeof s.draining !== 'boolean' || typeof s.quiet !== 'boolean' || typeof s.records_degraded !== 'boolean' ||
+      typeof s.expected !== 'string' || !/^[0-9a-f]{32}$/.test(s.expected) ||
+      maintenanceCounters.some(([key]) => !Number.isSafeInteger(s[key]) || s[key] < 0)) return false;
+  if (s.draining && (typeof s.since !== 'string' || s.since.startsWith('0001') || !Number.isFinite(Date.parse(s.since)))) return false;
+  if (s.quiet && (!s.draining || s.records_degraded || s.active_legs || s.answered_legs || s.invite_transactions ||
+      s.active_relays || s.pending_records)) return false;
+  // An older peer sends none of the extra fields. Never interpret a partial
+  // response as evidence of zero work. A disabled service may still be draining.
+  if (!maintenanceDetails.some(key => Object.hasOwn(s, key))) return true;
+  if (maintenanceFlags.some(key => typeof s[key] !== 'boolean') ||
+      [...maintenanceJobs, 'n5_sessions'].some(key => !Number.isSafeInteger(s[key]) || s[key] < 0)) return false;
+  // Long-lived registration sessions alone do not prevent local quiet.
+  return !(s.quiet && (s.rating_degraded || maintenanceJobs.some(key => s[key] > 0)));
+}
+
+function maintenanceDiagnostics(s) {
+  if (!Object.hasOwn(s, 'rating_enabled')) {
+    return h('p', { class: 'callout' }, 'This node runs an older version. Billing and policy status are unavailable.');
+  }
+  const billing = s.rating_enabled || s.rating_degraded || s.rating_active || s.rating_pending || s.rating_unresolved;
+  const policy = s.n5_enabled || s.n5_sessions || s.n5_creates || s.n5_deletes;
+  const blocks = [];
+  if (billing) blocks.push(h('div', { class: 'callout' + (s.rating_degraded || s.rating_unresolved ? '' : ' info') },
+    h('strong', null, 'Billing', !s.rating_enabled && ' (disabled)'),
+    h('p', null, `Authorising or active ${fmt.n(s.rating_active)}, pending ${fmt.n(s.rating_pending)}, unresolved ${fmt.n(s.rating_unresolved)}.`),
+    s.rating_degraded && h('p', { role: 'alert' }, 'Billing is degraded. Check the rating service before maintenance.'),
+    s.rating_unresolved > 0 && h('p', null, 'Reconcile unresolved charges before maintenance.')));
+  if (policy) blocks.push(h('div', { class: 'callout' + (s.n5_sessions ? '' : ' info') },
+    h('strong', null, 'N5 policy', !s.n5_enabled && ' (disabled)'),
+    h('p', null, `Sessions ${fmt.n(s.n5_sessions)}, creates ${fmt.n(s.n5_creates)}, deletes ${fmt.n(s.n5_deletes)}.`),
+    s.n5_sessions > 0 && h('p', null, 'Sessions can include registrations and pending deletes. Check continuity even when local calls have settled.')));
+  return blocks.length ? h('div', { class: 'maintenance-services' }, blocks) : null;
+}
+
+async function maintenancePanel(panel) {
+  const node = state.node, me = state.me;
+  const target = node || state.cluster?.status?.node;
+  const current = () => panel.isConnected && /^#\/?cluster(?:[/?]|$)/.test(location.hash) &&
+    node === state.node && me === state.me && operationsRead();
+  // Each view consumes its actions once. Cancel, refresh, and any attempted
+  // change invalidate all handlers that closed over the previous snapshot.
+  let version = 0, checkedAt;
+  const effect = 'During a drain, /readyz and new ordinary incoming calls return 503. Health checks, registrations and existing calls continue.';
+  const reset = 'A restart clears the drain. These controls never restart the process.';
+  const refresh = () => {
+    const view = version;
+    return btn('Refresh status', 'btn-ghost btn-sm', () => { if (view === version) return load(); });
+  };
+  function unavailable(message) {
+    panel.replaceChildren(h('h2', null, 'Node maintenance'), h('p', { role: 'alert', class: 'callout' }, message),
+      h('div', { class: 'btn-row' }, refresh()));
+  }
+  function show(s, review = false, refocus = false) {
+    const view = ++version;
+    const valid = () => current() && version === view && operationsAdmin();
+    const label = s.draining ? 'End drain' : 'Start drain';
+    const controls = h('div', { class: 'btn-row' }, refresh());
+    const status = h('div', { class: 'maintenance-head' },
+      h('div', { class: 'btn-row' }, h('h2', null, 'Node maintenance'), pill(s.draining ? 'Draining' : 'Drain off', s.draining ? 'warn' : 'info')),
+      controls);
+    let confirmation;
+    if (!operationsAdmin()) controls.append(h('span', { class: 'muted small' }, 'Read only'));
+    else if (review) {
+      const cancel = btn('Cancel', 'btn-ghost', () => { if (valid()) show(s, false, true); });
+      confirmation = h('div', { class: 'callout maintenance-confirm', role: 'group',
+        'aria-labelledby': 'maintenance-question', 'aria-describedby': 'maintenance-risk' },
+        h('strong', { id: 'maintenance-question' }, label + ' on ' + s.node + '?'),
+        h('p', { id: 'maintenance-risk' }, s.draining ? 'This removes the maintenance block on new calls. Check readiness and routing before sending traffic back.' :
+          'Check that another route can take calls first. Callers without another route may lose service.'),
+        h('div', { class: 'btn-row' }, cancel, btn('Confirm ' + label.toLowerCase(), s.draining ? 'btn-blue' : 'btn-danger', async () => {
+          if (!valid()) return;
+          if (maintenanceWrite) { ++version; unavailable('A maintenance change is in progress. Refresh before trying again.'); return; }
+          await load(s);
+        })));
+    } else controls.append(btn(label, s.draining ? 'btn-blue btn-sm' : 'btn-danger btn-sm', () => {
+      if (valid()) show(s, true);
+    }));
+    panel.replaceChildren(status,
+      h('div', { class: 'btn-row small' }, h('strong', { class: 'mono' }, s.node),
+        s.draining && h('span', null, 'Since ', opsTime(s.since)),
+        h('span', { class: 'muted' }, 'Checked ', opsTime(checkedAt))),
+      h('dl', { class: 'maintenance-counts' }, maintenanceCounters.map(([key, label]) =>
+        h('div', null, h('dt', null, label), h('dd', null, fmt.n(s[key]))))),
+      h('div', { class: 'maintenance-advice' },
+        s.rejected > 0 && h('p', { class: 'muted small' }, 'Rejected attempts include retries during all drains since startup. A single call can count more than once.'),
+        maintenanceDiagnostics(s),
+        s.records_degraded && h('p', { class: 'callout', role: 'alert' }, 'Call record processing is degraded. Investigate missing or delayed records before maintenance.'),
+        s.standby_relays > 0 && h('p', { class: 'callout' }, 'This node provides standby media. Check redundancy before taking it offline.'),
+        h('p', { class: 'small' }, h('strong', null, s.quiet ? 'Observed call activity has settled. ' :
+          s.draining ? 'Local drain checks are still pending. ' : 'Drain checks are inactive. '),
+          'Check other services and traffic routing separately before maintenance.')),
+      h('p', { class: s.draining ? 'callout' : 'callout info' }, effect, ' ', reset));
+    if (confirmation) {
+      panel.append(confirmation);
+      confirmation.querySelector('button').focus();
+    } else if (refocus) controls.querySelector('button').focus();
+  }
+  async function load(previous) {
+    if (!current()) return;
+    ++version;
+    panel.replaceChildren(h('h2', null, 'Node maintenance'),
+      h('p', null, previous ? 'Applying maintenance change…' : 'Checking maintenance status…'));
+    try {
+      let snapshot;
+      if (previous) {
+        maintenanceWrite = api.post(maintenancePath, { draining: !previous.draining, expected: previous.expected });
+        try { snapshot = await maintenanceWrite; } finally { maintenanceWrite = null; }
+      } else {
+        if (maintenanceWrite) await maintenanceWrite.catch(() => {});
+        if (!current()) return;
+        snapshot = await api.get(maintenancePath);
+      }
+      if (!current()) return;
+      if (!maintenanceSnapshot(snapshot, previous?.node || target) || (previous && snapshot.draining === previous.draining)) {
+        throw new Error('Unverified maintenance status');
+      }
+      checkedAt = new Date().toISOString();
+      show(snapshot, false, !!previous);
+    } catch (e) {
+      if (!current()) return;
+      unavailable(previous && e.status === 409 ? 'Maintenance status changed. Refresh and review the new status before trying again.' :
+        previous ? 'The change could not be confirmed. Refresh to check this node before trying again.' :
+          'Maintenance status unavailable. Check the selected node and your access, then refresh.');
+    }
+  }
+  await load();
+}
+
 // ---------------------------------------------------------------- cluster
 PAGES.cluster = async (page) => {
-  const c = await api.get('/api/v1/cluster');
-  state.cluster = c; updateNodePicker();
-  const head = phead({ eyebrow: 'Cluster', title: 'Nodes across the country',
-    lead: 'Several Hyperion IMS nodes act as one IMS: registrations, SIP accounts, services, voicemail and bans are shared, every core serves every subscriber, and a node that stops answering is taken out of service within seconds.' });
+  const me = state.me, node = state.node;
+  const head = phead({ eyebrow: 'Cluster', title: 'Nodes and maintenance',
+    lead: 'Check call activity and manage new calls on the selected node. Cluster membership is shown from the local server.' });
+  const panel = h('section', { class: 'card flat maintenance', 'aria-label': 'Node maintenance', 'aria-live': 'polite' });
+  const main = h('div', { class: 'shell' }, panel);
+  page.replaceChildren(head, h('main', null, main));
+  if (!operationsRead()) {
+    panel.append(h('p', { role: 'alert' }, 'Read access is required to view node maintenance.'));
+    return;
+  }
+  panel.append(h('p', null, 'Checking node selection…'));
+  let c;
+  try { c = await api.get('/api/v1/cluster'); }
+  catch {
+    if (panel.isConnected && me === state.me && node === state.node) panel.replaceChildren(
+      h('p', { role: 'alert' }, 'Could not verify the selected node.'), btn('Retry', 'btn-ghost btn-sm', route));
+    return;
+  }
+  if (!panel.isConnected || me !== state.me || node !== state.node || !operationsRead()) return;
+  state.cluster = c;
+  if (!c.enabled) state.node = '';
+  updateNodePicker();
   if (!c.enabled) {
-    page.replaceChildren(head, h('main', null, h('div', { class: 'shell' }, card('This node is on its own',
+    main.append(card('This node is on its own',
       h('p', null, 'To start a cluster here, run on this server:'), h('pre', { class: 'mono' }, 'hyperion-ims cluster init -config /etc/hyperion-ims/hyperion-ims.yaml -name lodestar'),
-      h('p', null, 'then set cluster.enabled, cluster.listen and the S-CSCF pool name in the configuration and restart. Other nodes join with a token made here. See docs/CLUSTER.md.')))));
+      h('p', null, 'then set cluster.enabled, cluster.listen and the S-CSCF pool name in the configuration and restart. Other nodes join with a token made here. See docs/CLUSTER.md.')));
+    await maintenancePanel(panel);
     return;
   }
   const st = c.status;
@@ -1492,15 +2256,15 @@ PAGES.cluster = async (page) => {
   const members = table([
     { label: 'Node', render: (m) => h('div', null, h('b', null, m.name), m.self && h('div', { class: 'muted small' }, 'this node')) },
     { label: 'Site', key: 'site' },
-    { label: 'State', render: (m) => statePill(m.self ? 'alive' : m.state) },
+    { label: 'State', render: memberState },
     { label: 'Functions', render: (m) => (m.roles || []).map((r) => pill(r.toUpperCase().replace('CSCF', '-CSCF'))) },
-    { label: 'Floating addresses', render: (m) => (m.floating || []).map((f) => pill(`${f.address} ${f.held ? 'held' : 'standing by'}`, f.held ? 'ok' : 'info')) },
+    { label: 'Floating addresses', render: (m) => (m.floating || []).map((f) => floatingState(f, m)) },
     { label: 'Registrations', cls: 'num', render: (m) => stat(m, 'registrations') },
     { label: 'Calls', cls: 'num', render: (m) => stat(m, 'calls') },
     { label: 'Phones', cls: 'num', render: (m) => stat(m, 'phones') },
     { label: 'Round trip', cls: 'num', render: (m) => m.self ? '' : m.rtt_us ? (m.rtt_us / 1000).toFixed(1) + ' ms' : '' },
     { label: 'Version', render: (m) => h('span', { class: 'small' }, m.version || '') },
-    { label: '', render: (m) => m.self ? '' : h('span', null,
+    { label: '', render: (m) => m.self || !operationsAdmin() ? '' : h('span', null,
       m.state === 'alive' && btn('Manage', 'btn-ghost btn-sm', (e) => { e.stopPropagation(); chooseNode(m.name); location.hash = '#/overview'; }),
       m.state !== 'alive' && btn('Remove', 'btn-ghost btn-sm', (e) => { e.stopPropagation(); forget(m); }),
       btn('Revoke', 'btn-ghost btn-sm', (e) => { e.stopPropagation(); revoke(m); })) },
@@ -1512,30 +2276,46 @@ PAGES.cluster = async (page) => {
     await act(() => api.post('/api/v1/cluster/authority/rotate'), 'Rotation started: nodes are renewing'); route(); });
   const finish = () => confirmBox('Retire the old authority', 'Stop trusting the old authority? Nodes that have not renewed (down ones included) would have to join again.', 'Retire it', async () => {
     await act(() => api.post('/api/v1/cluster/authority/finish'), 'The old authority is retired'); route(); });
-  page.replaceChildren(head, h('main', null, h('div', { class: 'shell' },
-    h('div', { class: 'toolbar' }, st.can_admit && btn('Make a join token', 'btn-blue btn-sm', token), btn('Renew certificate', 'btn-ghost btn-sm', renew),
+  main.append(
+    operationsAdmin() ? h('div', { class: 'toolbar' }, st.can_admit && btn('Make a join token', 'btn-blue btn-sm', token), btn('Renew certificate', 'btn-ghost btn-sm', renew),
       st.can_admit && auths.length < 2 && btn('Rotate authority', 'btn-ghost btn-sm', rotate),
-      st.can_admit && auths.length > 1 && btn('Finish rotation', 'btn-ghost btn-sm', finish), btn('Refresh', 'btn-ghost btn-sm', () => route())),
+      st.can_admit && auths.length > 1 && btn('Finish rotation', 'btn-ghost btn-sm', finish), btn('Refresh', 'btn-ghost btn-sm', () => route())) : btn('Refresh cluster', 'btn-ghost btn-sm', route),
     members,
     h('div', { class: 'grid two', style: 'margin-top:18px' },
-      card('This node', kv([['Cluster', st.cluster], ['Node', st.node + ' (site ' + st.site + ')'], ['Cluster address', h('span', { class: 'mono' }, st.addr)],
+      card('This node', kv([['Cluster', st.cluster], ['Node', st.site ? st.node + ' (site ' + st.site + ')' : st.node], ['Cluster address', h('span', { class: 'mono' }, st.addr)],
         ['Admits nodes', st.can_admit ? 'Yes (holds the authority key)' : 'No'], ['Certificate expires', fmt.time(st.cert_expiry) + ' (renewed automatically 30 days before)'],
         ['Authority', h('span', { class: 'mono small', title: st.cert_issuer }, (st.cert_issuer || '').slice(0, 16))],
         ['Trusted authorities', auths.length > 1 ? `${auths.length} (rotation in progress)` : String(auths.length)],
         ['Last full sync', fmt.ago(st.last_sync)], ['Items applied from others', fmt.n(st.items_applied)]])),
       card('Shared', kv([['Settings kept the same everywhere', csv(c.share) || none()],
         ['S-CSCF pool', c.pools?.scscf || none()], ['I-CSCF pool', c.pools?.icscf || none()],
-        ...items.map(([k, v]) => ['Replicated ' + k, v])]))))));
+        ...items.map(([k, v]) => ['Replicated ' + k, v])]))));
+  const replies = st.replies;
+  if (replies) {
+    main.append(card('Cluster requests since startup',
+      h('p', { class: 'muted small' }, 'Counts for this server. A lost connection can also interrupt a large reply. These totals can overlap.'),
+      kv([
+        ['Requests without a usable connection', fmt.n(replies.unavailable)],
+        ['Requests interrupted by a lost connection', fmt.n(replies.lost)],
+        ['Large replies received in full', fmt.n(replies.decoded)],
+        ...(replies.binary == null ? [] : [['Of those, received in binary pieces', fmt.n(replies.binary)]]),
+        ['Large replies discarded', fmt.n(replies.discarded)],
+        ['Heartbeats sent during large replies', fmt.n(replies.priority)],
+      ])));
+  }
+  await maintenancePanel(panel);
 };
 
 // ---------------------------------------------------------------- configuration history
 PAGES.config = async (page, tab = 'history') => {
-  const nav = localNav([['history', 'Versions'], ['yaml', 'YAML editor'], ['keys', 'API keys']], tab, (t) => { location.hash = '#/config/' + t; });
+  const nav = localNav([['history', 'Versions'], ['releases', 'Upgrade trials'], ['yaml', 'YAML editor'], ['keys', 'API keys']], tab, (t) => { location.hash = '#/config/' + t; });
   const main = h('div', { class: 'shell' });
   page.replaceChildren(phead({ eyebrow: 'Configuration', title: 'Versions and raw configuration',
-    lead: 'Every applied change is kept with who made it. Compare any version with the running configuration and roll back in one click.' }), nav, h('main', null, main));
+    lead: 'Compare saved settings with the active configuration, check the effect of a rollback and review staged upgrade trials.' }), nav, h('main', null, main));
   if (tab === 'keys') {
     await apiKeysTab(main);
+  } else if (tab === 'releases') {
+    releaseTrials(main);
   } else if (tab === 'history') {
     const r = await api.get('/api/v1/config/versions');
     main.append(table([{ label: 'Version', render: (v) => h('b', null, v.id) }, { label: 'When', render: (v) => fmt.time(v.time) }, { label: 'Who', key: 'user' },
@@ -1555,14 +2335,36 @@ PAGES.config = async (page, tab = 'history') => {
   }
 };
 async function showVersion(v) {
+  const node = state.node;
   const d = await act(() => api.get('/api/v1/config/versions/' + v.id));
-  const diff = h('pre', { class: 'code diff' }, d.diff.filter((l) => !l.startsWith('  ')).length
+  if (state.node !== node) return;
+  const p = d.preview, safe = p?.allowed === true && typeof p.expected === 'string' && /^[a-f0-9]{64}$/.test(p.expected) &&
+    Array.isArray(p.changes) && Array.isArray(p.shared);
+  const changed = d.diff.some((l) => !l.startsWith('  '));
+  const diff = h('pre', { class: 'code diff' }, changed
     ? d.diff.map((l) => h('span', { class: l.startsWith('+ ') ? 'add' : l.startsWith('- ') ? 'del' : 'ctx' }, l)) : 'Identical to the running configuration.');
-  modal(`Version ${v.id}: ${v.comment || 'startup'}`, h('div', null, h('p', { class: 'muted' }, 'Lines marked - are in this version; + are in the running configuration.'), diff),
-    (close) => [btn('Close', 'btn-ghost', close), btn('Restore this version', 'btn-danger', () => confirmBox('Restore version ' + v.id + '?',
-      'The running configuration is replaced by this version and applied immediately. The current one stays in the history.', 'Restore', async () => {
-        await act(() => api.post(`/api/v1/config/versions/${v.id}/restore`), 'Restored'); close(); route();
-      }))], true);
+  const impact = safe ? kv([['Member', p.node || 'Local'], ['Active call legs', fmt.n(p.active_legs)],
+    ['Affected sections', p.changes.join(', ') || 'No changes'], ['Shared with peers', p.shared.join(', ') || 'None']])
+    : h('div', {class:'callout warn'}, p?.reason || 'This member cannot verify a rollback preview. Review its software version.');
+  let saving = false;
+  modal('Review version ' + v.id, h('div', null, impact,
+    h('p', {class:'muted'}, 'Saved lines have a minus sign. Running lines have a plus sign. Validation does not test the reachability of other services.'), diff),
+    (close) => [btn('Close', 'btn-ghost', close), safe && changed && btn('Restore this version', 'btn-danger', () =>
+      confirmBox('Restore version ' + v.id + '?',
+        'Apply the reviewed settings to ' + (p.node || 'this member') + '. ' +
+        (p.shared.length ? 'The following sections may also change on peers. ' + p.shared.join(', ') + '.' : 'No shared sections change.'),
+        'Restore', async () => {
+          if (saving) return;
+          if (state.node !== node) { toast('The selected member changed. Review the version again.', 'err'); return; }
+          saving = true;
+          try {
+            const saved = await act(() => api.post(`/api/v1/config/versions/${v.id}/restore?expected=${enc(p.expected)}`));
+            if (saved.notes?.length) toast('Applied with warnings. Review the saved state.', 'err', saved.notes);
+            else toast('Restored as version ' + saved.version.id);
+            close();
+            route();
+          } finally { saving = false; }
+        }))], true);
 }
 
 boot();

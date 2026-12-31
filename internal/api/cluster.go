@@ -251,6 +251,10 @@ func (s *Server) serveForwarded(ctx context.Context, from string, body json.RawM
 	req = req.WithContext(ctx)
 	rec := &replyRecorder{header: http.Header{}, status: 200}
 	s.handler.ServeHTTP(rec, req)
+	if rec.over {
+		why, _ := json.Marshal(map[string]string{"error": "too large to pass from one node to another: get it from the console of " + s.App.Env.Cfg().Node.Name})
+		return apiReply{Status: 502, Type: "application/json", Body: why}, nil
+	}
 	return apiReply{Status: rec.status, Type: rec.header.Get("Content-Type"), Disposition: rec.header.Get("Content-Disposition"), Body: rec.buf.Bytes()}, nil
 }
 
@@ -274,10 +278,16 @@ func forwardedScopes(call apiCall) []string {
 	return []string{}
 }
 
+// maxReply is the largest answer that passes from one node to another: what a
+// frame of their link has room for once it is encoded. A recording of 12 minutes
+// in 16 kHz is as large.
+const maxReply = 47 << 20
+
 type replyRecorder struct {
 	header http.Header
 	status int
 	wrote  bool
+	over   bool // it was too large
 	buf    bytes.Buffer
 }
 
@@ -289,6 +299,9 @@ func (r *replyRecorder) WriteHeader(c int) {
 }
 func (r *replyRecorder) Write(b []byte) (int, error) {
 	r.wrote = true
+	if r.over = r.over || r.buf.Len()+len(b) > maxReply; r.over {
+		return 0, errors.New("the answer is too large for another node")
+	}
 	return r.buf.Write(b)
 }
 
@@ -371,9 +384,12 @@ func (s *Server) applyShared(it cluster.Item) {
 	if err := json.Unmarshal(it.Data, &data); err != nil {
 		return
 	}
-	go func() {
+	s.applying.Go(func() {
 		s.cfgMu.Lock()
 		defer s.cfgMu.Unlock()
+		if s.App.Cluster.Stopping() {
+			return // the next start has it from the others
+		}
 		cur := s.App.Env.Cfg()
 		if !slices.Contains(cur.Cluster.Share, it.Key) {
 			return // this node keeps its own
@@ -399,5 +415,5 @@ func (s *Server) applyShared(it cluster.Item) {
 			s.Log.Warn("configuration file not written", "err", err)
 		}
 		s.App.Env.Emit("config.change", "cluster", it.Node, fmt.Sprintf("Shared %s settings from %s applied (version %d)", it.Key, it.Node, info.ID), nil)
-	}()
+	})
 }

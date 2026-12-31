@@ -68,7 +68,7 @@ func TestRelayTrafficQuality(t *testing.T) {
 		binary.BigEndian.PutUint16(pkt[2:], seq)
 		binary.BigEndian.PutUint32(pkt[4:], ts)
 		binary.BigEndian.PutUint32(pkt[8:], ssrc)
-		s.observe(pkt, at, func(uint8) int { return 8000 }, &c)
+		s.observe(pkt, at, nil, &c)
 	}
 	// A 20 ms step crosses the RTP timestamp and sequence wrap.
 	sample(65535, ^uint32(0)-79, 1, 0)

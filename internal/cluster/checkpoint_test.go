@@ -554,3 +554,43 @@ func TestWriteFullCheckpoint(t *testing.T) {
 		t.Fatal("a checkpoint written where there was no replicated state")
 	}
 }
+
+// TestInMemoryNeverSaved: what is kept in memory only reaches no checkpoint,
+// large or small, periodic or at the stop, and does not have one written.
+func TestInMemoryNeverSaved(t *testing.T) {
+	now := time.Now()
+	path := filepath.Join(t.TempDir(), "replica.json")
+	s := newStore()
+	s.setIfNewer(Item{NS: "reg", Key: "a", Rev: 1, Node: "first", Data: json.RawMessage(`{}`)})
+	if err := s.save(path, false); err != nil {
+		t.Fatal(err)
+	}
+	const ns = InMemory + "phones"
+	s.setIfNewer(Item{NS: ns, Key: "small", Rev: 2, Node: "first", Data: json.RawMessage(`"secret"`), Exp: now.Add(time.Second).UnixNano()})
+	s.setIfNewer(Item{NS: ns, Key: "large", Rev: 3, Node: "first", Data: recording(2 * largeItem)})
+	s.setIfNewer(Item{NS: ns, Key: "gone", Rev: 4, Node: "first", Del: true})
+	s.forget(ns, "gone")
+	if n := s.purge(now.Add(time.Minute)); n != 1 || s.dirty {
+		t.Fatalf("%d expired, a checkpoint due: %v", n, s.dirty)
+	}
+	s.setIfNewer(Item{NS: ns, Key: "small", Rev: 5, Node: "first", Data: json.RawMessage(`"secret"`)})
+	for _, full := range []bool{false, true} {
+		s.setIfNewer(Item{NS: "reg", Key: "b", Rev: time.Now().UnixNano(), Node: "first", Data: json.RawMessage(`{}`)})
+		if err := s.save(path, full); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || strings.Contains(string(b), InMemory) || strings.Contains(string(b), "secret") {
+			t.Fatalf("full %v: the checkpoint holds %s (%v)", full, b, err)
+		}
+		if f, _ := readEarlier(t, path); len(f.Items) != 2 {
+			t.Fatalf("full %v: %d items in the checkpoint", full, len(f.Items))
+		}
+		if files, _ := os.ReadDir(largeDir(path)); len(files) != 0 {
+			t.Fatalf("full %v: a file for a large item", full)
+		}
+	}
+	if s.counts()[ns] != 2 {
+		t.Fatalf("%d items in memory", s.counts()[ns])
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -84,6 +85,11 @@ type Config struct {
 	// nil accepts OriginRealm only.
 	ServesRealm func(realm string) bool
 	Logger      *slog.Logger
+	// SessionsGoOn says that sessions of this node may go on when its process
+	// has ended, as another node looks after them. It then sends no
+	// Origin-State-Id: its peers would take a new one to say that all sessions
+	// from before are over (RFC 6733 §8.16).
+	SessionsGoOn bool
 	// DSCP marks every peer connection with this DiffServ code point (0 = unset).
 	DSCP int
 	// WriteTimeout bounds the writing of one message (default 10 s). A
@@ -227,6 +233,12 @@ func (n *Node) addIdentity(m *Message) {
 	}
 }
 
+func (n *Node) addStateID(m *Message) {
+	if !n.cfg.SessionsGoOn {
+		m.Add(OriginStateID.U32(n.stateID))
+	}
+}
+
 // addCapabilities appends the CER/CEA capability AVPs. When common is nil all
 // local applications are advertised.
 func (n *Node) addCapabilities(m *Message, p *Peer, common map[uint32]bool) {
@@ -245,7 +257,8 @@ func (n *Node) addCapabilities(m *Message, p *Peer, common map[uint32]bool) {
 	for _, ip := range ips {
 		m.Add(HostIPAddress.Addr(ip))
 	}
-	m.Add(VendorID.U32(n.cfg.VendorID), ProductName.Str(n.cfg.ProductName), OriginStateID.U32(n.stateID))
+	m.Add(VendorID.U32(n.cfg.VendorID), ProductName.Str(n.cfg.ProductName))
+	n.addStateID(m)
 	vendors := map[uint32]bool{}
 	for _, a := range n.apps {
 		if a.Vendor != 0 && !vendors[a.Vendor] {
@@ -492,7 +505,7 @@ func (n *Node) handleRequest(p *Peer, m *Message, decodeErr error) {
 		ans.Flags = 0
 		ans.Result(ResultSuccess)
 		n.addIdentity(ans)
-		ans.Add(OriginStateID.U32(n.stateID))
+		n.addStateID(ans)
 		_ = p.write(ans)
 		return
 	case CmdDisconnectPeer:
@@ -624,12 +637,29 @@ func (n *Node) Load() float64 { return float64(len(n.sem)) / float64(cap(n.sem))
 // Send originates a request, routing by Destination-Host then Destination-
 // Realm, failing over to alternate peers with the T flag set.
 func (n *Node) Send(ctx context.Context, m *Message) (*Message, error) {
+	return n.send(ctx, m, false)
+}
+
+// SendDirect permits only open connections whose peer identity matches
+// Destination-Host. Never send this request through a realm fallback or proxy.
+func (n *Node) SendDirect(ctx context.Context, m *Message) (*Message, error) {
+	if len(m.FindAll(DestinationHost)) != 1 || m.Str(DestinationHost) == "" {
+		return nil, ErrNoRoute
+	}
+	return n.send(ctx, m, true)
+}
+
+func (n *Node) send(ctx context.Context, m *Message, direct bool) (*Message, error) {
 	n.addIdentity(m)
 	if m.EndToEnd == 0 {
 		m.EndToEnd = n.nextE2E()
 	}
 	m.Flags |= FlagRequest
-	peers := n.route(m.Str(DestinationHost), m.Str(DestinationRealm), m.AppID)
+	host := m.Str(DestinationHost)
+	peers := n.route(host, m.Str(DestinationRealm), m.AppID)
+	if direct {
+		peers = slices.DeleteFunc(peers, func(p *Peer) bool { return !strings.EqualFold(p.Host(), host) })
+	}
 	if len(peers) == 0 {
 		return nil, ErrNoRoute
 	}

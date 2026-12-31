@@ -705,8 +705,14 @@ func parseReferTo(v string) (string, map[string]string, string, error) {
 	if i := strings.IndexByte(uri, '?'); i >= 0 {
 		for _, kv := range strings.Split(uri[i+1:], "&") {
 			k, val, _ := strings.Cut(kv, "=")
-			if uv, err := url.QueryUnescape(val); err == nil {
-				hdrs[strings.ToLower(k)] = uv
+			k = strings.ToLower(k)
+			uv, err := url.QueryUnescape(val)
+			// A broken consultation must not become a blind transfer.
+			if k == "replaces" && (err != nil || strings.TrimSpace(uv) == "" || hdrs[k] != "" || strings.ContainsAny(uv, "\r\n\x00")) {
+				return "", nil, "", fmt.Errorf("bad Replaces")
+			}
+			if err == nil {
+				hdrs[k] = uv
 			}
 		}
 		uri = uri[:i]

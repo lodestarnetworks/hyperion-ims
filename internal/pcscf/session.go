@@ -13,6 +13,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/media"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/rx"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sdp"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
@@ -114,6 +115,70 @@ func (p *PCSCF) refuseUnprotected(m *sip.Message, u *UE) bool {
 	return !p.isProtected(sockOf(m))
 }
 
+// outsideAssociation reports a handset's request in a dialog that was set up
+// over a security association, sent outside those of its subscriber, when the
+// P-CSCF refuses that. refuseUnprotected goes by whose address the sender has,
+// and knows nobody at any other address than the handset's: whoever had read a
+// call's signalling could have its audio sent to himself from there. The signed
+// entry (dialog_route.go) tells what the dialog is held to, whoever sends it:
+// it names a protected port then. Unsigned ones are legacyRoute's.
+//
+// An emergency call is left alone. Its entry names the protected port of a
+// handset that is registered with IPsec also when the call was set up outside
+// the association, as by a handset that has lost it.
+func (p *PCSCF) outsideAssociation(m, out *sip.Message, entry *sip.URI, key string) bool {
+	if m.Recv == nil || p.Cfg().PCSCF.Unprotected == "allow" || !entry.HasParam(routeParam) || !p.leadsToAssociation(entry) ||
+		p.isProtected(sockOf(m)) && !p.overAnothers(m, key) {
+		return false
+	}
+	if c, known := p.Calls.Snapshot(key); known {
+		return !c.Emergency
+	}
+	return !p.toECSCF(out)
+}
+
+// overAnothers reports whether a request in a dialog has come over the security
+// association of another subscriber than the one whose handset has the leg key.
+// It knows nothing of a leg that has not been answered or rung.
+func (p *PCSCF) overAnothers(m *sip.Message, key string) bool {
+	impi, _, ok := p.associationOf(m.Recv.Local, m.Recv.Src)
+	if !ok || impi == "" {
+		return false
+	}
+	anothers := false
+	p.Calls.Update(key, func(c *calls.Call) {
+		for name, v := range c.Data {
+			if d, ok := v.(handsetDialog); ok && strings.HasPrefix(name, dataPhone) && d.registration.impi != "" {
+				if anothers = d.registration.impi != impi; !anothers {
+					return
+				}
+			}
+		}
+	})
+	return anothers
+}
+
+// leadsToAssociation reports whether a Route entry names a port that only
+// security associations lead to.
+func (p *PCSCF) leadsToAssociation(entry *sip.URI) bool {
+	ip, ok := entry.IP()
+	port := entry.PortOrDefault()
+	return ok && (p.protListener(true, "UDP", ip, port) != nil || p.protListener(true, "TCP", ip, port) != nil)
+}
+
+// toECSCF reports whether a request in a dialog that this P-CSCF has no record
+// of goes on to the E-CSCF: then it is one of an emergency call.
+func (p *PCSCF) toECSCF(out *sip.Message) bool {
+	next := out.First(sip.HdrRoute)
+	if next == "" {
+		next = out.RequestURI
+	}
+	e := p.Cfg().PCSCF.Emergency
+	a, err := sip.ParseAddr(next)
+	to, err2 := sip.ParseAddr(e.ECSCF)
+	return e.Enabled && err == nil && err2 == nil && canonHost(a.URI.HostAddr()) == canonHost(to.URI.HostAddr()) && a.URI.PortOrDefault() == to.URI.PortOrDefault()
+}
+
 func isEmergency(ru *sip.URI, numbers []string) bool {
 	if ru.Scheme == "urn" && strings.HasPrefix(strings.ToLower(ru.Opaque), "service:sos") {
 		return true
@@ -145,6 +210,9 @@ func (p *PCSCF) originating(r *proxy.Request) {
 	if isEmergency(&ru, cfg.PCSCF.Emergency.Numbers) && (cfg.PCSCF.Emergency.Enabled || u == nil && m.Method == sip.MethodInvite) {
 		p.emergency(r, u, &ru)
 		return
+	}
+	if u == nil || p.justTaken() {
+		u = p.awaitUE(func() *UE { return p.sender(m) })
 	}
 	if u == nil {
 		// Calls only: a monitoring OPTIONS from an address with no
@@ -300,7 +368,7 @@ func serviceURN(ru *sip.URI) string {
 
 func (p *PCSCF) terminating(r *proxy.Request) {
 	m := r.In
-	u := p.ueByContact(r.Out.RequestURI)
+	u := p.awaitUE(func() *UE { return p.ueByContact(r.Out.RequestURI) })
 	if u == nil {
 		p.M.Sessions.With("pcscf", "term", "unknown_contact").Inc()
 		r.Reply(480, "Temporarily Unavailable (UE not registered here)", nil)
@@ -313,7 +381,10 @@ func (p *PCSCF) terminating(r *proxy.Request) {
 	dropNamed(out, handsetHidden)
 	dst, sock := p.ueTarget(u)
 	core := sockOf(m)
-	t := proxy.Target{Dst: &dst, Listener: sock, RecordRoute: true, RRParams: ";term", RRDownstream: p.ueFacingRR(u, nil, dst.Proto) + ";term"}
+	// The called phone sends its own in-dialog requests to this route.
+	// Its listener may be of a different family from the default one.
+	// With IPsec, ueFacingRR still chooses the protected server port.
+	t := proxy.Target{Dst: &dst, Listener: sock, RecordRoute: true, RRParams: ";term", RRDownstream: p.ueFacingRR(u, sock, dst.Proto) + ";term"}
 	t.Large, t.LargeListener = p.ueStream(u, dst)
 	if core != nil {
 		t.RRUpstream = core.URI("", true) + ";term"
@@ -506,6 +577,11 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 		// The leg is the one the signed entry names, whatever else the
 		// request carries.
 		key = p.legKeyOf([]sip.Addr{entry}, m.CallID())
+		if m.Method != sip.MethodBye && p.outsideAssociation(m, r.Out, &entry.URI, key) {
+			p.M.Sessions.With("pcscf", "dialog", "unprotected").Inc()
+			r.Reply(403, "Forbidden (use the protected port)", nil)
+			return
+		}
 	} else {
 		key = p.legKey(r)
 	}
@@ -513,6 +589,7 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 		r.Reply(481, "Unknown call leg", nil)
 		return
 	}
+	p.carryOn(key)
 	p.inDialogMedia(r, key, fromUE)
 	if r.Replied() >= 200 {
 		return
@@ -532,7 +609,7 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 		// handset: only the handset put them there, as Record-Route
 		// entries in its own request or response, which the far end's
 		// route set carries beyond ours (RFC 3261 §12.1).
-		u := p.dialogUE(key, m, r.Out.RequestURI)
+		u := p.awaitUE(func() *UE { return p.dialogUE(key, m, r.Out.RequestURI) })
 		if u == nil {
 			r.Reply(481, "UE dialog target unavailable", nil)
 			return
@@ -550,7 +627,13 @@ func (p *PCSCF) inDialog(r *proxy.Request) {
 			by = "ue"
 		}
 		_ = ok
-		p.Calls.End(key, 200, sip.ByeReason(m), by)
+		if ends, _ := p.HungUp(key, m); ends {
+			if _, known := p.Calls.End(key, 200, sip.ByeReason(m), by); !known {
+				p.missBye(key, m, by)
+			}
+		} else {
+			p.shareLeg(key) // it goes on with another phone's answer
+		}
 	}
 }
 
@@ -593,14 +676,15 @@ func (p *PCSCF) OnAck(a *proxy.Ack) {
 	fromUE := p.handsetSide(a.In, a.PoppedRoutes)
 	var key string
 	if fromUE {
-		// Held to the dialog's route set like any request of the handset
-		// (inDialog); an ACK has no answer, so a stray one is dropped.
+		// Held to the dialog's route set and association like any request of
+		// the handset (inDialog): it can carry a session description as well.
+		// An ACK has no answer, so a stray one is dropped.
 		entry, code := p.handsetRoute(a.PoppedRoutes, a.Out)
-		if code != 0 {
+		key = p.legKeyOf([]sip.Addr{entry}, a.In.CallID())
+		if code != 0 || p.outsideAssociation(a.In, a.Out, &entry.URI, key) {
 			p.M.Sessions.With("pcscf", "dialog", "ack_refused").Inc()
 			return
 		}
-		key = p.legKeyOf([]sip.Addr{entry}, a.In.CallID())
 		stripTrust(a.Out, p.Cfg().PCSCF.Headers.StripFromUE)
 	} else {
 		key = p.legKeyOf(a.PoppedRoutes, a.In.CallID())
@@ -608,8 +692,10 @@ func (p *PCSCF) OnAck(a *proxy.Ack) {
 	if key == "" {
 		return
 	}
+	p.carryOn(key)
+	p.Acknowledged(key, a.In)
 	if core.HasSDP(a.Out) {
-		if ml := p.MediaLegOf(key); ml != nil {
+		if ml := p.MediaLegOf(key); ml != nil && !p.OtherAnswer(key, a.In) {
 			if c, ok := p.Calls.Get(key); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				b, err := ml.PassFrom(ctx, core.SDPAuto, core.FromCaller(a.In, c.FromTag), a.In.FromTag(), a.Out.SDP(), p.SignalOf(a.In))
@@ -634,7 +720,7 @@ func (p *PCSCF) OnAck(a *proxy.Ack) {
 	} else if a.Out.First(sip.HdrRoute) == "" || towardsHandset(a.PoppedRoutes) {
 		// As inDialog: whenever forwarding would go by the Request-URI or
 		// by a Route value the handset wrote.
-		u := p.dialogUE(key, a.In, a.Out.RequestURI)
+		u := p.awaitUE(func() *UE { return p.dialogUE(key, a.In, a.Out.RequestURI) })
 		if u == nil {
 			return
 		}
@@ -732,7 +818,7 @@ func (p *PCSCF) mediaHooks(r *proxy.Request, u *UE, key string, ueOffers bool) {
 		code := resp.StatusCode
 		if tag := resp.ToTag(); tag != "" && code > 100 && code < 300 && reg.contact != "" {
 			p.Calls.Update(key, func(c *calls.Call) {
-				c.Data["ue_dialog/"+tag] = handsetDialog{fromTag: fromTag, registration: reg}
+				c.Data[dataPhone+tag] = handsetDialog{fromTag: fromTag, registration: reg}
 			})
 		}
 		if code >= 180 && code < 200 {
@@ -740,26 +826,7 @@ func (p *PCSCF) mediaHooks(r *proxy.Request, u *UE, key string, ueOffers bool) {
 		}
 		if code/100 == 2 {
 			p.Calls.Answer(key, resp.ToTag())
-			p.KeepDialog(key, r, b, resp, func(d *proxy.Dialog) {
-				// Requests to the UE go to its registered address or
-				// protected port, looked up when they are sent.
-				side := &d.Callee
-				if ueOffers {
-					side = &d.Caller
-				}
-				if len(side.Routes) != 0 {
-					return
-				}
-				contact := side.Target
-				side.Resolve = func() (transport.Target, *transport.Listener, bool) {
-					cur := p.resolveRegistration(reg, contact)
-					if cur == nil {
-						return transport.Target{}, nil, false
-					}
-					dst, sock := p.ueTarget(cur)
-					return dst, sock, true
-				}
-			})
+			p.KeepDialog(key, r, b, resp, func(d *proxy.Dialog) { p.reachPhone(d, ueOffers, reg) })
 		}
 		if !ussi && core.HasSDP(resp) && code < 300 {
 			answer := resp.SDP()
@@ -769,12 +836,11 @@ func (p *PCSCF) mediaHooks(r *proxy.Request, u *UE, key string, ueOffers bool) {
 					kind = core.SDPOffer
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				body, err := ml.PassFrom(ctx, kind, false, resp.ToTag(), resp.SDP(), p.SignalOf(resp))
+				err := ml.PassResponse(ctx, kind, resp, p.SignalOf(resp))
 				cancel()
 				if err != nil {
 					ml.Unanchored(err)
 				}
-				resp.SetSDP(body)
 			}
 			if !done && cfg.PCSCF.Rx.Enabled && len(offer) > 0 {
 				done = true
@@ -785,6 +851,9 @@ func (p *PCSCF) mediaHooks(r *proxy.Request, u *UE, key string, ueOffers bool) {
 				}
 				p.aar(key, u, icid, ueOffer, ueAnswer, ueOffers, "")
 			}
+		}
+		if code/100 == 2 {
+			p.shareLeg(key) // before the answer goes on
 		}
 		if prev != nil {
 			return prev(b, resp)
@@ -844,8 +913,25 @@ func (p *PCSCF) notePolicyResult(key string, owner *calls.Call, update bool, res
 			c.RxUpdate = result
 		} else {
 			c.RxInitial = result
+			delete(c.Data, "rx_update") // it waited for a session that does not come
 		}
 	})
+}
+
+// bearerFollows has the policy server told of a change of a call's audio, in the
+// session that the call has there. A phone may change its audio while the answer
+// to the call's first request is still on its way: the change is told then. Of
+// several that wait the last counts.
+func (p *PCSCF) bearerFollows(key string, tell func(sid string)) {
+	sid := ""
+	p.Calls.Update(key, func(c *calls.Call) {
+		if sid, _ = c.Data["rx"].(string); sid == "" && c.RxInitial == "pending" {
+			c.Data["rx_update"] = tell
+		}
+	})
+	if sid != "" {
+		tell(sid)
+	}
 }
 
 // aar requests (or updates) the call's media QoS.
@@ -854,7 +940,12 @@ func (p *PCSCF) aar(key string, u *UE, icid string, offer, answer []byte, ueOffe
 	if !ok {
 		return
 	}
-	note := func(result string) { p.notePolicyResult(key, owner, sid != "", result) }
+	note := func(result string) {
+		p.notePolicyResult(key, owner, sid != "", result)
+		if result != "pending" {
+			p.shareLeg(key)
+		}
+	}
 	so, err1 := sdp.Parse(offer)
 	sa, err2 := sdp.Parse(answer)
 	if err1 != nil || err2 != nil {
@@ -891,7 +982,9 @@ func (p *PCSCF) aar(key string, u *UE, icid string, offer, answer []byte, ueOffe
 		subscriber = u.Default()
 	}
 	urn, _ := p.Calls.Value(key, dataServiceURN).(string)
-	go func() {
+	done := p.asks()
+	safe.Go(p.Log, "media policy", func() {
+		defer done()
 		ctx, cancel := p.Ctx(context.Background())
 		defer cancel()
 		start := time.Now()
@@ -901,7 +994,7 @@ func (p *PCSCF) aar(key string, u *UE, icid string, offer, answer []byte, ueOffe
 		} else {
 			icid = ""
 		}
-		newSID, res, err := p.Rx.AAR(ctx, &rx.AAR{SessionID: sid, UE: ue, Subscriber: subscriber, ICID: icid, Media: media,
+		newSID, res, err := p.authorise(ctx, u, &rx.AAR{SessionID: sid, UE: ue, Subscriber: subscriber, ICID: icid, Media: media,
 			Update: sid != "", Actions: actions, ServiceURN: urn})
 		switch {
 		case err != nil:
@@ -923,29 +1016,52 @@ func (p *PCSCF) aar(key string, u *UE, icid string, offer, answer []byte, ueOffe
 			note(res.String())
 			return
 		}
-		release := func(*calls.Call) {
-			p.rxMap.Delete(newSID)
-			ctx, cancel := p.Ctx(context.Background())
-			defer cancel()
-			start := time.Now()
-			if err := p.Rx.STR(ctx, newSID, 1); err != nil {
-				p.DiameterDone("Rx", "STR", start, "error")
-				p.M.Rx.With("STR", "error").Inc()
-				return
-			}
-			p.DiameterDone("Rx", "STR", start, "2001")
-			p.M.Rx.With("STR", "ok").Inc()
-		}
+		release := p.bearerRelease(newSID)
+		var changed func(sid string)
 		// A call that ended before the PCRF answered releases at once.
-		if !p.Calls.AttachResource(key, owner, func(c *calls.Call) {
+		if p.mixed && !p.currentPolicy(u) || !p.Calls.AttachResource(key, owner, func(c *calls.Call) {
 			c.RxInitial = res.String()
 			c.Rx = true
 			c.Data["rx"] = newSID
+			changed, _ = c.Data["rx_update"].(func(string))
+			delete(c.Data, "rx_update")
+			if p.mixed {
+				c.Data["rx_owner"] = bindingOf(u)
+			}
 			p.rxMap.Store(newSID, key)
 		}, release) {
-			release(nil)
+			if !p.handOnBearer(key, owner, u, newSID, res.String()) {
+				release(nil)
+			}
+		} else {
+			p.shareLeg(key)
+			p.checkAllocation(newSID)
+			if changed != nil {
+				changed(newSID)
+			}
 		}
-	}()
+	})
+}
+
+// bearerRelease releases a call's policy session when the call ends here.
+func (p *PCSCF) bearerRelease(sid string) func(*calls.Call) {
+	return func(c *calls.Call) {
+		if c != nil && c.Data[dataElsewhere] != nil {
+			p.forgetBearer(sid)
+			return
+		}
+		p.rxMap.Delete(sid)
+		ctx, cancel := p.Ctx(context.Background())
+		defer cancel()
+		start := time.Now()
+		if err := p.releasePolicy(ctx, sid); err != nil {
+			p.DiameterDone("Rx", "STR", start, "error")
+			p.M.Rx.With("STR", "error").Inc()
+			return
+		}
+		p.DiameterDone("Rx", "STR", start, "2001")
+		p.M.Rx.With("STR", "ok").Inc()
+	}
 }
 
 // inDialogMedia follows a subsequent request's SDP and its responses'
@@ -956,11 +1072,26 @@ func (p *PCSCF) inDialogMedia(r *proxy.Request, key string, fromUE bool) {
 	if m.Method == sip.MethodAck || m.Method == sip.MethodBye || m.Method == sip.MethodCancel {
 		return
 	}
-	c, ok := p.Calls.Get(key)
-	if !ok {
+	// What changes the audio, or shows the phone who it talks to, needs the leg.
+	if m.Method == sip.MethodInvite || m.Method == sip.MethodUpdate || core.HasSDP(m) {
+		p.awaitLeg(key)
+	}
+	if p.OtherAnswer(key, m) {
+		// The audio and the bearer are those of the answer that came first.
+		if p.MediaLegOf(key) != nil && (m.Method == sip.MethodInvite || core.HasSDP(m)) {
+			r.Reply(488, "Not Acceptable Here (the call goes on in another dialog)", nil)
+		}
 		return
 	}
-	ml := p.MediaLegOf(key).ForDialog(r)
+	c, ok := p.Calls.Get(key)
+	if !ok {
+		if p.relayed(key, m.CallID()) && (m.Method == sip.MethodInvite || core.HasSDP(m)) {
+			p.M.Sessions.With("pcscf", "dialog", "media_kept").Inc()
+			r.Reply(488, "Not Acceptable Here (the media of a call taken over stays as it is)", nil)
+		}
+		return
+	}
+	ml := p.awaitMedia(key).ForDialog(r)
 	fromCaller := core.FromCaller(m, c.FromTag)
 	sent := r.Out.SDP() // as the sender wrote it
 	if ml != nil && core.HasSDP(r.Out) {
@@ -981,14 +1112,16 @@ func (p *PCSCF) inDialogMedia(r *proxy.Request, key string, fromUE bool) {
 		}
 		r.Out.SetSDP(body)
 	}
-	sid, _ := p.Calls.Value(key, "rx").(string)
-	qos := p.Cfg().PCSCF.Rx.Enabled && sid != "" && len(sent) > 0 && (m.Method == sip.MethodInvite || m.Method == sip.MethodUpdate)
+	qos := p.Cfg().PCSCF.Rx.Enabled && len(sent) > 0 && (m.Method == sip.MethodInvite || m.Method == sip.MethodUpdate)
 	if ml == nil && !qos {
 		return
 	}
-	u := p.ueFrom(m)
-	if u == nil {
-		u = p.dialogUE(key, m, r.Out.RequestURI)
+	var u *UE
+	if !p.mixed && qos {
+		u = p.ueFrom(m)
+		if u == nil {
+			u = p.dialogUE(key, m, r.Out.RequestURI)
+		}
 	}
 	prev := r.OnReply
 	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
@@ -1013,7 +1146,12 @@ func (p *PCSCF) inDialogMedia(r *proxy.Request, key string, fromUE bool) {
 				if !fromUE {
 					ueOffer, ueAnswer = r.Out.SDP(), received
 				}
-				p.aar(key, u, "", ueOffer, ueAnswer, fromUE, sid)
+				p.bearerFollows(key, func(sid string) {
+					if p.mixed {
+						u = p.reservedFor(key)
+					}
+					p.aar(key, u, "", ueOffer, ueAnswer, fromUE, sid)
+				})
 			}
 		}
 		if prev != nil {
@@ -1021,6 +1159,43 @@ func (p *PCSCF) inDialogMedia(r *proxy.Request, key string, fromUE bool) {
 		}
 		return true
 	}
+}
+
+// reservedFor is the handset that a leg's policy session is for, where more than
+// one policy server is in use. A change can have come from the other phone by
+// way of the core. Only the reservation's own handset can update this leg.
+func (p *PCSCF) reservedFor(key string) (u *UE) {
+	binding, _ := p.Calls.Value(key, "rx_owner").(policyBinding)
+	apart := time.Duration(0)
+	if c, _ := p.Calls.Snapshot(key); c.Adopted {
+		apart = registeredApart
+	}
+	p.ues.mu.RLock()
+	defer p.ues.mu.RUnlock()
+	if live := p.ues.byContact[binding.key]; live != nil && live.Registered.Sub(binding.registered).Abs() <= apart {
+		u = copyUE(live)
+	}
+	return u
+}
+
+// registeredApart is how far the times may lie apart that two nodes have of one
+// registration: a node whose clock is slow does not take one for later than now
+// (sharedUE).
+const registeredApart = 5 * time.Second
+
+// relayed reports whether the relay here carries the media of a leg that this
+// P-CSCF does not have: it came with the address, from the node before. New
+// addresses or codecs would go past the relay then, and the audio with them.
+func (p *PCSCF) relayed(key, callID string) bool {
+	if p.hand == nil {
+		return false
+	}
+	r, _ := p.Anchor("builtin").(*media.Relay)
+	if r == nil {
+		return false
+	}
+	at, ok := r.ActiveToken(key)
+	return ok && at.CallID == callID
 }
 
 // releaseCall ends a call after its media bearer disappeared: BYE to both

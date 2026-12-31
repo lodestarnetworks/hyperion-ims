@@ -39,9 +39,10 @@ func (s *Server) recordCall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"recording": path})
 }
 
-// recording serves a recording (?file= as call records give it).
+// recording serves a recording (?file= as call records give it), also while
+// recording is switched off.
 func (s *Server) recording(w http.ResponseWriter, r *http.Request) {
-	dir := s.App.Env.Cfg().RecordingDir()
+	dir := s.App.Env.Cfg().RecordingStore()
 	file := r.URL.Query().Get("file")
 	rel, err := filepath.Rel(dir, file)
 	if err != nil || filepath.IsAbs(file) == false {
@@ -62,7 +63,18 @@ func (s *Server) recording(w http.ResponseWriter, r *http.Request) {
 	if rg := r.Header.Get("Range"); rg == "" || strings.HasPrefix(rg, "bytes=0-") {
 		s.contentAccess(r, "Recording "+filepath.Base(p), filepath.Base(p))
 	}
-	st, _ := f.Stat()
+	st, err := f.Stat()
+	if err != nil {
+		fail(w, 404, errors.New("no such recording"))
+		return
+	}
+	// A forwarded full recording must fit in one API reply. Tell the
+	// forwarding handler before it buffers the first 47 MiB. Its usual
+	// write limit still protects against a file growing after Stat.
+	if rec, ok := w.(*replyRecorder); ok && r.Method == http.MethodGet && r.Header.Get("Range") == "" && st.Size() > maxReply {
+		rec.over = true
+		return
+	}
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(p)+`"`)
 	http.ServeContent(w, r, filepath.Base(p), st.ModTime(), f)

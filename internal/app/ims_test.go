@@ -29,22 +29,60 @@ const (
 // fakeHSS answers Cx like a minimal HSS: test subscribers, MILENAGE
 // vectors with the TS 35.207 test keys, S-CSCF assignment by SAR.
 type fakeHSS struct {
-	subs  map[string]string // additional IMSI -> MSISDN entries, frozen with the defaults at start
-	mu    sync.Mutex
-	sqn   uint64
-	scscf map[string]string // IMSI -> Server-Name
-	node  *d.Node
-	addr  string
-	sars  []uint32
-	flags []uint32 // SAR-Flags of each SAR
-	acrs  []uint32 // Accounting-Record-Type of each ACR (the fake is also a CDF)
+	identities map[string]string // public identity -> IMSI, frozen before any handlers run
+	plain      bool              // number spelling when the index was built
+	subs       map[string]string // additional IMSI -> MSISDN entries, frozen with the defaults at start
+	mu         sync.Mutex
+	sqn        uint64
+	scscf      map[string]string // IMSI -> Server-Name
+	node       *d.Node
+	addr       string
+	at         string // where it listens, when not on a loopback port of its own
+	sars       []uint32
+	flags      []uint32 // SAR-Flags of each SAR
+	acrs       []uint32 // Accounting-Record-Type of each ACR (the fake is also a CDF)
 	// denyEvents answers event charging (messages) with no credit.
+	serving                   *servingHSS
 	restoreFeature            bool
 	restoreServingUnsupported bool
 	restoreSecondIMPI         bool
 	denyEvents                bool
 	ccrs                      []uint32 // CC-Request-Type of each CCR (the fake is also the OCS)
-	visited                   []string // Visited-Network-Identifier of each UAR ("" when absent)
+	// grant, when set, is how many seconds each credit request is granted.
+	// Without it, a call gets two seconds and no more.
+	grant   atomic.Uint32
+	charges []charge // every credit and accounting request
+	visited []string // Visited-Network-Identifier of each UAR ("" when absent)
+}
+
+// charge is a credit (Ro) or accounting (Rf) request as the fake HSS got it.
+type charge struct {
+	App, Session, From string
+	Type, Number, Used uint32
+	Repeat             bool
+}
+
+func (h *fakeHSS) charged(app string, m *d.Message, typ, number uint32) {
+	c := charge{App: app, Session: m.Str(d.SessionID), From: m.Str(d.OriginHost), Type: typ, Number: number,
+		Repeat: m.Flags&d.FlagRetransmitted != 0}
+	if ms := m.Find(d.MultipleServicesCreditCtrl); ms != nil {
+		c.Used = ms.Child(d.UsedServiceUnit).Child(d.CCTime).Uint32()
+	}
+	h.mu.Lock()
+	h.charges = append(h.charges, c)
+	h.mu.Unlock()
+}
+
+// chargesOf lists what the fake HSS was asked for one of its two roles.
+func (h *fakeHSS) chargesOf(app string) (out []charge) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.charges {
+		if c.App == app {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // plainNumbers makes the fake HSS spell numbers as the PyHSS and VectorCore
@@ -52,7 +90,11 @@ type fakeHSS struct {
 var plainNumbers atomic.Bool
 
 func impusOf(imsi, msisdn string) []string {
-	if plainNumbers.Load() {
+	return testIdentities(imsi, msisdn, plainNumbers.Load())
+}
+
+func testIdentities(imsi, msisdn string, plain bool) []string {
+	if plain {
 		return []string{"sip:" + imsi + "@" + testDomain, "sip:" + msisdn + "@" + testDomain, "tel:" + msisdn}
 	}
 	return []string{"sip:" + imsi + "@" + testDomain, "sip:+" + msisdn + "@" + testDomain, "tel:+" + msisdn}
@@ -62,7 +104,57 @@ func impusOf(imsi, msisdn string) []string {
 // every service profile.
 var extraIFCs atomic.Value // string
 
+// In large trials the phone generator also answers every Cx request. Avoid
+// rebuilding three aliases per subscriber while thousands of audio sockets
+// wait for the same scheduler. Keep the old scan as a reference and for
+// ambiguous profiles, changed number formats and non-ASCII case folding.
+func (h *fakeHSS) indexIdentities() {
+	h.identities = nil
+	h.plain = plainNumbers.Load()
+	ids := make(map[string]string, len(h.subs)*4)
+	for i, m := range h.subs {
+		if !testDigits(i) || !testDigits(m) {
+			return
+		}
+		for _, u := range append(testIdentities(i, m, h.plain), "tel:"+m, "tel:+"+m) {
+			if existing, ok := ids[u]; ok && existing != i {
+				return
+			}
+			ids[u] = i
+		}
+	}
+	h.identities = ids
+}
+
+func testDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
 func (h *fakeHSS) lookup(impu string) (imsi, msisdn string) {
+	if h.identities == nil || plainNumbers.Load() != h.plain {
+		return h.scanIdentity(impu)
+	}
+	for i := 0; i < len(impu); i++ {
+		if impu[i] >= 0x80 {
+			return h.scanIdentity(impu)
+		}
+	}
+	key := strings.ToLower(impu)
+	if strings.HasPrefix(key, "tel:") {
+		key, _, _ = strings.Cut(key, ";")
+	}
+	if i, ok := h.identities[key]; ok {
+		return i, h.subs[i]
+	}
+	return "", ""
+}
+
+func (h *fakeHSS) scanIdentity(impu string) (imsi, msisdn string) {
 	for i, m := range h.subs {
 		for _, u := range impusOf(i, m) {
 			if strings.EqualFold(u, impu) {
@@ -100,6 +192,7 @@ func (h *fakeHSS) start(t *testing.T) {
 	subs := map[string]string{"001010000000001": alicePhone, "001010000000002": bobPhone, "001010000000003": carolPhone}
 	maps.Copy(subs, h.subs)
 	h.subs = subs
+	h.indexIdentities()
 	h.scscf = map[string]string{}
 	h.node = d.NewNode(d.Config{OriginHost: "hss.test", OriginRealm: testDomain, AllowUnknownPeers: true, Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))})
 	app := d.AppSpec{ID: d.AppCx, Vendor: d.Vendor3GPP}
@@ -170,6 +263,9 @@ func (h *fakeHSS) start(t *testing.T) {
 		}
 		h.mu.Unlock()
 		a := ans(req)
+		if h.serving != nil && h.serving.answer(req, a, imsi, msisdn) {
+			return a
+		}
 		f := req.Find(d.SupportedFeatures)
 		if f != nil && h.restoreFeature {
 			if f.Child(d.VendorID).Uint32() != d.Vendor3GPP || f.Child(d.FeatureListID).Uint32() != 1 || f.Child(d.FeatureList).Uint32() != 1<<3 {
@@ -213,7 +309,11 @@ func (h *fakeHSS) start(t *testing.T) {
 		h.mu.Lock()
 		h.ccrs = append(h.ccrs, typ)
 		h.mu.Unlock()
+		h.charged("Ro", req, typ, req.U32(d.CCRequestNumber))
 		a := req.Answer().Add(d.AuthApplicationID.U32(d.AppCreditControl), d.CCRequestType.U32(typ), d.CCRequestNumber.U32(req.U32(d.CCRequestNumber)))
+		if grant := h.grant.Load(); grant > 0 && (typ == 1 || typ == 2) {
+			return a.Result(d.ResultSuccess).Add(d.MultipleServicesCreditCtrl.Group(d.GrantedServiceUnit.Group(d.CCTime.U32(grant)), d.ResultCode.U32(d.ResultSuccess)))
+		}
 		switch typ {
 		case 1: // INITIAL_REQUEST
 			return a.Result(d.ResultSuccess).Add(d.MultipleServicesCreditCtrl.Group(d.GrantedServiceUnit.Group(d.CCTime.U32(2)), d.ResultCode.U32(d.ResultSuccess)))
@@ -234,10 +334,15 @@ func (h *fakeHSS) start(t *testing.T) {
 		h.mu.Lock()
 		h.acrs = append(h.acrs, req.U32(d.AccountingRecordType))
 		h.mu.Unlock()
+		h.charged("Rf", req, req.U32(d.AccountingRecordType), req.U32(d.AccountingRecordNumber))
 		return req.Answer().Add(d.AccountingRecordType.U32(req.U32(d.AccountingRecordType)),
 			d.AccountingRecordNumber.U32(req.U32(d.AccountingRecordNumber))).Result(d.ResultSuccess)
 	})
-	a, err := h.node.Listen("tcp", "127.0.0.1:0", nil)
+	at := h.at
+	if at == "" {
+		at = "127.0.0.1:0"
+	}
+	a, err := h.node.Listen("tcp", at, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

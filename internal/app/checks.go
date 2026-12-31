@@ -33,6 +33,9 @@ func (a *App) Checks() []Check {
 	var out []Check
 	add := func(c Check) { out = append(out, c) }
 
+	if a.float != nil && a.float.permit != nil {
+		add(a.float.permit.check())
+	}
 	if strings.EqualFold(cfg.IMS.Domain, demoDomain) {
 		add(Check{ID: "network", Title: "Your network", Status: "warn", Detail: "Still the example network (MCC 999, MNC 70).",
 			Hint: "Set your MCC, MNC and IMS domain under Network, or run: hyperion-ims setup"})
@@ -65,22 +68,28 @@ func (a *App) Checks() []Check {
 				Hint: fmt.Sprintf("Under Network → Diameter, give the HSS address and realm. The HSS must accept this node as %s in realm %s.", cfg.SCSCF.Diameter.OriginHost, cfg.SCSCF.Diameter.OriginRealm)})
 		}
 	}
-	if cfg.PCSCF.Enabled && cfg.PCSCF.Rx.Enabled && strings.EqualFold(cfg.PCSCF.Rx.Interface, "n5") {
+	policy := cfg.PCSCF.Rx
+	if cfg.PCSCF.Enabled && policy.Enabled && (strings.EqualFold(policy.Interface, "n5") || policy.Mixed()) {
+		id := "pcrf"
+		if policy.Mixed() {
+			id = "pcf"
+		}
 		switch {
 		case cfg.PCSCF.Rx.PCF == "" && cfg.PCSCF.Rx.BSF == "":
-			add(Check{ID: "pcrf", Title: "PCF (VoNR QoS)", Status: "fail", Detail: "N5 is chosen but neither a PCF nor a BSF is set.",
+			add(Check{ID: id, Title: "PCF (VoNR QoS)", Status: "fail", Detail: "N5 is chosen but neither a PCF nor a BSF is set.",
 				Hint: "Set pcscf.rx.pcf to the PCF's address (http://pcf:7777), or pcscf.rx.bsf to find each UE's PCF."})
 		case cfg.PCSCF.Rx.NotifyURI == "" || cfg.PCSCF.Rx.NotifyListen == "":
-			add(Check{ID: "pcrf", Title: "PCF (VoNR QoS)", Status: "warn", Detail: "N5 notifications have nowhere to arrive: lost bearers will not end calls.",
+			add(Check{ID: id, Title: "PCF (VoNR QoS)", Status: "warn", Detail: "N5 notifications have nowhere to arrive: lost bearers will not end calls.",
 				Hint: "Set pcscf.rx.notify_listen (this node's HTTP/2 listener) and pcscf.rx.notify_uri (the address the PCF reaches it at)."})
 		default:
 			pcf := cfg.PCSCF.Rx.PCF
 			if pcf == "" {
 				pcf = "the PCF the BSF names for each UE"
 			}
-			add(Check{ID: "pcrf", Title: "PCF (VoNR QoS)", Status: "ok", Detail: "Calls ask " + pcf + " for QoS over N5 (TS 29.514)."})
+			add(Check{ID: id, Title: "PCF (VoNR QoS)", Status: "ok", Detail: "Calls ask " + pcf + " for QoS over N5 (TS 29.514)."})
 		}
-	} else if cfg.PCSCF.Enabled && cfg.PCSCF.Rx.Enabled {
+	}
+	if cfg.PCSCF.Enabled && policy.Enabled && !strings.EqualFold(policy.Interface, "n5") {
 		if host, ok := peerWith("pcscf", "Rx"); ok {
 			add(Check{ID: "pcrf", Title: "PCRF (VoLTE QoS)", Status: "ok", Detail: "Connected to " + host + " (Rx): calls get a dedicated voice bearer."})
 		} else {
@@ -164,6 +173,14 @@ func (a *App) Checks() []Check {
 			}
 		}
 
+		if a.edge != nil && a.Cluster != nil {
+			members := a.Cluster.Members()
+			add(a.edge.check(members))
+			if r := a.edge.restart; r != nil {
+				add(r.check(members))
+			}
+		}
+
 		switch {
 		case !cfg.PCSCF.IPsec.Enabled:
 			add(Check{ID: "ipsec", Title: "IPsec", Status: "warn", Detail: "Off: phones that insist on IPsec (sec-agree) will not register.", Hint: "Turn it on under CSCFs → P-CSCF."})
@@ -240,6 +257,9 @@ func (a *App) Checks() []Check {
 		add(Check{ID: "call", Title: "First call", Status: "ok", Detail: "Calls are being answered."})
 	} else {
 		add(Check{ID: "call", Title: "First call", Status: "todo", Detail: "No call answered yet.", Hint: "Call between two registered phones; the Calls page shows each leg and its audio in both directions."})
+	}
+	if c, show := a.ackHealth(); show {
+		add(c)
 	}
 	return out
 }

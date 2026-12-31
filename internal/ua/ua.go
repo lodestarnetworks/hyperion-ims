@@ -28,6 +28,7 @@ type Transport struct {
 	pending map[string]chan *sip.Message // branch -> responses
 	uas     map[string]*UA               // contact user -> UA
 	handler atomic.Pointer[func(m *sip.Message)]
+	late    atomic.Pointer[func(m *sip.Message)]
 	closed  atomic.Bool
 	Sent    atomic.Uint64
 	Recv    atomic.Uint64
@@ -53,6 +54,16 @@ func Listen(addr string) (*Transport, error) {
 
 // SetHandler handles requests for users with no UA on this transport.
 func (t *Transport) SetHandler(f func(m *sip.Message)) { t.handler.Store(&f) }
+
+// SetLate has f see the responses to requests that Do has the final response of:
+// the answer of a second phone, for example.
+func (t *Transport) SetLate(f func(m *sip.Message)) { t.late.Store(&f) }
+
+func (t *Transport) lateFor(m *sip.Message) {
+	if f := t.late.Load(); f != nil {
+		go (*f)(m)
+	}
+}
 
 // Local returns the bound address.
 func (t *Transport) Local() netip.AddrPort { return t.local }
@@ -80,12 +91,13 @@ func (t *Transport) read() {
 			via, _ := m.TopVia()
 			t.mu.Lock()
 			ch := t.pending[via.Branch()+"|"+m.CSeqMethod()]
+			select {
+			case ch <- m:
+			default:
+			}
 			t.mu.Unlock()
-			if ch != nil {
-				select {
-				case ch <- m:
-				default:
-				}
+			if ch == nil {
+				t.lateFor(m)
 			}
 			continue
 		}
@@ -128,6 +140,10 @@ var ErrTimeout = errors.New("ua: request timed out")
 // Do sends a request (adding a Via) with UDP retransmissions and returns the
 // final response. onProvisional sees 1xx responses.
 func (t *Transport) Do(ctx context.Context, m *sip.Message, dst netip.AddrPort, onProvisional func(*sip.Message)) (*sip.Message, error) {
+	return t.do(ctx, m, dst, onProvisional, nil)
+}
+
+func (t *Transport) do(ctx context.Context, m *sip.Message, dst netip.AddrPort, onProvisional func(*sip.Message), stats *RegistrationStats) (*sip.Message, error) {
 	branch := sip.NewBranch()
 	m.Prepend(sip.HdrVia, sip.FormatVia("UDP", sip.BracketHost(t.local.Addr().String()), int(t.local.Port()), branch, true))
 	key := branch + "|" + m.Method
@@ -139,9 +155,22 @@ func (t *Transport) Do(ctx context.Context, m *sip.Message, dst netip.AddrPort, 
 		t.mu.Lock()
 		delete(t.pending, key)
 		t.mu.Unlock()
+		for len(ch) > 0 {
+			t.lateFor(<-ch)
+		}
 	}()
 	raw := m.Bytes()
-	send := func() { t.Sent.Add(1); _, _ = t.conn.WriteToUDPAddrPort(raw, dst) }
+	send := func() {
+		t.Sent.Add(1)
+		_, err := t.conn.WriteToUDPAddrPort(raw, dst)
+		if stats != nil {
+			if err != nil {
+				stats.WriteErrors++
+			} else {
+				stats.Datagrams++
+			}
+		}
+	}
 	send()
 	interval := 500 * time.Millisecond
 	timer := time.NewTimer(interval)
@@ -196,12 +225,18 @@ type Config struct {
 	// to the P-CSCF's protected server port once agreed, which is what a
 	// P-CSCF without kernel security associations (tests) sees.
 	SecAgree bool
+	// Associate, if set, puts the UA's end of the agreed associations into the
+	// host's kernel, which encrypts then. It gets the P-CSCF's Security-Server
+	// and the keys, and SecurityClient is what the UA offers.
+	Associate      func(securityServer string, ck, ik []byte) error
+	SecurityClient string
 }
 
 // UA is one simulated handset.
 type UA struct {
 	Cfg          Config
 	T            *Transport
+	Client       *Transport // what its requests go out by, if not by T (a protected client port)
 	IMPI, IMPU   string
 	Contact      string
 	ServiceRoute []string
@@ -210,6 +245,7 @@ type UA struct {
 	PubGRUU, TempGRUU string
 	// SecurityServer is the P-CSCF's Security-Server (Config.SecAgree).
 	SecurityServer string
+	ck, ik         []byte // of the last challenge
 	ue             *aka.UE
 	cseq           atomic.Uint32
 	callID         string
@@ -225,6 +261,7 @@ type UA struct {
 	// OnReinvite sees re-INVITEs (answered with the UA's SDP).
 	OnReinvite func(m *sip.Message)
 	OnBye      func(m *sip.Message)
+	onAck      func(m *sip.Message)
 	// OnMessage sees each MESSAGE and gives the status to answer (0: 200).
 	OnMessage func(m *sip.Message) int
 	ringing   map[string]chan struct{} // Call-ID -> closed on CANCEL
@@ -266,12 +303,31 @@ func (u *UA) nextCSeq() int { return int(u.cseq.Add(1)) }
 
 // Register runs the IMS registration (two REGISTERs with AKA).
 func (u *UA) Register(ctx context.Context, expires int) error {
+	return u.RegisterObserved(ctx, expires, nil)
+}
+
+// RegistrationStats observes one registration procedure on a possibly shared
+// socket. Datagrams counts successful local writes, including retransmissions.
+// Challenges counts 401 responses consumed by the authentication loop.
+type RegistrationStats struct {
+	Datagrams   int
+	WriteErrors int
+	Challenges  int
+	Refused     bool
+}
+
+// RegisterObserved behaves like Register. If non-nil, stats belongs to this
+// procedure, is cleared on entry and can be read after the call returns.
+func (u *UA) RegisterObserved(ctx context.Context, expires int, stats *RegistrationStats) error {
+	if stats != nil {
+		*stats = RegistrationStats{}
+	}
 	c := u.Cfg
 	auth := `Digest username="` + u.IMPI + `", realm="` + c.Domain + `", nonce="", uri="sip:` + c.Domain + `", response=""`
 	var last *sip.Message
 	for attempt := 0; attempt < 3; attempt++ {
 		req := u.newRegister(expires, auth)
-		res, err := u.T.Do(ctx, req, c.PCSCF, nil)
+		res, err := u.client().do(ctx, req, c.PCSCF, nil, stats)
 		if err != nil {
 			return err
 		}
@@ -292,6 +348,9 @@ func (u *UA) Register(ctx context.Context, expires int) error {
 			}
 			return nil
 		case 401:
+			if stats != nil {
+				stats.Challenges++
+			}
 			ch, err := sip.ParseAuth(res.Get(sip.HdrWWWAuthenticate))
 			if err != nil {
 				return err
@@ -309,12 +368,21 @@ func (u *UA) Register(ctx context.Context, expires int) error {
 				}
 			}
 			auth, err = u.answer(&ch, req)
+			if err == nil && c.Associate != nil && u.SecurityServer != "" {
+				err = c.Associate(u.SecurityServer, u.ck, u.ik)
+			}
 			if err != nil {
 				return err
 			}
 		default:
+			if stats != nil {
+				stats.Refused = true
+			}
 			return fmt.Errorf("REGISTER: %d %s", res.StatusCode, res.Reason)
 		}
+	}
+	if stats != nil {
+		stats.Refused = true
 	}
 	return fmt.Errorf("REGISTER: still %d after authentication", last.StatusCode)
 }
@@ -341,12 +409,19 @@ func (u *UA) newRegister(expires int, auth string) *sip.Message {
 	if c.SecAgree {
 		port := strconv.Itoa(int(u.T.Local().Port()))
 		m.Headers = append(m.Headers, sip.Header{Name: sip.HdrRequire, Value: "sec-agree"}, sip.Header{Name: sip.HdrProxyRequire, Value: "sec-agree"},
-			sip.Header{Name: sip.HdrSecurityClient, Value: "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=1111;spi-s=2222;port-c=" + port + ";port-s=" + port})
+			sip.Header{Name: sip.HdrSecurityClient, Value: orDefault(c.SecurityClient, "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=1111;spi-s=2222;port-c="+port+";port-s="+port)})
 		if u.SecurityServer != "" {
 			m.Headers = append(m.Headers, sip.Header{Name: sip.HdrSecurityVerify, Value: u.SecurityServer})
 		}
 	}
 	return m
+}
+
+func (u *UA) client() *Transport {
+	if u.Client != nil {
+		return u.Client
+	}
+	return u.T
 }
 
 func orDefault(s, d string) string {
@@ -376,6 +451,7 @@ func (u *UA) answer(ch *sip.Auth, req *sip.Message) (string, error) {
 			return "", err
 		}
 		password = aka.Password(alg, res, ik, ck)
+		u.ck, u.ik = ck, ik
 	} else {
 		password = u.Cfg.Password
 	}
@@ -411,7 +487,7 @@ func (u *UA) SubscribeReg(ctx context.Context) (*sip.Message, error) {
 	m := u.request(sip.MethodSubscribe, u.IMPU, u.IMPU, sip.NewCallID(""), nil)
 	m.Headers = append(m.Headers, sip.Header{Name: sip.HdrEvent, Value: "reg"}, sip.Header{Name: sip.HdrExpires, Value: "600000"},
 		sip.Header{Name: sip.HdrAccept, Value: "application/reginfo+xml"})
-	return u.T.Do(ctx, m, u.Cfg.PCSCF, nil)
+	return u.client().Do(ctx, m, u.Cfg.PCSCF, nil)
 }
 
 // request builds an out-of-dialog request routed via the P-CSCF and the
@@ -442,7 +518,7 @@ func (u *UA) SendBody(ctx context.Context, method, ruri, contentType string, bod
 	m := u.request(method, ruri, ruri, sip.NewCallID(""), nil)
 	m.Headers = append(m.Headers, extra...)
 	m.SetBody(contentType, body)
-	return u.T.Do(ctx, m, u.Cfg.PCSCF, nil)
+	return u.client().Do(ctx, m, u.Cfg.PCSCF, nil)
 }
 
 // SetOnMessage sets the MESSAGE hook.
@@ -456,7 +532,7 @@ func (u *UA) SetOnMessage(f func(m *sip.Message) int) {
 func (u *UA) SendMessage(ctx context.Context, to, text string) (*sip.Message, error) {
 	m := u.request(sip.MethodMessage, to, to, sip.NewCallID(""), nil)
 	m.SetBody("text/plain", []byte(text))
-	return u.T.Do(ctx, m, u.Cfg.PCSCF, nil)
+	return u.client().Do(ctx, m, u.Cfg.PCSCF, nil)
 }
 
 // ---------------------------------------------------------------- calls
@@ -494,7 +570,7 @@ func (u *UA) Subscribe(ctx context.Context, target, event, accept string, expire
 	m := u.request(sip.MethodSubscribe, target, target, sip.NewCallID(""), nil)
 	m.Headers = append(m.Headers, sip.Header{Name: sip.HdrEvent, Value: event}, sip.Header{Name: sip.HdrExpires, Value: strconv.Itoa(expires)},
 		sip.Header{Name: sip.HdrAccept, Value: accept})
-	return u.T.Do(ctx, m, u.Cfg.PCSCF, nil)
+	return u.client().Do(ctx, m, u.Cfg.PCSCF, nil)
 }
 
 // Call places a call and returns the dialog once answered.
@@ -526,7 +602,7 @@ func (u *UA) InviteBody(ctx context.Context, target, contentType string, body []
 	inv.Headers = append(inv.Headers, sip.Header{Name: sip.HdrSupported, Value: "100rel, timer"},
 		sip.Header{Name: sip.HdrPEarlyMedia, Value: "supported"})
 	inv.Headers = append(inv.Headers, extra...)
-	res, err := u.T.Do(ctx, inv, u.Cfg.PCSCF, u.OnProvisional)
+	res, err := u.client().Do(ctx, inv, u.Cfg.PCSCF, u.OnProvisional)
 	if err == nil && (res.StatusCode == 401 || res.StatusCode == 407) && u.Cfg.Password != "" {
 		// A registrar that authenticates calls (SIP accounts): ACK the
 		// challenge and send the INVITE again with credentials.
@@ -547,7 +623,7 @@ func (u *UA) InviteBody(ctx context.Context, target, contentType string, body []
 		inv.PopFirst(sip.HdrVia)
 		inv.Set(sip.HdrCSeq, "2 INVITE")
 		inv.Add(credHdr, cred)
-		res, err = u.T.Do(ctx, inv, u.Cfg.PCSCF, u.OnProvisional)
+		res, err = u.client().Do(ctx, inv, u.Cfg.PCSCF, u.OnProvisional)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -572,14 +648,14 @@ func (u *UA) InviteBody(ctx context.Context, target, contentType string, body []
 	u.Calls[callID] = d
 	u.mu.Unlock()
 	ack := u.inDialog(d, sip.MethodAck, d.CSeq)
-	_ = u.T.Send(ack, u.nextHop(d))
+	_ = u.client().Send(ack, u.nextHop(d))
 	return d, res, nil
 }
 
 func (u *UA) inDialog(d *Dialog, method string, cseq int) *sip.Message {
 	m := &sip.Message{Method: method, RequestURI: d.Target}
 	branch := sip.NewBranch()
-	m.Headers = []sip.Header{{Name: sip.HdrVia, Value: sip.FormatVia("UDP", u.T.local.Addr().String(), int(u.T.local.Port()), branch, true)},
+	m.Headers = []sip.Header{{Name: sip.HdrVia, Value: sip.FormatVia("UDP", u.client().local.Addr().String(), int(u.client().local.Port()), branch, true)},
 		{Name: sip.HdrMaxForwards, Value: "70"}}
 	for _, r := range d.RouteSet {
 		m.Headers = append(m.Headers, sip.Header{Name: sip.HdrRoute, Value: r})
@@ -631,13 +707,20 @@ func (u *UA) ackFailure(inv, res *sip.Message) {
 	}
 	ack.Headers = append(ack.Headers, sip.Header{Name: sip.HdrFrom, Value: inv.Get(sip.HdrFrom)}, sip.Header{Name: sip.HdrTo, Value: res.Get(sip.HdrTo)},
 		sip.Header{Name: sip.HdrCallID, Value: inv.CallID()}, sip.Header{Name: sip.HdrCSeq, Value: strconv.Itoa(int(n)) + " ACK"})
-	_ = u.T.Send(ack, u.Cfg.PCSCF)
+	_ = u.client().Send(ack, u.Cfg.PCSCF)
 }
 
 // SetHooks installs the INFO and BYE observers while the UA runs.
 func (u *UA) SetHooks(onInfo, onBye func(m *sip.Message)) {
 	u.mu.Lock()
 	u.OnInfo, u.OnBye = onInfo, onBye
+	u.mu.Unlock()
+}
+
+// SetOnAck observes ACKs delivered to the simulated handset.
+func (u *UA) SetOnAck(f func(m *sip.Message)) {
+	u.mu.Lock()
+	u.onAck = f
 	u.mu.Unlock()
 }
 
@@ -658,7 +741,7 @@ func (u *UA) Send(ctx context.Context, d *Dialog, method, contentType string, bo
 	if body != nil {
 		m.SetBody(contentType, body)
 	}
-	return u.T.Do(ctx, m, u.nextHop(d), nil)
+	return u.client().Do(ctx, m, u.nextHop(d), nil)
 }
 
 // SetOnNotify installs the NOTIFY observer while the UA runs.
@@ -680,7 +763,7 @@ func (u *UA) Hangup(ctx context.Context, d *Dialog) (*sip.Message, error) {
 	d.CSeq++
 	bye := u.inDialog(d, sip.MethodBye, d.CSeq)
 	bye.Headers = bye.Headers[1:] // Do adds the Via
-	res, err := u.T.Do(ctx, bye, u.nextHop(d), nil)
+	res, err := u.client().Do(ctx, bye, u.nextHop(d), nil)
 	u.mu.Lock()
 	delete(u.Calls, d.CallID)
 	u.mu.Unlock()
@@ -819,6 +902,12 @@ func (u *UA) handle(m *sip.Message) {
 		}
 		u.T.Respond(m, code, reason, "")
 	case sip.MethodAck:
+		u.mu.Lock()
+		onAck := u.onAck
+		u.mu.Unlock()
+		if onAck != nil {
+			onAck(m)
+		}
 	case sip.MethodCancel:
 		u.T.Respond(m, 200, "OK", "")
 		u.mu.Lock()

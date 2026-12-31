@@ -37,6 +37,7 @@ func TestFloatingFailover(t *testing.T) {
 	}
 	// The interface is the fake one above: lo has 127.0.0.1 for real.
 	floatActions.present = func(failover.Address) (bool, error) { return false, nil }
+	floatActions.usable = func(failover.Address) bool { return true }
 	floatActions.refresh = func(failover.Address) error { return nil }
 	defer func() {
 		floatActions.acquire, floatActions.release, floatActions.refresh = failover.Acquire, failover.Release, failover.Acquire

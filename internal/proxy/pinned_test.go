@@ -47,7 +47,11 @@ func TestPinnedAlternatives(t *testing.T) {
 		return transport.Target{Proto: "UDP", Addr: c.LocalAddr().(*net.UDPAddr).AddrPort()}
 	}
 	silent, answering, caller := udp(), udp(), udp()
-	eng := NewEngine(txn.NewLayer(tm, nil), tm, NewResolver(), nil)
+	layer := txn.NewLayer(tm, nil)
+	timers := txn.DefaultTimers()
+	timers.T1 = 40 * time.Millisecond // a next hop confirms a MESSAGE within 7*T1 (RFC 4320)
+	layer.SetTimers(timers)
+	eng := NewEngine(layer, tm, NewResolver(), nil)
 	eng.FailoverTimeout.Store(int64(200 * time.Millisecond))
 	n := eng.NewNode(pinnedRelay{dst: at(silent), alts: []transport.Target{at(answering)}}, NodeConfig{NoResponse: 3 * time.Second})
 	sock, err := tm.Listen(transport.ListenerConfig{Addr: netip.MustParseAddrPort("127.0.0.1:0"), Proto: "UDP"}, n.Handler())

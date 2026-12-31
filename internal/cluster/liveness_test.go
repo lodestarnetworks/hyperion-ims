@@ -131,14 +131,13 @@ func addPipeLink(t *testing.T, c *Cluster, work int) (*link, net.Conn, *sentFram
 	c.mu.Unlock()
 	go func() {
 		for {
-			select {
-			case f := <-l.out:
-				sent.mu.Lock()
-				sent.frames = append(sent.frames, f)
-				sent.mu.Unlock()
-			case <-l.quit:
+			f, _ := l.next()
+			if f == nil {
 				return
 			}
+			sent.mu.Lock()
+			sent.frames = append(sent.frames, f)
+			sent.mu.Unlock()
 		}
 	}()
 	c.applying.Add(1)
@@ -180,7 +179,7 @@ func watchAlive(c *Cluster, f func()) bool {
 			case <-done:
 				return
 			case <-time.After(10 * time.Millisecond):
-				c.checkDead(time.Now())
+				c.checkDead(time.Now(), time.Now())
 				if !c.Alive("p") {
 					dead.Store(true)
 				}
@@ -314,7 +313,7 @@ func TestPeerGoneDuringBacklog(t *testing.T) {
 				far.Close()
 			}
 			for c.Alive("p") && time.Since(gone) < 2*time.Second {
-				c.checkDead(time.Now())
+				c.checkDead(time.Now(), time.Now())
 				time.Sleep(10 * time.Millisecond)
 			}
 			if c.Alive("p") {

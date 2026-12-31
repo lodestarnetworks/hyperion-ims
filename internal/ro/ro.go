@@ -50,10 +50,16 @@ type Request struct {
 	When           time.Time
 	// Units is how many events an EVENT_REQUEST debits (messages).
 	Units uint64
+	// Repeat marks a request the OCS may have had before with the same
+	// session and number (RFC 6733 §3, the T flag): it is to count once.
+	Repeat bool
 }
 
 // Answer is the credit control answer.
 type Answer struct {
+	// FinalCode is set only for an unambiguous reply to this final report.
+	// Code retains its original meaning for the call handling state machine.
+	FinalCode       uint32
 	Code            uint32
 	GrantedSeconds  uint32
 	ValidityTime    uint32
@@ -86,6 +92,9 @@ func (c *Client) NewSessionID() string { return c.Node.NewSessionID() }
 // CCR sends a Credit-Control-Request.
 func (c *Client) CCR(ctx context.Context, r *Request) (*Answer, error) {
 	m := d.NewRequest(d.CmdCreditControl, d.AppCreditControl)
+	if r.Repeat {
+		m.Flags |= d.FlagRetransmitted
+	}
 	m.Add(d.SessionID.Str(r.SessionID))
 	host, realm := c.Node.Identity()
 	m.Add(d.OriginHost.Str(host), d.OriginRealm.Str(realm), d.DestinationRealm.Str(c.DestRealm))
@@ -162,6 +171,9 @@ func (c *Client) CCR(ctx context.Context, r *Request) (*Answer, error) {
 	}
 	code, _, _ := ans.ResultCodes()
 	out := &Answer{Code: code}
+	if r.Type == Termination {
+		out.FinalCode = finalCode(r, m, ans)
+	}
 	if ms := ans.Find(d.MultipleServicesCreditCtrl); ms != nil {
 		if c := ms.Child(d.ResultCode); c != nil && out.Code == d.ResultSuccess {
 			out.Code = c.Uint32()

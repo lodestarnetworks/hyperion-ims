@@ -30,6 +30,7 @@ import (
 
 // Metrics are the counters the functions update.
 type Metrics struct {
+	VIPConflicts   *metrics.Counter // competing claims seen here, once per observed episode
 	Reg            *metrics.Registry
 	Requests       *metrics.Vec // function, method
 	Replies        *metrics.Vec // function, method, class
@@ -40,6 +41,7 @@ type Metrics struct {
 	Diameter       *metrics.Vec // app, command, result
 	DiameterTime   *metrics.Histogram
 	ISC            *metrics.Vec // result
+	Policy         *metrics.Vec // backend, operation, outcome
 	Rx             *metrics.Vec // command, result
 	Ro             *metrics.Vec // type, result
 	Emergency      *metrics.Vec // result
@@ -50,6 +52,7 @@ type Metrics struct {
 	Responses      *metrics.Vec       // function, method, class
 	CallLegs       *metrics.Vec       // function, leg, event
 	PostDial       *metrics.Histogram // function, leg
+	RelayRejected  *metrics.Vec       // stage, reason
 	Unanchored     *metrics.Vec       // function, reason (MediaLeg.Unanchored)
 }
 
@@ -58,6 +61,7 @@ func NewMetrics() *Metrics {
 	r := metrics.NewRegistry()
 	return &Metrics{
 		Reg:            r,
+		VIPConflicts:   r.Vec("ims_floating_conflicts_total", "Observed competing holder claims for addresses held here").With(),
 		Requests:       r.Vec("ims_sip_requests_total", "SIP requests received by function and method", "function", "method"),
 		Replies:        r.Vec("ims_sip_final_replies_total", "Final responses sent upstream by function, method and class", "function", "method", "class"),
 		Registrations:  r.Vec("ims_registrations_total", "Registration outcomes", "function", "result"),
@@ -67,6 +71,7 @@ func NewMetrics() *Metrics {
 		Diameter:       r.Vec("ims_diameter_requests_total", "Diameter requests sent", "app", "command", "result"),
 		DiameterTime:   r.Histogram("ims_diameter_request_duration_seconds", "Diameter round trip time", "app", "command"),
 		ISC:            r.Vec("ims_isc_total", "Application server routing outcomes", "result"),
+		Policy:         r.Vec("ims_policy_operations_total", "Local policy operation outcomes by selected backend", "backend", "operation", "outcome"),
 		Rx:             r.Vec("ims_rx_total", "Rx requests by command and result", "command", "result"),
 		Ro:             r.Vec("ims_ro_total", "Ro credit control by type and result", "type", "result"),
 		Emergency:      r.Vec("ims_emergency_calls_total", "Emergency calls by outcome (answered, failed, no_route)", "result"),
@@ -78,7 +83,8 @@ func NewMetrics() *Metrics {
 		CallLegs:       r.Vec("ims_call_legs_total", "Call legs by function, leg and what happened (started, ringing, answered, ended after an answer, failed without one)", "function", "leg", "event"),
 		PostDial: r.HistogramOf("ims_call_post_dial_delay_seconds", "INVITE to the first ringing (180 or 183)",
 			[]float64{.25, .5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30}, "function", "leg"),
-		Unanchored: r.Vec("ims_media_unanchored_total", "Call legs whose media went on without the relay because anchoring failed (no_ports, sdp, error)", "function", "reason"),
+		RelayRejected: r.Vec("ims_trunk_relay_rejections_total", "Outbound trunk SDP rejected by mandatory relay policy", "stage", "reason"),
+		Unanchored:    r.Vec("ims_media_unanchored_total", "Call legs whose media went on without the relay because anchoring failed (no_ports, sdp, error)", "function", "reason"),
 	}
 }
 
@@ -133,8 +139,6 @@ type Env struct {
 	Started  time.Time
 	accounts atomic.Pointer[Accounts]
 	secret   atomic.Pointer[[32]byte]
-	// recordingCalls: Call-ID -> the leg recording it.
-	recordingCalls sync.Map
 	// anchorings: the latest anchoring of each anchor's session by call
 	// leg key (AnchorLeg), until its leg's release.
 	anchorMu   sync.Mutex
@@ -193,6 +197,20 @@ func (e *Env) EmergencyCallback(number string) bool {
 	t, ok := e.emergencyAt[number]
 	e.emergencyMu.Unlock()
 	return ok && time.Since(t) <= w
+}
+
+// EmergencyCallbacks reports whether an emergency service may still call back:
+// the callback window of some number is open here.
+func (e *Env) EmergencyCallbacks() bool {
+	w := e.Cfg().Emergency.CallbackWindow.Duration
+	e.emergencyMu.Lock()
+	defer e.emergencyMu.Unlock()
+	for _, t := range e.emergencyAt {
+		if time.Since(t) <= w {
+			return true
+		}
+	}
+	return false
 }
 
 // NewEnv creates the runtime.
@@ -288,16 +306,18 @@ type Release struct {
 // KeepDialog stores the dialog an answered call leg established so the
 // network can end the call later. Call it from OnReply with the 2xx as it
 // arrived; adjust may change how a side is reached. With forking, the
-// first 2xx wins.
-func (e *Env) KeepDialog(key string, r *proxy.Request, b *proxy.Branch, resp *sip.Message, adjust func(d *proxy.Dialog)) {
-	if e.Calls.Value(key, "dialog") != nil {
-		return
+// first 2xx wins, and the others are kept beside it (answers.go). It reports
+// whether this is another one.
+func (e *Env) KeepDialog(key string, r *proxy.Request, b *proxy.Branch, resp *sip.Message, adjust func(d *proxy.Dialog)) (another bool) {
+	if e.Calls.Value(key, "dialog") != nil && !e.AnsweredBefore(key, resp.ToTag()) {
+		return false
 	}
 	d := r.CaptureDialog(b, resp)
 	if adjust != nil {
 		adjust(d)
 	}
 	e.Calls.Update(key, func(c *calls.Call) {
+		another = noteAnswer(c, answer{tag: resp.ToTag(), at: time.Now(), dialog: d})
 		if c.Data["dialog"] != nil {
 			return
 		}
@@ -310,6 +330,7 @@ func (e *Env) KeepDialog(key string, r *proxy.Request, b *proxy.Branch, resp *si
 		}
 		c.Data["dialog"] = d
 	})
+	return another
 }
 
 // Highest CSeq seen in each direction before a call is answered.
@@ -317,6 +338,14 @@ const (
 	cseqToCallee = "cseq_to_callee"
 	cseqToCaller = "cseq_to_caller"
 )
+
+// EarlyCalleeSequence returns the last sequence number forwarded towards
+// the callee before answer, including PRACK and UPDATE. A local BYE after
+// refusing the final answer must follow those requests.
+func (e *Env) EarlyCalleeSequence(key string) uint32 {
+	seq, _ := e.Calls.Value(key, cseqToCallee).(uint32)
+	return seq
+}
 
 // DialogSeen notes a subsequent request (as received and as forwarded) on
 // the call legs it belongs to, so a BYE the network sends later is never
@@ -351,8 +380,20 @@ func (e *Env) DialogSeen(keys []string, in, out *sip.Message) {
 // for the answers and returns each party's final status (0: none yet). ok
 // is false when the leg is not live or was never answered.
 func (e *Env) EndCallFrom(n *proxy.Node, key string, rel Release, wait time.Duration) (caller, callee int, ok bool) {
-	d, _ := e.Calls.Value(key, "dialog").(*proxy.Dialog)
-	if d == nil || !d.Claim() {
+	var owner *calls.Call
+	var d *proxy.Dialog
+	e.Calls.Update(key, func(c *calls.Call) {
+		if current, _ := c.Data["dialog"].(*proxy.Dialog); current != nil && current.Claim() {
+			owner, d = c, current
+		}
+	})
+	return e.EndClaimedCall(n, key, owner, d, rel, wait)
+}
+
+// EndClaimedCall sends the release for an already claimed dialog and ends
+// only the exact owner that supplied it. Never look up the dialog a second time.
+func (e *Env) EndClaimedCall(n *proxy.Node, key string, owner *calls.Call, d *proxy.Dialog, rel Release, wait time.Duration) (caller, callee int, ok bool) {
+	if owner == nil || d == nil {
 		return 0, 0, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait+5*time.Second)
@@ -365,10 +406,10 @@ func (e *Env) EndCallFrom(n *proxy.Node, key string, rel Release, wait time.Dura
 	}()
 	// The BYEs are on their way; release what the leg holds (media, QoS,
 	// CCR-T) without holding them up.
-	e.Calls.End(key, 200, rel.Text, rel.By)
+	_, ended := e.Calls.EndOwned(key, owner, 200, rel.Text, rel.By)
 	r := <-got
-	e.Log.Info("call ended by the network", "call", key, "why", rel.Text, "by", rel.By, "caller_answer", r.caller, "callee_answer", r.callee)
-	return r.caller, r.callee, true
+	e.Log.Info("network release sent", "leg_ended", ended, "call", key, "why", rel.Text, "by", rel.By, "caller_answer", r.caller, "callee_answer", r.callee)
+	return r.caller, r.callee, ended
 }
 
 // ---------------------------------------------------------------- media anchoring
@@ -381,14 +422,14 @@ type MediaLeg struct {
 	reoffer     *media.Reoffer // scoped to a single in-dialog request
 	key, callID string
 	o           MediaOptions
+	why         string // what the leg is recorded for (media.RecordAll and so on)
 
 	mu                   sync.Mutex
 	callerTag, calleeTag string
-	pending              int    // party with an unanswered offer: 0 none, 1 caller, 2 callee
-	recording            string // the recording's file, once started
-	// byCall keeps one recording per call when several legs are anchored
-	// here (Call-ID -> the recording leg).
-	byCall *sync.Map
+	pending              int                  // party with an unanswered offer: 0 none, 1 caller, 2 callee
+	answers              map[string]answerSDP // to the INVITE, by the phone's tag (PassResponse)
+	emergency            bool
+	released             bool // the leg's session is deleted, and is not made again (not for an emergency call)
 	// env counts and logs media that goes on unanchored (Unanchored);
 	// unanchored, shared with the leg's in-dialog copies, makes that once
 	// per call leg.
@@ -418,6 +459,8 @@ func KindOf(kind int, resp *sip.Message) int {
 
 // MediaOptions are a media leg's relay settings.
 type MediaOptions struct {
+	// RequireRelay rejects streams the relay would normally pass through.
+	RequireRelay               bool
 	CallerIface, CalleeIface   string // relay interfaces facing each party
 	Transcode                  bool   // translate for parties with no codec in common
 	CallerCodecs, CalleeCodecs []string
@@ -434,7 +477,8 @@ type MediaOptions struct {
 	// EarlyRingback plays ringback to the caller while the callee's early
 	// media is silent.
 	EarlyRingback bool
-	// Record records the leg's audio (media.recording).
+	// Record records the leg's audio (media.recording): its routing rule or its
+	// account asks for that.
 	Record bool
 	// CallerWebRTC and CalleeWebRTC mark WebRTC parties (browsers): the
 	// relay speaks DTLS-SRTP and ICE-lite with them.
@@ -470,29 +514,99 @@ func (e *Env) Takes(codecs []string) []string {
 // (anchoring).
 func (e *Env) AnchorLeg(kind, key, callID, callerTag string, o MediaOptions) *MediaLeg {
 	a := e.Anchor(kind)
-	if a == nil {
-		return nil
-	}
-	if cfg := e.Cfg(); cfg.Media.Recording.Enabled && cfg.Media.Recording.All {
-		o.Record = true
-	}
 	owner, ok := e.Calls.Get(key)
-	if !ok {
+	if a == nil || !ok {
 		return nil
 	}
+	why := e.recordFor(key, o)
+	o.Record = why != ""
+	return e.anchorLeg(a, owner, &MediaLeg{key: key, callID: callID, callerTag: callerTag, o: o, why: why})
+}
+
+// recordFor is the reason for which a leg is to be recorded ("" it is not).
+func (e *Env) recordFor(key string, o MediaOptions) string {
+	rec := e.Cfg().Media.Recording
+	switch {
+	case o.Record && strings.HasPrefix(key, "accounts|"):
+		return media.RecordAccount
+	case o.Record:
+		return media.RecordRule
+	case rec.Enabled && rec.All:
+		return media.RecordAll
+	}
+	return ""
+}
+
+// ResumeLeg gives an answered leg that this node carries on for another one
+// the relay session that came here with a floating address, as AnchorLeg gave
+// it to the leg at first. The session keeps the settings it was made with: of o
+// only RequireRelay counts, and Record when the session does not say whether it
+// was being recorded (media.Relay.Recorded). It returns nil when the session is
+// not here, or not active.
+func (e *Env) ResumeLeg(key string, o MediaOptions) *MediaLeg {
+	r, _ := e.Anchor("builtin").(*media.Relay)
+	owner, ok := e.Calls.Get(key)
+	if r == nil || !ok {
+		return nil
+	}
+	return e.resumeLeg(r, key, owner, o, false)
+}
+
+// ResumeLegOwned continues a carrier takeover for the originally installed
+// call. The key alone may now belong to another answered call.
+func (e *Env) ResumeLegOwned(key string, owner *calls.Call, o MediaOptions) *MediaLeg {
+	r, _ := e.Anchor("builtin").(*media.Relay)
+	if r == nil || owner == nil {
+		return nil
+	}
+	return e.resumeLeg(r, key, owner, o, true)
+}
+
+func (e *Env) resumeLeg(r *media.Relay, key string, owner *calls.Call, o MediaOptions, takeover bool) *MediaLeg {
+	var c calls.Call
+	e.Calls.Update(key, func(live *calls.Call) {
+		if live == owner && (!takeover || live.Guest == "" && live.Data["media"] == nil) {
+			c = live.Bare()
+		}
+	})
+	if c.Media != r.Name() || c.Answered.IsZero() {
+		return nil
+	}
+	at, ok := r.ActiveToken(key)
+	if !ok || at.CallID != c.CallID {
+		return nil
+	}
+	why := "" // the session knows
+	if on, known := r.Recorded(key); known {
+		o.Record = on
+	} else {
+		why = e.recordFor(key, o)
+		o.Record = why != ""
+	}
+	ml := e.anchorLeg(r, owner, &MediaLeg{key: key, callID: c.CallID, callerTag: c.FromTag, calleeTag: c.ToTag, o: o, why: why})
+	if ml != nil && o.Record {
+		_ = r.RecordActive(at, why)
+	}
+	return ml
+}
+
+// anchorLeg ties the session of a live leg (owner) on an anchor to it, for a
+// MediaLeg that names the leg, its parties and its settings.
+func (e *Env) anchorLeg(a media.Anchor, owner *calls.Call, ml *MediaLeg) *MediaLeg {
+	key := ml.key
 	h := e.anchoringOf(a, key, owner)
 	if h == nil {
 		return nil
 	}
-	ml := &MediaLeg{anchor: a, key: key, callID: callID, callerTag: callerTag, o: o, byCall: &e.recordingCalls, env: e, unanchored: new(atomic.Bool)}
+	ml.anchor, ml.env, ml.unanchored = a, e, new(atomic.Bool)
 	release := func(c *calls.Call) {
-		e.recordingCalls.CompareAndDelete(callID, ml)
-		if st, err := e.releaseAnchoring(h); err == nil && c != nil && st.FromCaller.Packets+st.FromCallee.Packets > 0 {
+		ml.over()
+		if st, err := e.releaseAnchoring(h); err == nil && c != nil && c.Media != "" && st.Any() {
 			c.MediaStats = &st
 		}
 	}
 	if !e.Calls.AttachResource(key, owner, func(c *calls.Call) {
-		c.Media = a.Name()
+		c.Media, ml.emergency = a.Name(), c.Emergency
 		c.Data["media"] = ml
 	}, release) {
 		release(nil)
@@ -518,15 +632,53 @@ type anchoring struct {
 	once   sync.Once
 	stats  media.Stats
 	err    error
+
+	// A remote hang-up can retire the copy before the local leg ends.
+	// Until releasing is set, endMu protects that handoff into stats.
+	endMu     sync.Mutex
+	releasing bool
+}
+
+// EndServingStandby releases a serving leg's copy when the remote relay
+// announces its end. The local dialog may already be leaving the call table.
+// Save the result on the exact anchoring whose cleanup writes its record.
+// A pure standby has no local anchor. A miss must leave live media alone.
+func (e *Env) EndServingStandby(r *media.Relay, key string) (media.Stats, bool) {
+	e.anchorMu.Lock()
+	h := e.anchorings[r.Name()+"|"+key]
+	e.anchorMu.Unlock()
+	if h == nil || h.anchor != r {
+		return r.EndStandby(key)
+	}
+	<-h.ready
+	h.endMu.Lock()
+	defer h.endMu.Unlock()
+	if h.releasing {
+		return media.Stats{}, false // normal cleanup owns the session now
+	}
+	st, ended := r.EndStandby(key)
+	if ended && st.Any() {
+		h.stats = st
+	}
+	return st, ended
 }
 
 // release deletes the anchoring's session, once; later calls return what
 // the first got.
 func (h *anchoring) release() (media.Stats, error) {
 	h.once.Do(func() {
+		h.endMu.Lock()
+		h.releasing = true
+		h.endMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		h.stats, h.err = h.anchor.Delete(ctx, h.key)
+		st, err := h.anchor.Delete(ctx, h.key)
+		// A session that returned to this leg can have a newer result.
+		// An empty delete must not discard the retired copy's recording.
+		if st.Any() || !h.stats.Any() {
+			h.stats = st
+		}
+		h.err = err
 	})
 	return h.stats, h.err
 }
@@ -563,6 +715,21 @@ func (e *Env) anchoringOf(a media.Anchor, key string, owner *calls.Call) *anchor
 	return h
 }
 
+// LeaveLeg has this node forget the relay session of a leg (owner) that goes
+// on at another node together with it: a leg of that key that comes back later
+// must not release it as its predecessor's (anchoringOf).
+func (e *Env) LeaveLeg(key string, owner *calls.Call) {
+	if ml, _ := owner.Data["media"].(*MediaLeg); ml != nil {
+		ml.over()
+	}
+	id := owner.Media + "|" + key
+	e.anchorMu.Lock()
+	defer e.anchorMu.Unlock()
+	if h := e.anchorings[id]; h != nil && h.owner == owner {
+		delete(e.anchorings, id)
+	}
+}
+
 // releaseAnchoring releases an anchoring's session (once) and forgets it.
 func (e *Env) releaseAnchoring(h *anchoring) (media.Stats, error) {
 	st, err := h.release()
@@ -573,6 +740,28 @@ func (e *Env) releaseAnchoring(h *anchoring) (media.Stats, error) {
 	}
 	e.anchorMu.Unlock()
 	return st, err
+}
+
+// ReleaseMedia ends the anchoring of a live leg whose audio goes another way from
+// now on. The leg goes on without it, and can be anchored again.
+func (e *Env) ReleaseMedia(key string) {
+	ml := e.MediaLegOf(key)
+	if ml == nil {
+		return
+	}
+	e.Calls.Update(key, func(c *calls.Call) {
+		if c.Data["media"] == any(ml) {
+			delete(c.Data, "media")
+			c.Media = ""
+		}
+	})
+	ml.over()
+	e.anchorMu.Lock()
+	h := e.anchorings[ml.anchor.Name()+"|"+key]
+	e.anchorMu.Unlock()
+	if h != nil {
+		_, _ = e.releaseAnchoring(h)
+	}
 }
 
 // MediaLegOf returns the media anchoring of a live call leg, or nil.
@@ -664,10 +853,13 @@ func (ml *MediaLeg) PassFrom(ctx context.Context, kind int, fromCaller bool, tag
 	out, err := func() ([]byte, error) {
 		ml.mu.Lock()
 		defer ml.mu.Unlock()
+		if ml.released {
+			return nil, errReleased
+		}
 		if tag != "" {
 			if fromCaller {
 				ml.callerTag = tag
-			} else if ml.calleeTag == "" {
+			} else if !ml.o.RequireRelay && ml.calleeTag == "" {
 				ml.calleeTag = tag
 			}
 		}
@@ -677,12 +869,26 @@ func (ml *MediaLeg) PassFrom(ctx context.Context, kind int, fromCaller bool, tag
 		}
 		offer := kind == SDPOffer || kind == SDPAuto && ml.pending != other
 		o = ml.o
+		var offered *sdp.Session
+		if o.RequireRelay {
+			var err error
+			offered, err = media.ValidateRelaySDP(body)
+			if err != nil {
+				return nil, err
+			}
+		}
 		d := media.SDP{Reoffer: ml.reoffer, Key: ml.key, CallID: ml.callID, FromCaller: fromCaller, CallerTag: ml.callerTag, CalleeTag: ml.calleeTag,
 			CallerIface: o.CallerIface, CalleeIface: o.CalleeIface, Transcode: o.Transcode, CallerCodecs: o.CallerCodecs, CalleeCodecs: o.CalleeCodecs,
 			CallerTakes: o.CallerTakes, CalleeTakes: o.CalleeTakes,
 			CallerSRTP: o.CallerSRTP, CalleeSRTP: o.CalleeSRTP, CallerHold: o.CallerHold, CalleeHold: o.CalleeHold,
-			EarlyRingback: o.EarlyRingback, Provisional: provisional, Body: body, CallerWebRTC: o.CallerWebRTC, CalleeWebRTC: o.CalleeWebRTC,
+			EarlyRingback: o.EarlyRingback, Record: o.Record, Why: ml.why, Provisional: provisional, Body: body, CallerWebRTC: o.CallerWebRTC, CalleeWebRTC: o.CalleeWebRTC,
 			Signal: signal}
+		// A carrier can fork one INVITE across several To-tags. Address
+		// this negotiation to its sender, but never let a failed early
+		// or late answer overwrite the last successful dialog.
+		if o.RequireRelay && !fromCaller && tag != "" {
+			d.CalleeTag = tag
+		}
 		var out []byte
 		var err error
 		if offer {
@@ -690,8 +896,15 @@ func (ml *MediaLeg) PassFrom(ctx context.Context, kind int, fromCaller bool, tag
 		} else {
 			out, err = ml.anchor.Answer(ctx, d)
 		}
+		// An external relay can report success without returning usable SDP.
+		if _, builtin := ml.anchor.(*media.Relay); !builtin && err == nil && o.RequireRelay {
+			if !media.RelayRewrote(offered, out) {
+				return nil, errors.New("media relay returned unusable SDP")
+			}
+		}
 		// The next request still uses the previous negotiation if this offer was refused.
 		if err == nil {
+			ml.calleeTag = d.CalleeTag
 			if offer {
 				ml.pending = me
 			} else if ml.reoffer == nil || !provisional {
@@ -701,10 +914,10 @@ func (ml *MediaLeg) PassFrom(ctx context.Context, kind int, fromCaller bool, tag
 		return out, err
 	}()
 	if err != nil {
+		if o.RequireRelay {
+			return nil, err
+		}
 		return body, err
-	}
-	if o.Record {
-		_, _ = ml.Record()
 	}
 	return out, nil
 }
@@ -763,35 +976,17 @@ func (ml *MediaLeg) Unanchored(err error) {
 	}
 }
 
-// Record starts recording the leg's audio (once); it returns the file. A
-// call anchored here on several legs is recorded once.
+// Record records the leg's audio for an operator, who gets the file or what was
+// in the way of it. A call that is anchored here on several legs is recorded once,
+// and asking again changes nothing (media.Relay.StartRecording).
 func (ml *MediaLeg) Record() (string, error) {
-	if ml.byCall != nil {
-		if other, loaded := ml.byCall.LoadOrStore(ml.callID, ml); loaded && other.(*MediaLeg) != ml {
-			return other.(*MediaLeg).Record()
-		}
-	}
-	ml.mu.Lock()
-	if ml.recording != "" {
-		p := ml.recording
-		ml.mu.Unlock()
-		return p, nil
-	}
-	ml.mu.Unlock()
 	rec, ok := ml.anchor.(interface {
 		StartRecording(key string) (string, error)
 	})
 	if !ok {
 		return "", errors.New("this call's media anchor cannot record")
 	}
-	p, err := rec.StartRecording(ml.key)
-	if err != nil {
-		return "", err
-	}
-	ml.mu.Lock()
-	ml.recording = p
-	ml.mu.Unlock()
-	return p, nil
+	return rec.StartRecording(ml.key)
 }
 
 // SecureOffer turns an offer passed to a party into an SDES (SRTP) offer,
@@ -803,6 +998,14 @@ func (ml *MediaLeg) SecureOffer(toCaller bool, body []byte) ([]byte, error) {
 		return s.SecureOffer(ml.key, toCaller, body)
 	}
 	return body, nil
+}
+
+// Here reports whether the leg's audio goes through an anchor of this node. That
+// of a session on a floating address goes to the node that holds the address, and
+// what this one has of it is a copy.
+func (ml *MediaLeg) Here() bool {
+	r, ok := ml.anchor.(*media.Relay)
+	return !ok || r.Carries(ml.key)
 }
 
 // Answered tells the anchor the call was answered (ringback for silent
@@ -903,6 +1106,11 @@ func (e *Env) AccountURI(number string) string {
 // HdrAccount carries an account identity between this node's functions,
 // signed so nothing outside the process can assert it.
 const HdrAccount = "X-Hyperion-Account"
+
+// ParamFork is set by the TAS on the S-CSCF's own route entry in a request that
+// goes back there as one of several: the TAS sends the call to more than one
+// number. Each of these calls has a leg of its own at the S-CSCF.
+const ParamFork = "sfork"
 
 // SignAccount returns the header value asserting number for a request.
 func (e *Env) SignAccount(number, callID string) string {

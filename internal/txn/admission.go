@@ -34,6 +34,11 @@ type Limits struct {
 	PerSourceHandlers, PerSourceServer int64
 	IPv6Prefix                         int
 	Exempt                             []netip.Prefix
+	RetryAfterMaxSeconds               int
+	// EdgeReserve confirms a protected registration refresh or a known
+	// dialog release. Only called on exhausted incoming budgets. Must be
+	// nonblocking, safe under contention and independent of wire priority.
+	EdgeReserve func(*sip.Message) bool
 }
 
 var ErrCapacity = errors.New("transaction capacity exhausted")
@@ -44,6 +49,8 @@ const (
 	local
 	dialog
 	emergency
+	renewal
+	teardown
 	classes
 )
 
@@ -96,7 +103,20 @@ func (l *Layer) SetLimits(v Limits) {
 		v.IPv6Prefix = 64
 	}
 	v.Exempt = append([]netip.Prefix(nil), v.Exempt...)
+	v.RetryAfterMaxSeconds = min(max(v.RetryAfterMaxSeconds, 0), 300)
 	l.gate.limits.Store(&v)
+}
+
+// Keep the same advice for retransmissions without retaining a rejected
+// transaction. Use a separate seed from the transaction table's shards.
+var retrySeed = maphash.MakeSeed()
+
+func (a *Limits) retryAfter(m *sip.Message, key string) int {
+	n := a.RetryAfterMaxSeconds
+	if n <= 0 || m.Recv == nil || a.reserve(m, m.Recv.Loopback) != ordinary {
+		return 0
+	}
+	return 1 + int(maphash.String(retrySeed, key)%uint64(n))
 }
 
 // sender returns what a request's sender is counted as, and false when it
@@ -162,7 +182,9 @@ func capacity(limit int64, class int) int64 {
 	switch class {
 	case local, dialog:
 		return (limit + 7) / 8
-	case emergency:
+	case renewal:
+		return (limit + 15) / 16
+	case emergency, teardown:
 		return (limit + 31) / 32
 	}
 	return limit
@@ -188,7 +210,7 @@ func (b *bucket) release() {
 }
 
 func (b *budget) acquire(a *Limits, size int64, m *sip.Message, loop bool) *bucket {
-	if class := b.take(a, size, m, loop); class >= 0 {
+	if class := b.take(a, size, m, loop, false); class >= 0 {
 		return &b.live[class]
 	}
 	return nil
@@ -196,13 +218,26 @@ func (b *budget) acquire(a *Limits, size int64, m *sip.Message, loop bool) *buck
 
 // take takes a slot for a request and returns its class, or -1 when the
 // budget and the request's reserve are both used up.
-func (b *budget) take(a *Limits, size int64, m *sip.Message, loop bool) int {
+func (b *budget) take(a *Limits, size int64, m *sip.Message, loop, incoming bool) int {
 	if b.live[ordinary].try(size) {
 		return ordinary
 	}
 	class := a.reserve(m, loop)
 	if class != ordinary && b.live[class].try(capacity(size, class)) {
 		return class
+	}
+	// A handset release may use this last reserve only after the ordinary
+	// and dialog budgets are both busy. Neither class changes peer advice,
+	// client-side limits, or the treatment of co-located work.
+	if incoming && !loop && m.Recv != nil && a.EdgeReserve != nil &&
+		(m.Method == sip.MethodRegister || m.Method == sip.MethodBye) && a.EdgeReserve(m) {
+		class = renewal
+		if m.Method == sip.MethodBye {
+			class = teardown
+		}
+		if b.live[class].try(capacity(size, class)) {
+			return class
+		}
 	}
 	b.refused[class].Add(1)
 	return -1
@@ -211,16 +246,13 @@ func (b *budget) take(a *Limits, size int64, m *sip.Message, loop bool) int {
 // acquireShare is acquire for a request whose sender may hold at most per
 // slots of the budget (any number when per is negative).
 func (b *budget) acquireShare(a *Limits, size, per int64, m *sip.Message, loop bool) *bucket {
-	if per < 0 {
-		return b.acquire(a, size, m, loop)
-	}
-	key, counted := a.sender(m)
-	if !counted {
-		return b.acquire(a, size, m, loop)
-	}
-	class := b.take(a, size, m, loop)
+	class := b.take(a, size, m, loop, true)
 	if class < 0 {
 		return nil
+	}
+	key, counted := a.sender(m)
+	if !counted || per < 0 {
+		return &b.live[class]
 	}
 	src := b.senders.take(key, class, per)
 	if src == nil {
@@ -311,12 +343,30 @@ type Usage struct {
 	Refused         uint64
 }
 
+// Handling reports work admitted to the SIP handlers, including queued
+// work. Completed transactions retained for retransmissions do not count.
+func (l *Layer) Handling() bool {
+	for i := range l.gate.handlers.live {
+		if l.gate.handlers.live[i].used.Load() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *Layer) Usage() []Usage {
 	a := l.gate.limits.Load()
 	out := make([]Usage, 0, 3*classes+2)
 	add := func(k string, b *budget, limit int64) {
-		for i, name := range [...]string{"ordinary", "local", "dialog", "emergency"} {
-			out = append(out, Usage{k, name, b.live[i].used.Load(), capacity(limit, i), b.refused[i].Load()})
+		for i, name := range [...]string{"ordinary", "local", "dialog", "emergency", "renewal", "teardown"} {
+			u := Usage{k, name, b.live[i].used.Load(), capacity(limit, i), b.refused[i].Load()}
+			if i >= renewal && (a.EdgeReserve == nil || b == &l.gate.client) {
+				if u.Used == 0 && u.Refused == 0 {
+					continue
+				}
+				u.Max = 0 // drained on disable, keep any outstanding counts
+			}
+			out = append(out, u)
 		}
 	}
 	add("handlers", &l.gate.handlers, a.Handlers)
@@ -348,6 +398,18 @@ func (l *Layer) acceptServer(key string, m *sip.Message) (*ServerTx, bool) {
 				return nil
 			}
 		}
+		// getOrPut runs this only on first receipt. Count before checking
+		// the gate, so a concurrent drain always sees admitted setups.
+		if m.Method == sip.MethodInvite {
+			l.invites.Add(1)
+			if l.draining.Load() && a.reserve(m, loop) == ordinary && (l.StillTakes == nil || m.Recv == nil || !l.StillTakes(m)) {
+				l.invites.Add(-1)
+				l.drainRefused.Add(1)
+				work.release()
+				slot.release()
+				return nil
+			}
+		}
 		st := l.newServerTx(key, m)
 		st.slot, st.work = slot, work
 		return st
@@ -355,6 +417,23 @@ func (l *Layer) acceptServer(key string, m *sip.Message) (*ServerTx, bool) {
 }
 func (ct *ClientTx) remove() {
 	if ct.l.cli.del(ct.key, ct) {
+		if ct.invite {
+			ct.l.invites.Add(-1)
+		}
 		ct.slot.release()
 	}
+}
+
+// SetCallDrain blocks fresh ordinary INVITEs on the wire. Requests
+// already forwarded internally and existing transactions can finish, and
+// what no other node can take yet gets in (StillTakes).
+// Kept separate from admission limits so reloads never end a drain.
+func (l *Layer) SetCallDrain(on bool) { l.draining.Store(on) }
+
+func (l *Layer) CallDraining() bool { return l.draining.Load() }
+
+// InviteActivity includes client and server transactions until their
+// retransmission windows expire. Refusals count request attempts.
+func (l *Layer) InviteActivity() (retained int64, refused uint64) {
+	return l.invites.Load(), l.drainRefused.Load()
 }

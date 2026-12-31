@@ -7,6 +7,7 @@ import (
 	"hash/maphash"
 	"log/slog"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,7 +44,7 @@ func DefaultTimers() Timers {
 // RequestHandler receives new server transactions and stateless requests.
 type RequestHandler interface {
 	// HandleRequest is called on a new goroutine for each new server
-	// transaction.
+	// transaction, after the ACKs that its sender sent before it (ackOrder).
 	HandleRequest(st *ServerTx)
 	// HandleAck is called (on a new goroutine) for an ACK that matches no
 	// server transaction: the end-to-end ACK of a 2xx.
@@ -56,6 +57,15 @@ type Stats struct {
 	// DatagramAnswers are responses taken although they came as datagrams
 	// to requests sent over a connection (ClientTx.answers).
 	DatagramAnswers stripe.Counter
+	// ConnResent are requests sent again because the connection they went
+	// on closed before anything came back, and ConnLost those given up for
+	// the same reason (ClientTx.connLost).
+	ConnResent, ConnLost stripe.Counter
+	// PeerGone are requests ended because their next hop had failed.
+	PeerGone stripe.Counter
+	// ACKYields counts scheduling opportunities granted during bursts of
+	// local acknowledgements. An expired wait alone cannot prove an overtake.
+	ACKYields, ACKWaitExpired stripe.Counter
 }
 
 // wait returns the linger time replacing an RFC 3261 64*T1 wait.
@@ -68,17 +78,32 @@ func (t Timers) wait() time.Duration {
 
 // Layer owns all transactions.
 type Layer struct {
-	TM     *transport.Manager
-	Log    *slog.Logger
-	Stats  Stats
-	timers atomic.Pointer[Timers]
-	gate   admission
+	gone         atomic.Pointer[map[netip.AddrPort]bool] // SetGone
+	TM           *transport.Manager
+	Log          *slog.Logger
+	Stats        Stats
+	timers       atomic.Pointer[Timers]
+	gate         admission
+	draining     atomic.Bool
+	noCallsMu    sync.Mutex
+	noCalls      atomic.Pointer[map[netip.Addr]bool] // TakeNoCalls
+	drainRefused atomic.Uint64
+	invites      atomic.Int64
 
-	srv shards[*ServerTx]
-	cli shards[*ClientTx]
+	srv  shards[*ServerTx]
+	cli  shards[*ClientTx]
+	acks ackOrder
+
+	// Peer, when set, reports whether an address is where another live node of
+	// the cluster takes SIP.
+	Peer func(at netip.AddrPort) bool
 
 	// ServerHeader is added to locally generated responses when set.
 	ServerHeader atomic.Pointer[string]
+
+	// StillTakes, when set, reports whether a new call from the network is let in
+	// during a drain, as no other node can take it yet.
+	StillTakes func(m *sip.Message) bool
 
 	// datagramPeers are the addresses whose datagram answers have been
 	// logged: the first from each is.
@@ -129,6 +154,11 @@ func (l *Layer) SetTimers(t Timers) {
 
 // Timers returns the current timer values.
 func (l *Layer) Timers() Timers { return *l.timers.Load() }
+
+// OtherTrying is how long a request other than INVITE has been without an
+// answer when it gets a 100: when a client's retransmissions have slowed down
+// to one every T2 (RFC 4320 §4.1).
+func (t Timers) OtherTrying() time.Duration { return 7 * t.T1 }
 
 // Counts returns the number of live server and client transactions.
 func (l *Layer) Counts() (int, int) { return l.srv.count(), l.cli.count() }
@@ -248,7 +278,7 @@ func (l *Layer) Receive(h RequestHandler, m *sip.Message) {
 			l.Log.Debug("invalid request dropped", "err", err, "src", m.Recv.Src.String())
 		}
 		if m.Method != sip.MethodAck && m.Get(sip.HdrVia) != "" {
-			l.respondStateless(m, 400, "Bad Request ("+err.Error()+")")
+			l.respondStateless(m, 400, "Bad Request ("+err.Error()+")", 0)
 		}
 		return
 	}
@@ -259,7 +289,14 @@ func (l *Layer) Receive(h RequestHandler, m *sip.Message) {
 			l.Stats.Absorbed.Add(1)
 			return
 		}
-		gopool.Default.Go(func() { h.HandleAck(m) })
+		local := m.Recv != nil && m.Recv.Loopback
+		l.DispatchAck(m, func() { h.HandleAck(m) })
+		// A co-located sender can fill the run queues before handlers get
+		// CPU time. Yield only during a burst, never wait for another call.
+		if local && l.acks.congested() {
+			l.Stats.ACKYields.Add(1)
+			runtime.Gosched()
+		}
 		return
 	case sip.MethodCancel:
 		l.receiveCancel(h, m)
@@ -269,26 +306,56 @@ func (l *Layer) Receive(h RequestHandler, m *sip.Message) {
 	if key == "" {
 		return
 	}
+	if l.leftToOthers(key, m) {
+		return
+	}
 	st, created := l.acceptServer(key, m)
 	if st == nil {
-		l.respondStateless(m, 503, "Service Unavailable")
+		l.respondStateless(m, 503, "Service Unavailable", l.gate.limits.Load().retryAfter(m, key))
 		return
 	}
 	if !created {
 		l.Stats.RxRetransmissions.Add(1)
-		st.retransmission()
+		st.retransmission(m)
 		return
 	}
 	l.Stats.ServerCreated.Add(1)
-	if st.invite {
-		// Even a reliable hop needs to distinguish a slow downstream
-		// request from an unresponsive proxy (RFC 3261 §17.2.1).
-		// The timer callback reads and clears trying under the transaction lock.
-		st.mu.Lock()
-		st.trying = after(200*time.Millisecond, st.autoTrying)
-		st.mu.Unlock()
+	// Even a reliable hop needs to distinguish a slow downstream request
+	// from an unresponsive proxy (RFC 3261 §17.2.1). For other requests than
+	// INVITE a 100 may not come before it can no longer hold up the final
+	// answer, and must come then (RFC 4320 §4.1).
+	trying := 200 * time.Millisecond
+	if !st.invite {
+		trying = l.Timers().OtherTrying()
 	}
-	gopool.Default.Go(func() { defer st.work.release(); l.handle(h, st) })
+	// The timer callback reads and clears trying under the transaction lock.
+	st.mu.Lock()
+	st.trying = after(trying, st.autoTrying)
+	st.mu.Unlock()
+	acks := l.acks.before(m)
+	gopool.Default.Go(func() {
+		if acks != nil {
+			deadline := time.Now().Add(ackWait)
+			if handle := l.acks.take(acks); handle != nil {
+				// Already scheduled, but no worker has started this ACK. Give it
+				// this worker. The waiting transaction keeps its original deadline
+				// and can proceed independently, even if the handler blocks.
+				gopool.Default.Go(func() { l.afterACKs(acks, deadline, h, st) })
+				handle()
+				return
+			}
+			l.afterACKs(acks, deadline, h, st)
+			return
+		}
+		defer st.work.release()
+		l.handle(h, st)
+	})
+}
+
+func (l *Layer) afterACKs(a *acksOf, deadline time.Time, h RequestHandler, st *ServerTx) {
+	defer st.work.release()
+	l.awaitACKs(a.over, time.Until(deadline))
+	l.handle(h, st)
 }
 
 // handle runs the transaction user for a new request. Should it panic, the
@@ -341,7 +408,7 @@ func (l *Layer) receiveCancel(h RequestHandler, m *sip.Message) {
 		// must release its existing INVITE. No new transaction is retained.
 		inv, ok := l.srv.get(serverKey(m, sip.MethodInvite))
 		if !ok {
-			l.respondStateless(m, 481, "")
+			l.respondStateless(m, 481, "", 0)
 			return
 		}
 		if target, sock := ResponseTarget(m); sock != nil {
@@ -351,7 +418,7 @@ func (l *Layer) receiveCancel(h RequestHandler, m *sip.Message) {
 		return
 	}
 	if !created {
-		cst.retransmission()
+		cst.retransmission(m)
 		return
 	}
 	inv, ok := l.srv.get(serverKey(m, sip.MethodInvite))
@@ -364,9 +431,12 @@ func (l *Layer) receiveCancel(h RequestHandler, m *sip.Message) {
 }
 
 // respondStateless answers a request without creating a transaction.
-func (l *Layer) respondStateless(req *sip.Message, code int, reason string) {
+func (l *Layer) respondStateless(req *sip.Message, code int, reason string, retryAfter int) {
 	fixVia(req)
 	resp := sip.NewResponse(req, code, reason, sip.NewTag())
+	if retryAfter > 0 {
+		resp.Add(sip.HdrRetryAfter, strconv.Itoa(retryAfter))
+	}
 	t, sock := ResponseTarget(req)
 	if sock == nil {
 		return

@@ -229,7 +229,7 @@ func TestOldHelloFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.st.setIfNewer(Item{NS: "reg", Key: "phone", Node: "first", Rev: 1})
-	conn, err := (&tlsDialer{timeout: time.Second * 5}).dial(a.Addr(), old.clientTLS())
+	conn, err := (&tlsDialer{timeout: time.Second * 5}).dial(t.Context(), a.Addr(), old.clientTLS())
 	if err != nil {
 		t.Fatal(err)
 	}

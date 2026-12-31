@@ -19,6 +19,7 @@ type contactPlan struct {
 	deadline  time.Time
 	stopped   bool
 	multiple  bool
+	entry     string // what this node's Record-Route entry says of the leg
 }
 
 // RFC 5393 §5.3.3. Enforce a single positive decimal field and cap before
@@ -155,7 +156,7 @@ func (p *contactPlan) start(r *proxy.Request) int {
 		}
 		sent := false
 		for i, c := range group {
-			t := proxy.Target{URI: c.URI, RecordRoute: true, RRParams: ";term", Routes: p.routes(r.Node.E, c.Path)}
+			t := proxy.Target{URI: c.URI, RecordRoute: true, RRParams: p.entry, Routes: p.routes(r.Node.E, c.Path)}
 			if p.breadth > 0 {
 				if !allowed() {
 					break

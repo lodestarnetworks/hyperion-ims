@@ -132,6 +132,9 @@ func TestCDRBoundedAndIndependent(t *testing.T) {
 		t.Fatal("disk blocked signaling")
 	}
 	s := tb.Stats()
+	if live, answered, pending, degraded := tb.DrainCounts(); live != 1 || answered != 1 || pending != 3 || !degraded {
+		t.Fatal("maintenance did not see congested writer")
+	}
 	if s.Pending != 3 || s.Capacity != 3 || s.Dropped != 1 || !s.Degraded || len(tb.Recent(10, "")) != 4 {
 		t.Fatal(s)
 	}
@@ -154,11 +157,17 @@ func TestCDRStorageRecovery(t *testing.T) {
 	}
 	tb := NewTable(5, dir)
 	defer tb.Close()
+	var written atomic.Int32
+	tb.OnWritten = func(c Call) {
+		if c.State == "ended" {
+			written.Add(1)
+		}
+	}
 	record(tb, "a")
 	record(tb, "b")
 	tb.Flush()
-	if s := tb.Stats(); s.Pending != 2 || s.Errors == 0 || !s.Degraded || s.Dropped != 0 {
-		t.Fatal(s)
+	if s := tb.Stats(); s.Pending != 2 || s.Errors == 0 || !s.Degraded || s.Dropped != 0 || written.Load() != 0 {
+		t.Fatal(s, written.Load())
 	}
 	if err := os.Rename(dir, dir+".old"); err != nil {
 		t.Fatal(err)
@@ -170,6 +179,17 @@ func TestCDRStorageRecovery(t *testing.T) {
 	tb.Flush()
 	if s := tb.Stats(); s.Pending != 0 || s.Written != 2 || s.Degraded {
 		t.Fatal(s)
+	}
+	for written.Load() != 2 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := written.Load(); n != 2 {
+		t.Errorf("told of %d records on the disk", n)
+	}
+	nowhere := NewTable(5, "") // nothing to wait for
+	nowhere.OnWritten = tb.OnWritten
+	if record(nowhere, "c"); written.Load() != 3 {
+		t.Error("not told that a call is over whose record is kept nowhere")
 	}
 	tb.Close()
 	recovered := NewTable(5, dir)
@@ -310,6 +330,9 @@ func TestCDRCloseWaitsForAdmittedCleanup(t *testing.T) {
 	tb.OnCleanup("cleanup", func(c *Call) { close(entered); <-release; c.MediaStats = &media.Stats{Recording: "done"} })
 	go tb.End("cleanup", 200, "", "")
 	<-entered
+	if live, answered, pending, degraded := tb.DrainCounts(); live != 0 || answered != 0 || pending != 1 || degraded {
+		t.Error("cleanup in progress went missing")
+	}
 	closed := make(chan struct{})
 	go func() { tb.Close(); close(closed) }()
 	select {

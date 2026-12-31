@@ -43,6 +43,24 @@ func (a *App) applyTransport(cfg *config.Config) {
 		a.Env.M.Reg.Gauge("ims_transaction_datagram_answers",
 			"Responses taken since start although they came as datagrams to requests sent over a connection, from the address the request went to",
 			func() float64 { return float64(st.DatagramAnswers.Load()) })
+		a.Env.M.Reg.Gauge("ims_transaction_ack_pending",
+			"End-to-end SIP acknowledgements queued or running in this process",
+			func() float64 { return float64(a.TL.PendingACKs()) })
+		a.Env.M.Reg.Gauge("ims_transaction_ack_yields",
+			"Times an in-process sender yielded CPU to pending SIP acknowledgements since startup",
+			func() float64 { return float64(st.ACKYields.Load()) })
+		a.Env.M.Reg.Gauge("ims_transaction_ack_wait_expired",
+			"Waits since startup that reached the 500 ms limit with a SIP acknowledgement still outstanding",
+			func() float64 { return float64(st.ACKWaitExpired.Load()) })
+		a.Env.M.Reg.Gauge("ims_transaction_connection_resent",
+			"Requests sent again since start on a new connection, as the one they went on closed before anything came back",
+			func() float64 { return float64(st.ConnResent.Load()) })
+		a.Env.M.Reg.Gauge("ims_transaction_connection_lost",
+			"Requests given up since start because their connection closed before anything came back and they could not be sent again",
+			func() float64 { return float64(st.ConnLost.Load()) })
+		a.Env.M.Reg.Gauge("ims_transaction_peer_gone",
+			"Requests ended since start because the cluster node they were sent to had failed",
+			func() float64 { return float64(st.PeerGone.Load()) })
 	})
 }
 

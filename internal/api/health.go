@@ -392,6 +392,10 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unhealthy: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	if s.App.TL.CallDraining() {
+		http.Error(w, "draining ordinary calls", http.StatusServiceUnavailable)
+		return
+	}
 	lines := []string{"ready"}
 	q := r.URL.Query()
 	if diameter, verbose := q.Get("diameter") == "1", q.Get("verbose") == "1"; diameter || verbose {

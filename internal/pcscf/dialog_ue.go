@@ -3,7 +3,9 @@ package pcscf
 import (
 	"net/netip"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
 )
 
 type handsetRegistration struct {
@@ -16,6 +18,9 @@ type handsetDialog struct {
 	fromTag      string
 	registration handsetRegistration
 }
+
+// dataPhone, with the callee's tag behind it, keeps the handsetDialog of a leg.
+const dataPhone = "ue_dialog/"
 
 func (p *PCSCF) dialogRegistration(u *UE) handsetRegistration {
 	if u == nil {
@@ -58,12 +63,33 @@ func (p *PCSCF) resolveRegistration(reg handsetRegistration, uri string) *UE {
 	return copyUE(latest)
 }
 
+// reachPhone has requests to the phone's side of a dialog go to its registered
+// address or protected port, looked up when they are sent.
+func (p *PCSCF) reachPhone(d *proxy.Dialog, caller bool, reg handsetRegistration) {
+	side := &d.Callee
+	if caller {
+		side = &d.Caller
+	}
+	if len(side.Routes) != 0 {
+		return
+	}
+	contact := side.Target
+	side.Resolve = func() (transport.Target, *transport.Listener, bool) {
+		cur := p.resolveRegistration(reg, contact)
+		if cur == nil {
+			return transport.Target{}, nil, false
+		}
+		dst, sock := p.ueTarget(cur)
+		return dst, sock, true
+	}
+}
+
 func (p *PCSCF) dialogUE(key string, m *sip.Message, uri string) *UE {
 	caller, callee := m.FromTag(), m.ToTag()
 	if legOf(key) == "orig" {
 		caller, callee = callee, caller
 	}
-	if d, ok := p.Calls.Value(key, "ue_dialog/"+callee).(handsetDialog); ok {
+	if d, ok := p.Calls.Value(key, dataPhone+callee).(handsetDialog); ok {
 		if caller != d.fromTag {
 			return nil
 		}

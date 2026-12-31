@@ -11,6 +11,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/timerwheel"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
 )
 
@@ -98,11 +99,27 @@ type dialogSet struct {
 	mu      sync.Mutex
 	caller  party
 	callees map[string]party
+	shown   string    // the caller's From as the phone called is shown it, if that is another
 	expires time.Time // a subscription's, after which it is forgotten
 }
 
 func newDialogSet(leg, callID, callerTag, user string, call bool, caller party) *dialogSet {
 	return &dialogSet{leg: leg, callID: callID, callerTag: callerTag, user: user, call: call, caller: caller, callees: map[string]party{}}
+}
+
+// show notes the From that the phone called is shown for the caller, and
+// shownFrom returns it. It is kept here and not with the call: an ACK can come
+// when that is over, and must not name a caller who withholds their number.
+func (ds *dialogSet) show(from string) {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	ds.shown = from
+}
+
+func (ds *dialogSet) shownFrom() string {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	return ds.shown
 }
 
 // answered records the side a callee tag showed. A 2xx replaces what an
@@ -228,11 +245,16 @@ func legOf(popped []sip.Addr) (string, bool) {
 }
 
 // dialogOf finds the record of the dialog a subsequent request belongs to
-// on a leg: the call's, else a subscription's.
+// on a leg: the call's, else a subscription's. An ACK can come when its call
+// is over (endedCalls).
 func (a *Accounts) dialogOf(leg string, m *sip.Message) *dialogSet {
 	callID, from, to := m.CallID(), m.FromTag(), m.ToTag()
 	if a.Calls != nil {
-		ds, _ := a.Calls.Value(calls.Key("accounts", callID, leg), dataDialogs).(*dialogSet)
+		key := calls.Key("accounts", callID, leg)
+		ds, _ := a.Calls.Value(key, dataDialogs).(*dialogSet)
+		if ds == nil && m.Method == sip.MethodAck {
+			ds = a.ended.get(key)
+		}
 		if ds != nil && (ds.callerTag == from || ds.callerTag == to) {
 			return ds
 		}
@@ -247,7 +269,8 @@ func (a *Accounts) dialogOf(leg string, m *sip.Message) *dialogSet {
 }
 
 // keepDialogs keeps a call's dialog record with the call, or returns the
-// one kept already for the same caller (a call delivered here twice).
+// one kept already for the same caller (a call delivered here twice). It is
+// there for ACKs a while longer than an answered call (endedCalls).
 func (a *Accounts) keepDialogs(key string, ds *dialogSet) *dialogSet {
 	kept := ds
 	a.Calls.Update(key, func(c *calls.Call) {
@@ -257,7 +280,57 @@ func (a *Accounts) keepDialogs(key string, ds *dialogSet) *dialogSet {
 		}
 		c.Data[dataDialogs] = ds
 	})
+	if kept == ds {
+		a.Calls.OnCleanup(key, func(c *calls.Call) {
+			if !c.Answered.IsZero() {
+				a.ended.add(key, ds)
+			}
+		})
+	}
 	return kept
+}
+
+// endedCalls keeps the dialogs of answered calls that are over for as long as
+// an answer can be repeated (RFC 3261 §13.3.1.4). A phone acknowledges each
+// repeat, also when it has hung up: until it gets an ACK, the answerer goes on
+// repeating. Nothing else is taken in the dialog of such a call.
+type endedCalls struct {
+	mu sync.Mutex
+	m  map[string]*dialogSet // by the key that the call's leg had
+}
+
+// answerRepeats is 64*T1, and maxEnded how many calls are kept at most.
+const (
+	answerRepeats = 32 * time.Second
+	maxEnded      = 50000
+)
+
+func (e *endedCalls) add(key string, ds *dialogSet) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.m) >= maxEnded {
+		return
+	}
+	if e.m == nil {
+		e.m = map[string]*dialogSet{}
+	}
+	e.m[key] = ds
+	timerwheel.Default.AfterFunc(answerRepeats, func() { e.forget(key, ds) })
+}
+
+func (e *endedCalls) get(key string) *dialogSet {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.m[key]
+}
+
+// forget is for ds alone: the key can be that of a later call by now.
+func (e *endedCalls) forget(key string, ds *dialogSet) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.m[key] == ds {
+		delete(e.m, key)
+	}
 }
 
 // fromCore reports whether a message comes from the network's own nodes.

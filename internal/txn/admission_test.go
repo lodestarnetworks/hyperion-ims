@@ -21,6 +21,37 @@ func request(method, uri, branch string) *sip.Message {
 	return m
 }
 
+func TestAdmissionRetryAfterSpread(t *testing.T) {
+	limits := Limits{RetryAfterMaxSeconds: 15}
+	seen := map[int]bool{}
+	for i := range 256 {
+		m := request("REGISTER", "sip:example.invalid", fmt.Sprint(i))
+		key := serverKey(m, m.Method)
+		n := limits.retryAfter(m, key)
+		if n < 1 || n > 15 || limits.retryAfter(m, key) != n {
+			t.Fatalf("retry advice %d outside 1..15 or changed on retransmission", n)
+		}
+		seen[n] = true
+	}
+	if len(seen) < 2 {
+		t.Fatal("all registration attempts got the same retry delay")
+	}
+	m := request("INVITE", "sip:a@example.invalid", "call")
+	key := serverKey(m, m.Method)
+	if limits.retryAfter(m, key) == 0 {
+		t.Fatal("ordinary call did not get advice")
+	}
+	m.Recv.Loopback = true
+	if limits.retryAfter(m, key) != 0 {
+		t.Fatal("in-process request got advice")
+	}
+	m.Recv.Loopback = false
+	m.Set(sip.HdrTo, "<sip:a@example.invalid>;tag=t")
+	if limits.retryAfter(m, key) != 0 {
+		t.Fatal("in-dialog request got advice")
+	}
+}
+
 func TestPressureReserves(t *testing.T) {
 	l := NewLayer(transport.NewManager(nil), nil)
 	defer l.TM.Close()

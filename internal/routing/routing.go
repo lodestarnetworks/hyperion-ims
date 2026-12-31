@@ -390,27 +390,48 @@ func (e *Engine) Decide(q *Request) Decision {
 		if !c.matches(q) {
 			continue
 		}
-		d := Decision{Rule: c.r, Action: c.r.Action, Trunks: c.r.Trunks, Number: q.Number, Code: c.r.Code, Reason: c.r.Reason,
-			Headers: c.r.Headers, Charge: c.r.Charge, Record: c.r.Record, RoutingNumber: q.RoutingNumber, NPDI: q.NPDI}
-		if c.rewrite != nil {
-			d.Number = c.rewrite.ReplaceAllString(q.Number, c.r.Rewrite.Replacement)
-		}
-		return d
+		return c.decision(q)
 	}
 	return Decision{Action: "none", Number: q.Number}
 }
 
-// Explain returns the decision with the rules considered, for the console's
-// route tester.
+func (c *compiled) decision(q *Request) Decision {
+	d := Decision{Rule: c.r, Action: c.r.Action, Trunks: c.r.Trunks, Number: q.Number, Code: c.r.Code, Reason: c.r.Reason,
+		Headers: c.r.Headers, Charge: c.r.Charge, Record: c.r.Record, RoutingNumber: q.RoutingNumber, NPDI: q.NPDI}
+	if c.rewrite != nil {
+		d.Number = c.rewrite.ReplaceAllString(q.Number, c.r.Rewrite.Replacement)
+	}
+	return d
+}
+
+// EmergencyTrunks are the trunks of every rule that can route an emergency call to
+// a number, whoever places it and whenever.
+func (e *Engine) EmergencyTrunks(number string) (out []string) {
+	for _, c := range e.rules {
+		c.from, c.sources, c.days, c.hasHours = nil, nil, nil, false
+		if c.r.Action == "route" && c.matches(&Request{Direction: "originating", Method: "INVITE", Number: number, Emergency: true}) {
+			out = append(out, c.r.Trunks...)
+		}
+	}
+	return out
+}
+
+// Explain evaluates only local rules. Synthetic calls must never contact the
+// production routing hook or change its counters.
 func (e *Engine) Explain(q *Request) (Decision, []string) {
+	if q.When.IsZero() {
+		now := *q
+		now.When = time.Now()
+		q = &now
+	}
 	var trail []string
 	for i := range e.rules {
 		c := &e.rules[i]
 		if c.matches(q) {
 			trail = append(trail, c.r.ID+": matched")
-			break
+			return c.decision(q), trail
 		}
 		trail = append(trail, c.r.ID+": no match")
 	}
-	return e.Decide(q), trail
+	return Decision{Action: "none", Number: q.Number}, trail
 }

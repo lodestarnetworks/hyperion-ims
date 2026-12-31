@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/ua"
 )
 
 // PCSCF-07: with the default configuration (emergency calls not offered
@@ -194,5 +196,110 @@ func TestPCSCFTrustEmergencyECSCF(t *testing.T) {
 	inv = expect()
 	if pai := inv.Values(sip.HdrPAssertedIdentity); len(pai) != 0 {
 		t.Errorf("an unregistered handset's emergency call asserted %q", pai)
+	}
+}
+
+// PCSCF-08: an emergency call goes on as it was set up. A handset that is
+// registered with IPsec has made it outside its association, as one does that has
+// lost it. The P-CSCF names it the protected port all the same, and takes what it
+// sends to the other one. It knows such a call by where it goes when it has no
+// record of it any more, as after a restart. What the other side asks goes to the
+// protected port too, and an answer from elsewhere is taken.
+func TestPCSCFTrustEmergencyOutsideAssociation(t *testing.T) {
+	ecscf := trustRaw(t, "127.0.0.66:0")
+	got := make(chan string, 8)
+	var invite atomic.Pointer[sip.Message]
+	ecscf.SetHandler(func(m *sip.Message) {
+		if m.Method == sip.MethodInvite {
+			invite.Store(m)
+		}
+		got <- m.Method
+		if m.Method == sip.MethodAck {
+			return
+		}
+		r := sip.NewResponse(m, 200, "OK", "psap")
+		for _, v := range m.GetAll(sip.HdrRecordRoute) {
+			r.Add(sip.HdrRecordRoute, v)
+		}
+		r.Add(sip.HdrContact, "<sip:psap@"+ecscf.Local().String()+">")
+		if m.Method == sip.MethodInvite {
+			r.SetBody("application/sdp", pcmaSDPAt("127.0.0.66", 42000, "sendrecv"))
+		}
+		_ = ecscf.Send(r, m.Recv.Src)
+	})
+	hss := &fakeHSS{}
+	hss.start(t)
+	a := startTrustIMS(t, hss, func(cfg *config.Config) {
+		trustIPsec(cfg)
+		cfg.PCSCF.Emergency = config.Emergency{Enabled: true, ECSCF: "sip:" + ecscf.Local().String()}
+		cfg.SIPGuard.Trusted = append(cfg.SIPGuard.Trusted, ecscf.Local().Addr().String())
+	}, func(a *App) { a.IPsec.Disabled = true })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	registered := trustUE(t, "001010000000001", "127.0.0.64:0", true)
+	if err := registered.Register(ctx, 600); err != nil {
+		t.Fatal(err)
+	}
+	lost := trustUE(t, "001010000000001", "127.0.0.64:0", false)
+	registered.T.SetHandler(func(m *sip.Message) {
+		_ = lost.T.Send(sip.NewResponse(m, 200, "OK", "lost"), trustPCSCF)
+	})
+	d, res, err := lost.Call(ctx, "urn:service:sos")
+	if err != nil || !strings.Contains(d.RouteSet[0], ":25101;lr;ue;") {
+		t.Fatalf("emergency call: %v %+v", err, res)
+	}
+	reached := func() string {
+		select {
+		case m := <-got:
+			return m
+		case <-time.After(time.Second):
+			return "nothing"
+		}
+	}
+	if m := reached(); m != sip.MethodInvite {
+		t.Fatalf("%s reached the E-CSCF", m)
+	}
+	in := invite.Load()
+	ask := &sip.Message{Method: sip.MethodInfo, RequestURI: "sip:lost@" + registered.T.Local().String()}
+	for _, v := range in.GetAll(sip.HdrRecordRoute) {
+		ask.Add(sip.HdrRoute, v)
+	}
+	for _, h := range []sip.Header{{Name: sip.HdrMaxForwards, Value: "70"}, {Name: sip.HdrFrom, Value: in.Get(sip.HdrTo) + ";tag=psap"},
+		{Name: sip.HdrTo, Value: in.Get(sip.HdrFrom)}, {Name: sip.HdrCallID, Value: in.CallID()}, {Name: sip.HdrCSeq, Value: "1 INFO"}} {
+		ask.Add(h.Name, h.Value)
+	}
+	if res, err := ecscf.Do(ctx, ask, trustPCSCF, nil); err != nil || res.StatusCode != 200 {
+		t.Errorf("an answer outside the association in an emergency call: %v %+v", err, res)
+	}
+	moved := trustRaw(t, "127.0.0.63:0") // it has another address by now
+	ack := func(from *ua.Transport) {
+		t.Helper()
+		m := inDialogTo(d, sip.MethodAck)
+		m.Set(sip.HdrCSeq, "1 ACK")
+		m.Prepend(sip.HdrVia, sip.FormatVia("UDP", from.Local().Addr().String(), int(from.Local().Port()), sip.NewBranch(), true))
+		if err := from.Send(m, trustPCSCF); err != nil {
+			t.Fatal(err)
+		}
+		if got := reached(); got != sip.MethodAck {
+			t.Errorf("instead of the ACK from %s: %s", from.Local(), got)
+		}
+	}
+	for _, known := range []bool{true, false} {
+		if key := "pcscf|" + d.CallID + "|orig"; !known {
+			if _, ok := a.Calls.End(key, 200, "", "test"); !ok {
+				t.Fatal("the call was not tracked")
+			}
+		}
+		ack(lost.T)
+		ack(moved)
+		for _, method := range []string{sip.MethodInfo, sip.MethodUpdate} {
+			res, err := moved.Do(ctx, inDialogTo(d, method), trustPCSCF, nil)
+			if err != nil || res.StatusCode != 200 || reached() != method {
+				t.Errorf("%s in an emergency call that the P-CSCF has a record of (%v): %v %+v", method, known, err, res)
+			}
+		}
+	}
+	if res, err := lost.T.Do(ctx, inDialogTo(d, sip.MethodBye), trustPCSCF, nil); err != nil || res.StatusCode != 200 || reached() != sip.MethodBye {
+		t.Errorf("BYE: %v %+v", err, res)
 	}
 }

@@ -201,6 +201,15 @@ func eventSocketPassword(path string) (string, error) {
 	return text, nil
 }
 
+// EventSocketAddr returns the bound event socket address after startup.
+// An empty string means the stand-in did not start.
+func (t *TAS) EventSocketAddr() string {
+	if t.eventLn == nil {
+		return ""
+	}
+	return t.eventLn.Addr().String()
+}
+
 // startEventSocket opens the stand-in, when configured.
 func (t *TAS) startEventSocket() {
 	es := t.Cfg().TAS.Scripts.EventSocket

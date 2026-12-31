@@ -124,7 +124,7 @@ func TestUnitFile(t *testing.T) {
 	// a misspelt protection would be lost without anyone noticing.
 	known := map[string][]string{
 		"Unit": {"Description", "After", "Wants", "StartLimitIntervalSec"},
-		"Service": {"Type", "EnvironmentFile", "ExecStartPre", "ExecStart", "ExecReload", "Restart", "RestartSec", "RestartSteps",
+		"Service": {"Type", "EnvironmentFile", "ExecStartPre", "ExecStart", "ExecReload", "ExecStopPost", "Restart", "RestartSec", "RestartSteps",
 			"RestartMaxDelaySec", "TimeoutStopSec", "LimitNOFILE", "MemoryHigh", "MemoryMax", "TasksMax", "CapabilityBoundingSet",
 			"NoNewPrivileges", "ProtectSystem", "ReadWritePaths", "ProtectHome", "PrivateTmp", "PrivateDevices", "ProtectKernelTunables",
 			"ProtectKernelModules", "ProtectKernelLogs", "ProtectControlGroups", "ProtectClock", "ProtectHostname", "RestrictNamespaces",
@@ -144,6 +144,9 @@ func TestUnitFile(t *testing.T) {
 		{"Unit", "Wants", "network-online.target"},
 		{"Service", "ExecStartPre", exe + " -config " + cfgPath + " -check"},
 		{"Service", "ExecStart", exe + " -config " + cfgPath},
+		// With the service's own privileges (no "+"), and without failing a
+		// stop, not even with an executable that lacks the option ("-").
+		{"Service", "ExecStopPost", "-" + exe + " -config " + cfgPath + " -release-floating"},
 		{"Service", "EnvironmentFile", "-/etc/hyperion-ims/env"},
 		{"Service", "Restart", "on-failure"},
 		{"Service", "MemoryHigh", "70%"},

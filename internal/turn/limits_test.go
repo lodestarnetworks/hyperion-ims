@@ -7,9 +7,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"math/big"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -18,12 +20,26 @@ func streamServer(t *testing.T, cfg Config) *Server {
 	t.Helper()
 	cfg.Listen, cfg.Relay, cfg.Realm, cfg.Secret = "127.0.0.1:0", netip.MustParseAddr("127.0.0.1"), "test", "s3cret"
 	cfg.PortMin, cfg.PortMax = 29800, 29899
-	s, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := serve(t, cfg)
 	t.Cleanup(s.Close)
 	return s
+}
+
+// serve starts a server on any port. The kernel picks one that is free for UDP,
+// and another program can have the same one for TCP: it takes the next then.
+func serve(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	for range 20 {
+		s, err := New(cfg)
+		if err == nil {
+			return s
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no port that is free for both")
+	return nil
 }
 
 // closed reports whether the server closes a connection within d.

@@ -241,6 +241,9 @@ type Rating struct {
 	// Requires idempotent complete(UUID, seconds) with exit 0 acknowledging
 	// durable receipt. Retries reuse the original UUID and duration.
 	DurableCompletion bool `yaml:"durable_completion,omitempty" json:"durable_completion"`
+	// Journal the grant UUID before invoking the idempotent external helper.
+	// Uncertain reservations hold their slot for offline reconciliation.
+	TrackGrants bool `yaml:"track_grants,omitempty" json:"track_grants,omitempty"`
 
 	Command []string `yaml:"command" json:"command"`
 	// For is accounts (SIP accounts only, the default), flagged (the
@@ -867,6 +870,9 @@ func (c *Config) validateTAS(add func(string, ...any)) {
 	}
 	if t.Rating.MaxOutstanding < 1 || t.Rating.MaxOutstanding > 1000000 {
 		add("tas.rating.max_outstanding must be between 1 and 1000000")
+	}
+	if t.Rating.TrackGrants && !t.Rating.DurableCompletion {
+		add("tas.rating.track_grants requires durable_completion")
 	}
 	if (t.Rating.DurableCompletion || t.Rating.For == "flagged" || t.Rating.For == "all") && len(t.Rating.Command) == 0 {
 		add("tas.rating.command is required for durable completion, flagged or all rating")

@@ -50,6 +50,33 @@ func TestAccountsForkedSRTP(t *testing.T) {
 	// The SRTP phones' media sockets are where savpSDP says they are.
 	rtpA, rtpB, rtpPlain := udpOn(t, "127.0.0.1"), udpOn(t, "127.0.0.1"), udpOn(t, "127.0.0.104")
 
+	// Call returns once the caller sends its ACK. Wait for that ACK at
+	// the answering phone before hanging up. Otherwise a fast BYE on the
+	// initial calls can clear the dialog while the ACK is still in flight.
+	acks := make(map[*ua.UA]chan *sip.Message)
+	for _, u := range []*ua.UA{phoneA, phoneB, plain} {
+		ch := make(chan *sip.Message, 8)
+		u.SetOnAck(func(m *sip.Message) {
+			// The other phone also sees the ACK to its 487 after
+			// cancellation. Only a phone that answered has a dialog.
+			if u.Dialog(m.CallID()) == nil {
+				return
+			}
+			select {
+			case ch <- m:
+			default:
+			}
+		})
+		acks[u] = ch
+	}
+	waitAck := func(phone *ua.UA, d *ua.Dialog) {
+		t.Helper()
+		ack := next(t, acks[phone], "ACK at the answering phone")
+		if n, _, ok := ack.CSeq(); !ok || int(n) != d.CSeq || ack.CallID() != d.CallID || ack.FromTag() != d.LocalTag || ack.ToTag() != d.RemoteTag {
+			t.Fatalf("wrong ACK at the answering phone for %s", d.CallID)
+		}
+	}
+
 	// Each SRTP phone offers SRTP in a call of its own (to the plain phone,
 	// which answers at once): its binding is then one that uses it.
 	for _, p := range []struct {
@@ -66,6 +93,7 @@ func TestAccountsForkedSRTP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: SRTP call to the plain phone: %v %s", p.user, err, statusOf(res))
 		}
+		waitAck(plain, d)
 		if bye, err := p.u.Hangup(ctx, d); err != nil || bye.StatusCode != 200 {
 			t.Fatalf("%s: BYE of the SRTP call: %v %s", p.user, err, statusOf(bye))
 		}
@@ -128,6 +156,7 @@ func TestAccountsForkedSRTP(t *testing.T) {
 		if !slices.Equal(keys, otherKeys) {
 			t.Errorf("%s: the phones were offered different keys:\n%v\n%v", what, keys, otherKeys)
 		}
+		waitAck(answering, dlg)
 		drain(rtp, daveRTP)
 		srtpBothWays(t, rtp, daveRTP, phoneToRelay, sdpTarget(t, res.Body), key, keys[0])
 		if bye, err := dave.Hangup(ctx, dlg); err != nil || bye.StatusCode != 200 {
@@ -159,6 +188,7 @@ func TestAccountsForkedSRTP(t *testing.T) {
 	if proto != "RTP/SAVP" || len(keys) == 0 || plainProto != "RTP/AVP" || len(plainKeys) != 0 {
 		t.Fatalf("offers: to the SRTP phone %s %v, to the plain one %s %v", proto, keys, plainProto, plainKeys)
 	}
+	waitAck(phoneA, dlg)
 	drain(rtpA, daveRTP)
 	srtpBothWays(t, rtpA, daveRTP, phoneToRelay, sdpTarget(t, res.Body), key, keys[0])
 	if bye, err := dave.Hangup(ctx, dlg); err != nil || bye.StatusCode != 200 {
@@ -175,6 +205,7 @@ func TestAccountsForkedSRTP(t *testing.T) {
 	if proto, _, keys := mediaOf(t, invPlain.Body); proto != "RTP/AVP" || len(keys) != 0 {
 		t.Fatalf("offer to the plain phone: %s %v", proto, keys)
 	}
+	waitAck(plain, dlg)
 	drain(rtpPlain, daveRTP)
 	var seq uint16
 	rtpBetween(t, daveRTP, rtpPlain, sdpTarget(t, res.Body), sdpTarget(t, invPlain.Body), 5, &seq)

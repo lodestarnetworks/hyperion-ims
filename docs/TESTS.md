@@ -51,3 +51,7 @@ This exercise passed IPv4 and IPv6 kernel ESP transport and two authenticated SI
 ## What remains unverified
 
 These results cover short, local, single-S-CSCF calls. Physical handsets, radio scheduling, sustained audio quality, service under load, roaming, routing between independent cores, multi-site failover, carrier interconnect, SMS over IMS and emergency calling need separate acceptance tests. SIP MESSAGE delivery alone does not establish SMS service.
+
+## Additional isolated trials
+
+See [operating controls](OPERATIONS-TRIAL.md) and [the offline equipment evidence register](ORDINARY-LAB.md).

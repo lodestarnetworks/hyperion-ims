@@ -24,8 +24,13 @@ func (a *App) applyGuard(cfg *config.Config) {
 	// so they have no share of the transaction budgets either.
 	trusted := a.trustedSources(cfg)
 	ad := cfg.Admission
-	a.TL.SetLimits(txn.Limits{Handlers: ad.Handlers, Server: ad.Server, Client: ad.Client, EmergencyNumbers: numbers, Callback: a.Env.EmergencyCallback,
-		PerSourceHandlers: ad.PerSourceHandlers, PerSourceServer: ad.PerSourceServer, IPv6Prefix: cfg.SIPGuard.IPv6Prefix, Exempt: trusted})
+	limits := txn.Limits{Handlers: ad.Handlers, Server: ad.Server, Client: ad.Client, EmergencyNumbers: numbers, Callback: a.Env.EmergencyCallback,
+		RetryAfterMaxSeconds: ad.RetryAfterMaxSeconds,
+		PerSourceHandlers:    ad.PerSourceHandlers, PerSourceServer: ad.PerSourceServer, IPv6Prefix: cfg.SIPGuard.IPv6Prefix, Exempt: trusted}
+	if ad.ProtectEdgeSessions && a.P != nil {
+		limits.EdgeReserve = a.P.EdgeReserve
+	}
+	a.TL.SetLimits(limits)
 	if ad.PerSourceHandlers < 0 || ad.PerSourceServer < 0 {
 		a.Log.Warn("admission.per_source_handlers or per_source_server_transactions is -1: one sender can take every slot of that budget")
 	}

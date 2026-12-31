@@ -2,6 +2,7 @@ package scscf
 
 import (
 	"context"
+	"net/netip"
 	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
@@ -12,15 +13,20 @@ import (
 )
 
 // The incoming trunk owns the external media leg even when an application
-// server answers the INVITE before a registered handset is reached.
-func (s *SCSCF) startInboundMedia(r *proxy.Request, trunk *config.Trunk, leg string) bool {
+// server answers the INVITE before a registered handset is reached. While
+// another core holds the relay's address this one has none: the carrier can try
+// that core. A call back after an emergency call goes on as it always has.
+func (s *SCSCF) startInboundMedia(r *proxy.Request, trunk *config.Trunk, leg string, callback bool) bool {
 	// The leg this request started: when it ends while its media is being
 	// anchored, the key can be a new leg's (the carrier's INVITE sent again
 	// as the first ended), which a failure here leaves alone (EndOwned).
 	owner, _ := s.Calls.Get(leg)
 	s.Calls.Update(leg, func(c *calls.Call) { c.Trunk = trunk.ID })
-	ml := s.AnchorLeg(s.Cfg().SCSCF.Media, leg, r.In.CallID(), r.In.FromTag(),
-		core.MediaOptions{CallerIface: "external", CalleeIface: "core", Transcode: trunk.Transcode, CallerCodecs: trunk.Codecs})
+	var ml *core.MediaLeg
+	if callback || !s.unheard(r, trunk) {
+		ml = s.AnchorLeg(s.Cfg().SCSCF.Media, leg, r.In.CallID(), r.In.FromTag(),
+			core.MediaOptions{CallerIface: "external", CalleeIface: "core", Transcode: trunk.Transcode, CallerCodecs: trunk.Codecs})
+	}
 	if ml == nil {
 		r.Reply(503, "Carrier media relay unavailable", nil)
 		s.Calls.EndOwned(leg, owner, 503, "Carrier media relay unavailable", "network")
@@ -29,7 +35,7 @@ func (s *SCSCF) startInboundMedia(r *proxy.Request, trunk *config.Trunk, leg str
 	// The route names the trunk, so that a later request of the dialog
 	// that this node no longer tracks still reaches only its carrier
 	// (dialogHop). An earlier version looks for the parameter alone.
-	r.IngressRRParams = ";ingress=" + trunk.ID
+	r.IngressRRParams = ";ingress=" + trunk.ID + legParam(leg, ingressIDParam)
 	if core.HasSDP(r.Out) {
 		// From the carrier's side (carrierSignal).
 		ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
@@ -68,7 +74,7 @@ func (s *SCSCF) watchInboundMedia(r *proxy.Request, leg string) {
 			}
 			// From the core's side (carrierSignal).
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			body, err := ml.Pass(ctx, core.KindOf(kind, resp), false, resp.ToTag(), resp.SDP())
+			err := ml.PassResponse(ctx, core.KindOf(kind, resp), resp, netip.Addr{})
 			cancel()
 			if err != nil {
 				s.Log.Warn("incoming carrier SDP rejected", "err", err)
@@ -77,18 +83,18 @@ func (s *SCSCF) watchInboundMedia(r *proxy.Request, leg string) {
 				}
 				return false
 			}
-			resp.SetSDP(body)
 		}
 		if resp.StatusCode/100 == 2 {
 			ml.Answered()
+			s.keepDialog(leg, r, b, resp)
 			s.Calls.Answer(leg, resp.ToTag())
-			s.KeepDialog(leg, r, b, resp, nil)
 		} else if resp.StatusCode >= 180 && resp.StatusCode < 200 {
 			s.Calls.Early(leg)
 		}
 		return true
 	}
 	r.OnDone = func(final *sip.Message) {
+		defer s.setUp(r)
 		if prevDone != nil {
 			prevDone(final)
 		}

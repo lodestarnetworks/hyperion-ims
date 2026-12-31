@@ -9,6 +9,8 @@ import (
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	d "lodestarnetworks.co.uk/hyperion-ims/internal/diameter"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/ua"
 )
 
 // TestBearerCheck: the console's bearer check asks the policy server for a
@@ -127,5 +129,106 @@ func TestBearerCheck(t *testing.T) {
 
 	if _, err := a.P.CheckBearer("sip:nobody@127.0.0.9:5060", time.Second); err == nil {
 		t.Fatal("a contact nobody registered was checked")
+	}
+}
+
+// TestBearerFollowsEarlyChange: a phone changes its audio while the policy
+// server has not answered the call's first request yet. The bearer follows the
+// last change as soon as there is one, or it would go on letting the old ports
+// through and nothing else.
+func TestBearerFollowsEarlyChange(t *testing.T) {
+	hss := &fakeHSS{}
+	hss.start(t)
+	var mu sync.Mutex
+	asked := map[string][]string{} // by session, the flows of each request
+	released := 0
+	answer := make(chan struct{})
+	rxApp := d.AppSpec{ID: d.AppRx, Vendor: d.Vendor3GPP}
+	hss.node.Handle(rxApp, d.CmdAA, func(ctx context.Context, _ *d.Peer, req *d.Message) *d.Message {
+		var flows []string
+		for _, mcd := range req.FindAll(d.MediaComponentDescription) {
+			for _, sub := range mcd.ChildrenOf(d.MediaSubComponent) {
+				for _, fd := range sub.ChildrenOf(d.FlowDescription) {
+					flows = append(flows, fd.String())
+				}
+			}
+		}
+		sid := req.SessionIDValue()
+		mu.Lock()
+		first := asked[sid] == nil
+		asked[sid] = append(asked[sid], strings.Join(flows, "|"))
+		mu.Unlock()
+		if first {
+			select {
+			case <-answer:
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		a := req.Answer()
+		a.Add(d.SessionID.Str(sid))
+		return a.Result(d.ResultSuccess)
+	})
+	hss.node.Handle(rxApp, d.CmdSessionTermination, func(_ context.Context, _ *d.Peer, req *d.Message) *d.Message {
+		mu.Lock()
+		released++
+		mu.Unlock()
+		a := req.Answer()
+		a.Add(d.SessionID.Str(req.SessionIDValue()))
+		return a.Result(d.ResultSuccess)
+	})
+	a, newUE := startIMS(t, hss, func(cfg *config.Config) {
+		cfg.Diameter.Peers[0].Applications = []string{"Cx", "Rx"}
+		cfg.PCSCF.Rx = config.Rx{Enabled: true, PCRFRealm: testDomain, PCRFHost: "hss.test"}
+	})
+	eventuallyApp(t, "the policy server", func() bool { return a.DiameterNodes()["pcscf"].OpenPeers() > 0 })
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	alice, bob := newUE("001010000000001"), newUE("001010000000002")
+	for _, u := range []*ua.UA{alice, bob} {
+		if err := u.Register(ctx, 600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dlg, res, err := alice.Call(ctx, "tel:+447700900102")
+	if err != nil {
+		t.Fatalf("%v %v", statusOf(res), err)
+	}
+	requests := func(n int) func() bool {
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, r := range asked {
+				if len(r) != n {
+					return false
+				}
+			}
+			return len(asked) == 2
+		}
+	}
+	eventuallyApp(t, "a request for each phone", requests(1))
+	for _, port := range []int{41100, 41300} {
+		if res, err := alice.Send(ctx, dlg, sip.MethodInvite, "application/sdp", alice.SDP(port)); err != nil || res.StatusCode != 200 {
+			t.Fatalf("re-INVITE: %v %v", statusOf(res), err)
+		}
+	}
+	if !requests(1)() {
+		t.Fatal("a change was told before the policy server had answered the first request")
+	}
+	close(answer)
+	eventuallyApp(t, "one change for each phone", requests(2))
+	mu.Lock()
+	for sid, r := range asked {
+		if !strings.Contains(r[1], " 41300") || strings.Contains(r[1], " 41100") {
+			t.Errorf("%s was told of %s, want the last port, 41300", sid, r[1])
+		}
+	}
+	mu.Unlock()
+	if _, err := alice.Hangup(ctx, dlg); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyApp(t, "the release of both", func() bool { mu.Lock(); defer mu.Unlock(); return released == 2 })
+	if !requests(2)() {
+		t.Error("the policy server was asked again")
 	}
 }

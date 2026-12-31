@@ -92,6 +92,21 @@ func (s *Store) ApplyRemote(r *Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := key(r.IMPU)
+	// A lookup for an offline handset can publish its unregistered
+	// service profile under the dialled number. Its cluster revision
+	// orders writes to that key only. It cannot withdraw a registration
+	// under a different public identity in the same implicit set.
+	// Check the entire set before changing any index. A deliberate
+	// same-key unregistration (P-CSCF restoration) still applies.
+	if r.State == "unregistered" {
+		for _, ids := range [][]string{{k}, r.Implicit, r.Aliases} {
+			for _, id := range ids {
+				if old := s.byIMPU[id]; old != nil && old.State == "registered" && key(old.IMPU) != k {
+					return
+				}
+			}
+		}
+	}
 	if old := s.byIMPU[k]; old != nil {
 		s.dropLocked(old)
 	}

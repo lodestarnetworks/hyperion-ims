@@ -42,6 +42,7 @@ type cdrWriter struct {
 	flush             chan chan struct{}
 	stop, done        chan struct{}
 	open              func(day string) (cdrFile, error)
+	wrote             func(Call) // set before the first record comes, if anybody wants to know
 
 	// Only the writer goroutine accesses the following fields.
 	file      cdrFile
@@ -196,12 +197,16 @@ func (w *cdrWriter) writeOne() error {
 	if err != nil {
 		w.fault(err, true)
 	} // bytes accepted, outcome uncertain; never duplicate
+	rec := *w.rec
 	w.remaining, w.rec = nil, nil
 	w.mu.Lock()
 	w.stats.Written++
 	w.stats.Pending--
 	w.stats.Degraded = false
 	w.mu.Unlock()
+	if w.wrote != nil {
+		w.wrote(rec)
+	}
 	return nil
 }
 
@@ -328,4 +333,20 @@ func (t *Table) Close() {
 	case <-time.After(5 * time.Second):
 		w.fault(errors.New("CDR shutdown drain timed out"), true)
 	}
+}
+
+// Ending reports whether legs that have ended still release what they held.
+func (t *Table) Ending() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.finishing > 0
+}
+
+// DrainCounts covers the interval between a leg leaving the live table
+// and the writer accepting its record. Lock order matches end.
+func (t *Table) DrainCounts() (live, answered, pending int, degraded bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.Stats()
+	return len(t.live), t.answered, t.finishing + s.Pending, s.Degraded
 }

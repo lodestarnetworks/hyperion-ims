@@ -12,12 +12,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,12 +78,27 @@ type Engine struct {
 	// Route header had an empty element, which the node removed
 	// (normaliseRoutes; metrics).
 	RoutesNormalised func(n *Node)
+	// Keeps, when set, reports whether the function of this process that
+	// listens at l has the call that a request belongs to. It is asked about
+	// a hang-up when another node holds the listener's address by now.
+	Keeps func(l *transport.Listener, m *sip.Message) bool
+	// Holder, when set, gives the address at which the node that holds the
+	// floating address of listener l now takes requests for l's function
+	// itself. The floating one may be on a network, a carrier's, that a node
+	// which stands by for it cannot reach (toHolder).
+	Holder func(l *transport.Listener) (transport.Target, bool)
 
 	// core lists the addresses of the network's own signalling nodes
 	// (SetCore, FromCore).
 	core atomic.Pointer[[]netip.Prefix]
 	// host is this host's addresses, for the egress guard.
 	host hostaddr.Host
+	// acks are the ACKs that have gone to other nodes lately (AcksAgain).
+	acks ackMemory
+	// OfEmergency reports whether a request belongs to an emergency call. The
+	// ACKs of such calls go to the first address of the next hop, whether that
+	// node has stopped or not.
+	OfEmergency func(m *sip.Message) bool
 	// refusedLog paces the warnings about refused destinations.
 	refusedLog atomic.Int64
 
@@ -136,8 +153,14 @@ type Node struct {
 	aliases   atomic.Pointer[aliasSet]
 	poolRR    atomic.Pointer[string] // host:port of the node's pool
 
-	Active atomic.Int64 // requests in progress
+	Active  atomic.Int64 // requests in progress
+	leaving atomic.Bool  // Leave
 }
+
+// Leave has the node take no more requests from the network. Their senders get
+// no answer and turn to another node. Responses, and what functions of this
+// process send each other, still pass.
+func (n *Node) Leave() { n.leaving.Store(true) }
 
 type aliasSet struct {
 	hostPort map[string]bool // "host:port"
@@ -218,6 +241,32 @@ func (n *Node) IsLocal(u *sip.URI) bool {
 	return a.hostPort[sip.HostPort(host, u.PortOrDefault())]
 }
 
+// Elsewhere reports whether a route entry of this node's names an address that
+// another node holds now (transport.Manager.SetAway). The entry is that node's
+// then: a request that this one sent on from there would not get its answers. A
+// request that came to this node at the address is for it all the same, as it
+// still has the call (Engine.Keeps).
+func (n *Node) Elsewhere(u *sip.URI, in *sip.Message) bool {
+	ip, ok := u.IP()
+	if !ok || n.E.TM == nil || in != nil && in.Recv != nil && in.Recv.Local.Addr().Unmap() == ip.Unmap() {
+		return false
+	}
+	return n.E.TM.IsAway(ip)
+}
+
+// EntryAt is a route entry of this node's, with all that it says of its dialog,
+// moved to the address of another one (at): a node that holds that address knows
+// it for its own there. What topology hiding had sealed in it is left out, as this
+// node has put it back on the route.
+func EntryAt(e, at *sip.URI) string {
+	u := *at
+	u.Params = sip.DelParam(sip.DelParam(e.Params, "transport"), thParam)
+	if t := at.Transport(); t != "" {
+		u.SetParam("transport", t)
+	}
+	return "<" + u.String() + ">"
+}
+
 // SetPoolRR makes the node record-route with its pool's name (host:port,
 // "" to stop) towards the network's own elements, so later requests in a
 // dialog reach whichever member of the pool is alive. Entries facing a
@@ -265,23 +314,28 @@ func (n *Node) sourceListener(t Target, dst transport.Target) *transport.Listene
 		return t.Listener
 	}
 	if u := t.RouteSource; u != nil {
-		proto := u.Transport()
-		if proto == "" {
-			proto = "udp"
-			if u.Scheme == "sips" {
-				proto = "tls"
-			}
-		}
-		if strings.EqualFold(dst.Proto, proto) {
-			for _, l := range n.Listeners() {
-				if usable(l, dst) &&
-					sip.EqualHost(l.Host(), u.Host) && l.Port() == u.PortOrDefault() {
-					return l
-				}
-			}
+		if l := n.listenerAt(u); usable(l, dst) {
+			return l
 		}
 	}
 	return n.Listener(dst.Proto, dst.Addr.Addr())
+}
+
+// listenerAt is this node's listener that a URI names, if it has one.
+func (n *Node) listenerAt(u *sip.URI) *transport.Listener {
+	proto := u.Transport()
+	if proto == "" {
+		proto = "udp"
+		if u.Scheme == "sips" {
+			proto = "tls"
+		}
+	}
+	for _, l := range n.Listeners() {
+		if strings.EqualFold(l.Cfg.Proto, proto) && sip.EqualHost(l.Host(), u.Host) && l.Port() == u.PortOrDefault() {
+			return l
+		}
+	}
+	return nil
 }
 
 // DefaultListener returns the first listener of the node.
@@ -296,6 +350,9 @@ func (n *Node) DefaultListener() *transport.Listener {
 func (n *Node) Handler() transport.Handler {
 	return func(m *sip.Message) {
 		if g := n.E.Guard.Load(); g != nil && !g.Allow(m) {
+			return
+		}
+		if n.leaving.Load() && m.StatusCode == 0 && m.Recv != nil && !m.Recv.Loopback {
 			return
 		}
 		n.E.TL.Receive(n, m)
@@ -330,11 +387,17 @@ type Branch struct {
 	Listener *transport.Listener
 	Final    *sip.Message
 	// Local reports that Final was made here: the next hop gave no
-	// answer (408) or could not be reached (503).
-	Local    bool
+	// answer (408) or could not be reached (503). Unsent reports that the
+	// request has not left this node.
+	Local, Unsent bool
+	// Retried is set by a function that has sent the request to the same next
+	// hop again because of Final, with the credentials it was asked for. What
+	// comes of that is the next hop's answer, and Final is none for the caller.
+	Retried  bool
 	Data     any
 	done     bool
-	accepted *sip.Message // final answer after the proxy applied media and identity changes
+	accepted *sip.Message      // final answer after the proxy applied media and identity changes
+	refused  map[string]func() // ACKs for unforwarded 2xx, protected by Request.mu
 	// spec and alts let a branch whose next hop does not answer move on
 	// to the next address of the same name (RFC 3263 §4.3).
 	spec Target
@@ -495,6 +558,9 @@ func (n *Node) HandleRequest(st *txn.ServerTx) {
 		r.Out.Set(sip.HdrMaxForwards, strconv.Itoa(mf-1))
 	}
 	r.preprocessRoutes()
+	if r.In.Method == sip.MethodBye {
+		n.E.acks.hungUp(st)
+	}
 	st.OnCancel(func(*sip.Message) { r.post(event{kind: evCancel}) })
 	if !safe.Run(n.Log, "sip request handler", func() { n.Fn.OnRequest(r) }) {
 		if r.Replied() == 0 && len(r.Branches()) == 0 {
@@ -558,7 +624,7 @@ func (r *Request) preprocessRoutes() {
 			return
 		}
 		a, err := sip.ParseAddr(top)
-		if err != nil || !r.Node.IsLocal(&a.URI) {
+		if err != nil || !r.Node.IsLocal(&a.URI) || r.Node.Elsewhere(&a.URI, r.In) {
 			return
 		}
 		r.PoppedRoutes = append(r.PoppedRoutes, a)
@@ -667,6 +733,11 @@ type Target struct {
 	Ringing time.Duration // overrides NodeConfig.Ringing
 	Proto   string        // default protocol when the URI has none
 	Data    any
+	// ToHolder: when the next hop is a floating address of this function that
+	// another node holds, that node's own address is tried first
+	// (Engine.Holder). The dialog's later requests must not depend on which of
+	// the two it was.
+	ToHolder bool
 	// ExternalDown marks a next hop outside the network: our Record-Route
 	// facing it keeps the node's address (not the pool's).
 	ExternalDown bool
@@ -816,6 +887,11 @@ func (r *Request) Forward(t Target) (*Branch, error) {
 		noResponse = t.NoResponse
 	} else if fo := time.Duration(n.E.FailoverTimeout.Load()); len(b.alts) > 0 && fo > 0 {
 		noResponse = fo
+		if m.Method != sip.MethodInvite {
+			// Such a request is confirmed late: a next hop that waits for a
+			// phone says so only after OtherTrying.
+			noResponse = max(fo, n.E.TL.Timers().OtherTrying()*3/2)
+		}
 	}
 	r.mu.Lock()
 	b.ID = len(r.branches)
@@ -823,6 +899,9 @@ func (r *Request) Forward(t Target) (*Branch, error) {
 	r.mu.Unlock()
 	ct, err := n.E.TL.Send(m, branch, sock, dst, txn.ClientEvents{
 		NoResponse: noResponse, Ringing: ringing,
+		// Asked when a connection has been opened for the request, which this
+		// loop waits for: the CANCEL is still in its queue then.
+		Wanted: func() bool { return !r.ST.Cancelled() },
 		Response: func(_ *txn.ClientTx, resp *sip.Message) {
 			if r.finished.Load() {
 				// Nothing reads the request's events any more. A 2xx
@@ -842,6 +921,9 @@ func (r *Request) Forward(t Target) (*Branch, error) {
 		r.mu.Lock()
 		b.done = true
 		r.mu.Unlock()
+		if large && r.ST.Cancelled() {
+			return nil, ErrCancelled // while the connection was tried
+		}
 		if large {
 			// The peer takes no connection: the datagram after all.
 			n.Log.Debug("stream to the peer failed; sending the datagram", "method", r.In.Method, "peer", dst.Addr.String(), "err", err)
@@ -924,6 +1006,55 @@ func (n *Node) nextHop(ctx context.Context, m *sip.Message, t Target) (transport
 
 // nextHops is nextHop with the other addresses of the name, in order.
 func (n *Node) nextHops(ctx context.Context, m *sip.Message, t Target) ([]transport.Target, error) {
+	ts, err := n.resolveHops(ctx, m, t)
+	ts = n.E.kept(m, ts)
+	if t.ToHolder || m.ToTag() != "" {
+		ts = n.E.toHolder(ts)
+	}
+	return ts, err
+}
+
+// toHolder puts the holder's own address before a floating address that this
+// process stands by for (Engine.Holder). Only for requests whose Record-Route
+// says nothing new of where the dialog's next ones go: those within a dialog,
+// and those with a Record-Route of their own (Target.ToHolder).
+func (e *Engine) toHolder(ts []transport.Target) []transport.Target {
+	if e.Holder == nil || e.TM == nil {
+		return ts
+	}
+	for i, t := range ts {
+		if t.Here {
+			continue
+		}
+		l := e.TM.AwayListener(t.Proto, t.Addr)
+		if l == nil {
+			continue
+		}
+		if own, ok := e.Holder(l); ok && !slices.ContainsFunc(ts, func(o transport.Target) bool { return o.Proto == own.Proto && o.Addr == own.Addr }) {
+			return slices.Insert(slices.Clone(ts), i, own)
+		}
+	}
+	return ts
+}
+
+// kept marks the next hops of a hang-up that are a function of this process
+// which has the call, although its address has moved to another node since. That
+// node does not know the call: the function would never hear of its end, and
+// hold its record, its media and its bearer for hours.
+func (e *Engine) kept(m *sip.Message, ts []transport.Target) []transport.Target {
+	if m.Method != sip.MethodBye || e.Keeps == nil || e.TM == nil {
+		return ts
+	}
+	for i, t := range ts {
+		if l := e.TM.AwayListener(t.Proto, t.Addr); l != nil && e.Keeps(l, m) {
+			ts = slices.Clone(ts)
+			ts[i].Here = true
+		}
+	}
+	return ts
+}
+
+func (n *Node) resolveHops(ctx context.Context, m *sip.Message, t Target) ([]transport.Target, error) {
 	if t.Dst != nil {
 		return append([]transport.Target{*t.Dst}, t.DstAlts...), nil
 	}
@@ -1134,8 +1265,25 @@ func (r *Request) handle(ev event) {
 			r.Reply(487, "", nil)
 		}
 	case evFailure:
-		r.Node.E.Res.MarkDown(ev.b.Target, 30*time.Second)
-		if r.retryAlt(ev.b) {
+		// A next hop that has answered anything is there. It is the party
+		// beyond it that did not answer in time, and asking for that party
+		// by another way would ring, or deliver, twice.
+		heard := ev.b.CT != nil && ev.b.CT.Heard()
+		silent := errors.Is(ev.err, txn.ErrTimeout) && !errors.Is(ev.err, txn.ErrPeerGone) && !errors.Is(ev.err, txn.ErrConnLost)
+		ev.b.Unsent = errors.Is(ev.err, txn.ErrUnsent)
+		if !errors.Is(ev.err, txn.ErrUnsent) && !(silent && heard) {
+			r.Node.E.Res.MarkDown(ev.b.Target, 30*time.Second)
+		}
+		// A phone that rings already would refuse the same call from another
+		// node (RFC 3261 §8.2.2.2): that call has failed, and the caller can
+		// place it again.
+		rung := errors.Is(ev.err, txn.ErrPeerGone) && ev.b.CT != nil && ev.b.CT.Rang()
+		// Otherwise the next address is tried whatever the method (RFC 3263
+		// §4.3). A MESSAGE whose connection was lost is most often one that
+		// the peer closed as it arrived, unread. In the rare case that only
+		// the answer was lost, its text arrives twice, as it does when the
+		// sender tries again by itself.
+		if !rung && !(silent && heard) && r.retryAlt(ev.b) {
 			return
 		}
 		code, reason := 408, "Request Timeout"
@@ -1174,6 +1322,9 @@ func (r *Request) handleResponse(b *Branch, resp *sip.Message, local bool) {
 		}
 		return
 	case code < 300:
+		if retrans2xx && r.replayRefusal(b, up.ToTag()) {
+			return
+		}
 		if retrans2xx && b.accepted != nil && b.accepted.ToTag() == up.ToTag() {
 			_ = r.ST.Respond(b.accepted.Clone())
 			return
@@ -1295,7 +1446,7 @@ func (r *Request) bestLocked() *sip.Message {
 	}
 	var challenges []sip.Header
 	for _, b := range r.branches {
-		if b.Final == nil {
+		if b.Final == nil || b.Retried {
 			continue
 		}
 		up := b.Final
@@ -1331,12 +1482,23 @@ type Ack struct {
 	Out          *sip.Message
 	PoppedRoutes []sip.Addr
 	hideOut      bool
+	before       *sip.Message // handleAck
+	attempt      ackAttempt
 }
 
 // HandleAck implements txn.RequestHandler.
-func (n *Node) HandleAck(m *sip.Message) {
+func (n *Node) HandleAck(m *sip.Message) { n.handleAck(m, nil, firstAck) }
+
+// handleAck routes an ACK. One that is dealt with for the second time (AcksAgain)
+// has the body that this node gave it before, if it did: a session description
+// that answered an offer then would be taken for an offer now.
+func (n *Node) handleAck(m, before *sip.Message, attempt ackAttempt) {
 	defer safe.Recover(n.Log, "sip ACK")
-	a := &Ack{Node: n, In: m, Out: m.Clone()}
+	a := &Ack{Node: n, In: m, Out: m.Clone(), before: before, attempt: attempt}
+	if before != nil {
+		a.Out.SetBody("", nil)
+		a.Out.Del(sip.HdrContentEncoding)
+	}
 	if mf := m.MaxForwards(); mf == 0 {
 		return
 	} else if mf > 0 {
@@ -1362,6 +1524,12 @@ func (a *Ack) PoppedParam(name string) (string, bool) {
 // the incoming one, so retransmissions map to the same branch).
 func (a *Ack) Forward(t Target) error {
 	m := a.Out
+	if a.before != nil {
+		m.SetBody(a.before.Get(sip.HdrContentType), a.before.Body)
+		if v := a.before.Get(sip.HdrContentEncoding); v != "" {
+			m.Set(sip.HdrContentEncoding, v)
+		}
+	}
 	if t.URI != "" {
 		m.RequestURI = t.URI
 	}
@@ -1375,7 +1543,19 @@ func (a *Ack) Forward(t Target) error {
 	if dsts, err = a.Node.permitted(m, dsts, t); err != nil {
 		return err
 	}
-	dst := dsts[0]
+	// Not to a node that is known to have stopped: nothing would send it again. If
+	// that became known only while the function chose the way, it chooses anew.
+	e, stands := a.Node.E, 0
+	if e.TL.IsGone(dsts[0].Addr) && !(e.OfEmergency != nil && e.OfEmergency(a.In)) {
+		stands = slices.IndexFunc(dsts, func(d transport.Target) bool { return !e.TL.IsGone(d.Addr) })
+	}
+	if stands < 0 {
+		if a.attempt != lastAck {
+			e.acks.retryLast(a)
+		}
+		return txn.ErrPeerGone
+	}
+	dst := dsts[stands]
 	sock := a.Node.sourceListener(t, dst)
 	if sock == nil {
 		return transport.ErrNoListener
@@ -1388,6 +1568,17 @@ func (a *Ack) Forward(t Target) error {
 	}
 	if h := a.Node.E.Hider.Load(); h != nil && (a.hideOut || t.Hide) {
 		h.hideRequest(m, sock, 0)
+	}
+	if e.acks.keep.Load() > 0 {
+		if e.TM.IsLoopback(dst) {
+			e.TL.LinkACK(a.In, m)
+		} else if e.CoreAddr(dst.Addr.Addr()) {
+			x := sentAck{node: a.Node, in: a.In, dst: netip.AddrPortFrom(dst.Addr.Addr().Unmap(), dst.Addr.Port()), at: time.Now()}
+			if !bytes.Equal(m.Body, a.In.Body) {
+				x.out = m
+			}
+			e.acks.add(x, a.attempt)
+		}
 	}
 	_, err = a.Node.E.TM.Send(sock, m, dst)
 	return err
@@ -1449,6 +1640,9 @@ func (r *Request) relayLater(b *Branch) func(*sip.Message) {
 					r.unhideResponse(h, resp)
 				}
 			}
+			if r.replayRefusal(b, tag) {
+				return
+			}
 			if onReply == nil || onReply(b, resp) {
 				r.Send(resp)
 				answers[tag] = resp.Clone()
@@ -1501,10 +1695,19 @@ func (n *Node) SendRequestVetted(ctx context.Context, m *sip.Message, nextHop st
 	return n.sendRequest(ctx, m, Target{NextHop: nextHop, Vetted: true}, timeout)
 }
 
+// SendRequestFrom is SendRequestVetted for a server that knows this node by the
+// address of listener l.
+func (n *Node) SendRequestFrom(ctx context.Context, m *sip.Message, l *transport.Listener, timeout time.Duration) (*sip.Message, error) {
+	return n.sendRequest(ctx, m, Target{Listener: l, Vetted: true}, timeout)
+}
+
 func (n *Node) sendRequest(ctx context.Context, m *sip.Message, t Target, timeout time.Duration) (*sip.Message, error) {
 	dst, err := n.NextHopTo(ctx, m, t)
 	if err != nil {
 		return nil, err
+	}
+	if t.Listener != nil {
+		return n.SendRequestVia(m, t.Listener, dst, timeout)
 	}
 	return n.SendRequestTo(m, dst, timeout)
 }

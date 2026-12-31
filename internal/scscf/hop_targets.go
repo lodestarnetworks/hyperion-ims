@@ -410,7 +410,7 @@ func (s *SCSCF) partyHop(ctx context.Context, out *sip.Message, u *sip.URI, legs
 // toParty forwards a request of a tracked leg to the remote target a party
 // gave, as partyHop allows.
 func (s *SCSCF) toParty(ctx context.Context, t proxy.Target, out *sip.Message, u *sip.URI, popped []sip.Addr) (proxy.Target, int, string) {
-	dsts, vetted, code, reason := s.partyHop(ctx, out, u, legsOf(popped))
+	dsts, vetted, code, reason := s.partyHop(ctx, out, u, legKinds(popped))
 	if code != 0 {
 		return t, code, reason
 	}

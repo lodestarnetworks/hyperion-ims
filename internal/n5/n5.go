@@ -28,35 +28,48 @@ import (
 	"sync"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/rx"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 )
 
 // Config sets up the client.
 type Config struct {
-	PCF       string // base URI, http://pcf.5gc.example:7777
-	BSF       string // base URI of the BSF; used when PCF is empty
-	NotifyURI string // base URI the PCF reaches this node at, http://10.0.0.5:7781
-	AFAppID   string
-	DNN       string
-	Timeout   time.Duration
+	PCF           string // base URI, http://pcf.5gc.example:7777
+	BSF           string // base URI of the BSF; used when PCF is empty
+	NotifyURI     string // base URI the PCF reaches this node at, http://10.0.0.5:7781
+	AFAppID       string
+	DNN           string
+	Timeout       time.Duration
+	RecoveryDir   string // empty disables durable N5 recovery
+	RecoveryLimit int
 }
 
 // Client implements rx.Policy over N5.
 type Client struct {
-	mu   sync.RWMutex
-	cfg  Config
-	http *http.Client
-	log  *slog.Logger
+	// Guarded by smu. Present only while waiting for a create response.
+	pendingCreates map[string]*pendingCreate
+	mu             sync.RWMutex
+	cfg            Config
+	http           *http.Client
+	log            *slog.Logger
 
 	// OnAbort and OnReAuth carry the PCF's notifications to the P-CSCF in
 	// the Rx form it already handles.
 	OnAbort  func(sid string, cause uint32)
 	OnReAuth func(sid string, actions []uint32)
+	// Late, when set, reports whether a session that is not known here may still be
+	// on its way from another node, which has had it until now (TakeOver). What the
+	// PCF says of it waits for that.
+	Late func() bool
 
 	smu      sync.Mutex
 	sessions map[string]string // our session id -> app session resource URI
+	deletes  map[string]*deletion
 
-	srv *http.Server
+	journal     *journal
+	recoveryErr error
+	srv         *http.Server
 }
 
 // New creates a client.
@@ -69,8 +82,12 @@ func New(cfg Config, log *slog.Logger) *Client {
 	p.SetHTTP2(true)
 	tr := &http.Transport{Protocols: p, DialContext: (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		IdleConnTimeout: 90 * time.Second}
-	c := &Client{log: log.With("component", "n5"), sessions: map[string]string{}, http: &http.Client{Transport: tr}}
+	c := &Client{log: log.With("component", "n5"), sessions: map[string]string{}, deletes: map[string]*deletion{}, http: &http.Client{Transport: tr}}
 	c.Configure(cfg)
+	if cfg.RecoveryDir != "" {
+		c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		c.recoveryErr = c.openJournal(cfg)
+	}
 	return c
 }
 
@@ -86,6 +103,9 @@ func (c *Client) Configure(cfg Config) {
 		cfg.Timeout = 5 * time.Second
 	}
 	c.mu.Lock()
+	if c.cfg.RecoveryDir != "" {
+		cfg.PCF, cfg.BSF, cfg.RecoveryDir, cfg.RecoveryLimit = c.cfg.PCF, "", c.cfg.RecoveryDir, c.cfg.RecoveryLimit
+	}
 	c.cfg = cfg
 	c.mu.Unlock()
 }
@@ -235,13 +255,20 @@ func newID() string {
 
 // AAR creates or updates the UE's application session.
 func (c *Client) AAR(ctx context.Context, a *rx.AAR) (string, rx.Result, error) {
+	if c.recoveryErr != nil {
+		return "", rx.Result{}, c.recoveryErr
+	}
 	cfg := c.conf()
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 	sid := a.SessionID
 	c.smu.Lock()
 	res := c.sessions[sid]
+	deleting := c.deletingLocked(sid)
 	c.smu.Unlock()
+	if deleting || a.Update && res == "" {
+		return sid, rx.Result{}, errors.New("n5: session is no longer bound to a PCF resource")
+	}
 	if sid != "" && res != "" {
 		patch := map[string]any{"ascReqData": map[string]any{"medComponents": components(a.Media)}}
 		code, _, err := c.do(ctx, http.MethodPatch, res, "application/merge-patch+json", patch, nil)
@@ -252,6 +279,12 @@ func (c *Client) AAR(ctx context.Context, a *rx.AAR) (string, rx.Result, error) 
 	}
 	if sid == "" {
 		sid = "n5-" + newID()
+	} else if c.journal != nil {
+		return "", rx.Result{}, errors.New("n5: recovery requires locally allocated session IDs")
+	}
+	if c.journal != nil && !c.journal.current() {
+		c.journal.failures.Add(1)
+		return "", rx.Result{}, errJournal
 	}
 	base := cfg.PCF
 	if base == "" && cfg.BSF != "" {
@@ -289,6 +322,11 @@ func (c *Client) AAR(ctx context.Context, a *rx.AAR) (string, rx.Result, error) 
 			MedSubComps: map[string]MediaSubComponent{"1": {FNum: 1, FlowUsage: "AF_SIGNALLING"}}}}
 	}
 	req.EvSubsc = &EventsSubscReqData{Events: events, NotifURI: notify}
+	pending := &pendingCreate{}
+	if !c.beginCreate(sid, pending) {
+		return "", rx.Result{}, errors.New("n5: pending policy operations at capacity or duplicate session")
+	}
+	defer c.finishCreate(sid)
 	var created AppSessionContext
 	code, loc, err := c.do(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/npcf-policyauthorization/v1/app-sessions", "application/json",
 		AppSessionContext{AscReqData: req}, &created)
@@ -298,37 +336,54 @@ func (c *Client) AAR(ctx context.Context, a *rx.AAR) (string, rx.Result, error) 
 	r := result(code)
 	if r.Success() {
 		if loc == "" {
+			if c.journal != nil {
+				c.journal.failures.Add(1)
+			}
 			return "", rx.Result{}, errors.New("n5: the PCF gave no Location for the session")
+		}
+		if c.journal != nil && strings.HasPrefix(loc, "//") {
+			c.journal.failures.Add(1)
+			return "", rx.Result{}, errJournal
 		}
 		if u, err := url.Parse(loc); err == nil && !u.IsAbs() {
 			loc = strings.TrimRight(base, "/") + "/" + strings.TrimLeft(loc, "/")
 		}
+		if c.journal != nil {
+			if err := c.recordGrant(sid, loc, a.Signalling); err != nil {
+				return "", rx.Result{}, err
+			}
+		}
 		c.smu.Lock()
-		c.sessions[sid] = loc
+		lost, terminated := pending.lost, pending.terminated
+		if !terminated || c.journal != nil {
+			c.sessions[sid] = loc
+		}
+		delete(c.pendingCreates, sid)
 		c.smu.Unlock()
+		if terminated && c.journal != nil {
+			if err := c.retireTerminated(ctx, sid); err != nil {
+				return "", rx.Result{}, err
+			}
+		}
+		if lost || terminated {
+			if !terminated {
+				// The PCF supplied a resource for an unsuccessful grant.
+				// Retire it even if the calling SIP transaction just ended.
+				cleanup, stop := context.WithTimeout(context.Background(), cfg.Timeout)
+				defer stop()
+				if err := c.STR(cleanup, sid, 1); err != nil {
+					return "", rx.Result{}, err
+				}
+			}
+			return "", rx.Result{Code: codeNoSession, Experimental: true}, nil
+		}
 	}
 	return sid, r, nil
 }
 
 // STR deletes the application session.
 func (c *Client) STR(ctx context.Context, sid string, cause uint32) error {
-	c.smu.Lock()
-	res := c.sessions[sid]
-	delete(c.sessions, sid)
-	c.smu.Unlock()
-	if res == "" {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, c.conf().Timeout)
-	defer cancel()
-	code, _, err := c.do(ctx, http.MethodPost, res+"/delete", "application/json", nil, nil)
-	if err != nil {
-		return err
-	}
-	if code/100 != 2 && code != 404 {
-		return fmt.Errorf("n5: delete answered %d", code)
-	}
-	return nil
+	return c.deleteSession(ctx, sid, nil)
 }
 
 func result(code int) rx.Result {
@@ -363,13 +418,19 @@ func (c *Client) do(ctx context.Context, method, uri, ctype string, in, out any)
 	req.Header.Set("Accept", "application/json, application/problem+json")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if c.journal != nil {
+			if ctx.Err() != nil {
+				return 0, "", ctx.Err()
+			}
+			return 0, "", errors.New("n5: PCF request failed")
+		}
 		return 0, "", fmt.Errorf("n5: %w", err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
 		var pd ProblemDetails
-		if json.Unmarshal(b, &pd) == nil && pd.Cause != "" {
+		if c.journal == nil && json.Unmarshal(b, &pd) == nil && pd.Cause != "" {
 			c.log.Info("PCF refused", "method", method, "status", resp.StatusCode, "cause", pd.Cause, "detail", pd.Detail)
 		}
 		return resp.StatusCode, "", nil
@@ -438,7 +499,7 @@ const (
 func (c *Client) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /n5/{sid}/notify", func(w http.ResponseWriter, r *http.Request) {
-		sid := r.PathValue("sid")
+		sid := c.await(r)
 		var n EventsNotification
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&n); err != nil {
 			http.Error(w, "bad notification", http.StatusBadRequest)
@@ -455,30 +516,69 @@ func (c *Client) Handler() http.Handler {
 				acts = append(acts, actionLossOfBearer)
 			}
 		}
-		if f := c.OnReAuth; f != nil && len(acts) > 0 {
-			go f(sid, acts)
+		c.smu.Lock()
+		pending := c.pendingCreates[sid]
+		if pending != nil {
+			for _, action := range acts {
+				if action == actionFailedAllocation || action == actionLossOfBearer {
+					pending.lost = true
+				}
+			}
+		}
+		_, known := c.sessions[sid]
+		c.smu.Unlock()
+		if f := c.OnReAuth; f != nil && known && len(acts) > 0 {
+			safe.Go(c.log, "n5 event", func() { f(sid, acts) })
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /n5/{sid}/terminate", func(w http.ResponseWriter, r *http.Request) {
-		sid := r.PathValue("sid")
+		sid := c.await(r)
 		var t TerminationInfo
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&t)
-		c.log.Info("PCF ended a session", "session", sid, "cause", t.TermCause)
 		c.smu.Lock()
-		delete(c.sessions, sid)
+		pending := c.pendingCreates[sid]
+		if pending != nil {
+			pending.terminated = true
+		}
+		_, known := c.sessions[sid]
+		if c.journal == nil {
+			c.forgetSessionLocked(sid)
+		}
 		c.smu.Unlock()
-		if f := c.OnAbort; f != nil {
-			go f(sid, 0)
+		if c.journal != nil {
+			// An early callback cannot wait for its own create response.
+			// Record the termination above and ask the PCF to retry.
+			if pending != nil && !known {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if known {
+				err := c.retireTerminated(r.Context(), sid)
+				// Detach the local owner even when storage is unavailable.
+				// The PCF must retry until cleanup is durable.
+				if f := c.OnAbort; f != nil && !safe.Run(c.log, "n5 termination", func() { f(sid, 0) }) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if err != nil {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
+		} else if f := c.OnAbort; f != nil && known {
+			safe.Go(c.log, "n5 termination", func() { f(sid, 0) })
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
 }
 
-// Listen serves notifications on addr (HTTP/2 without TLS, and HTTP/1.1).
+// Listen serves notifications on addr (HTTP/2 without TLS, and HTTP/1.1). It may
+// be a floating address that this node does not hold yet.
 func (c *Client) Listen(addr string) (net.Addr, error) {
-	ln, err := net.Listen("tcp", addr)
+	lc := net.ListenConfig{Control: failover.BindControl}
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return nil, err
 	}

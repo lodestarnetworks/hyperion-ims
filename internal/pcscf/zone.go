@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/ipsec"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
@@ -35,6 +36,7 @@ var trustHeaders = []string{
 	"P-Profile-Key",
 	sip.HdrPVisitedNetworkID,
 	core.HdrAccount,
+	core.HdrExit,
 }
 
 // handsetHidden are the trust domain's headers that never reach a
@@ -53,6 +55,7 @@ var handsetHidden = []string{
 	sip.HdrPChargingFunctionAddresses,
 	sip.HdrPAssertedService,
 	core.HdrAccount,
+	core.HdrExit,
 }
 
 // stripTrust removes the trust domain's headers and the configured extra
@@ -177,6 +180,29 @@ func (p *PCSCF) AcceptProtected(m *sip.Message) bool {
 	}
 	p.ObserveProtected(m)
 	return true
+}
+
+// AcceptAnswer reports whether a response can be the answer of the handset at
+// peer to a request that went to it over its security association. It has to
+// come over an association of that handset as well (TS 33.203 §7). Whoever has
+// read the request on its way, as anybody there can with the null cipher, could
+// answer in the handset's place otherwise and be connected to the caller: from
+// any address, or over an association of his own.
+//
+// As for requests, pcscf.unprotected: allow takes them all, and an emergency
+// call is left alone (outsideAssociation).
+func (p *PCSCF) AcceptAnswer(peer netip.AddrPort, resp *sip.Message) bool {
+	r := resp.Recv
+	if r == nil || r.Loopback || p.Cfg().PCSCF.Unprotected == "allow" || p.isProtected(sockOf(resp)) && r.Src.Addr().Unmap() == peer.Addr().Unmap() {
+		return true
+	}
+	if c, known := p.Calls.Snapshot(calls.Key("pcscf", resp.CallID(), "orig")); known && c.Emergency {
+		return true
+	}
+	p.M.Sessions.With("pcscf", "answer", "unprotected").Inc()
+	p.Log.Debug("dropped an answer that did not come over the security association of the handset asked", "handset", peer.String(),
+		"source", r.Src.String(), "local", r.Local.String(), "status", resp.StatusCode, "method", resp.CSeqMethod())
+	return false
 }
 
 // protectedDropReason tells why a message on a protected port matched no

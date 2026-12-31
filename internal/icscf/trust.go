@@ -10,8 +10,9 @@ import (
 // outsideAssertions are the headers only the IMS core may assert: whose
 // session this is (P-Served-User, TS 24.229 §5.4.3.2), who is calling
 // (P-Asserted-Identity, RFC 3325 §5: never believed from outside the
-// trust domain) and the account a request was sent for.
-var outsideAssertions = []string{sip.HdrPServedUser, sip.HdrPAssertedIdentity, core.HdrAccount}
+// trust domain), the account a request was sent for and what another core
+// has decided about it.
+var outsideAssertions = []string{sip.HdrPServedUser, sip.HdrPAssertedIdentity, core.HdrAccount, core.HdrExit}
 
 // stripOutside removes from a request that came from outside the IMS core
 // (proxy.Engine.FromCore) everything that would make the S-CSCF treat it

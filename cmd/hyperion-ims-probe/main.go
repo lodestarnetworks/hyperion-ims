@@ -70,11 +70,13 @@ func die(err error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: hyperion-ims-probe register|call|message|load-reg|load-call|relay-bench|responder [flags]")
+		fmt.Fprintln(os.Stderr, "usage: hyperion-ims-probe register|call|message|load-reg|load-call|lab-reconnect|lab-audio|relay-bench|responder|n5-inventory [flags]")
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	switch cmd {
+	case "n5-inventory":
+		os.Exit(n5Inventory(args, os.Stdout))
 	case "register":
 		register(args)
 	case "call":
@@ -85,6 +87,22 @@ func main() {
 		loadReg(args)
 	case "load-call":
 		loadCall(args)
+	case "lab-reconnect":
+		if err := labReconnect(args, os.Stdin, os.Stdout); err != nil {
+			die(err)
+		}
+	case "lab-audio":
+		if err := labAudio(args); err != nil {
+			die(err)
+		}
+	case "lab-calls":
+		if err := labCalls(args, os.Stdin, os.Stdout); err != nil {
+			die(err)
+		}
+	case "lab-calls-join":
+		if err := labCallsJoin(args, os.Stdout); err != nil {
+			die(err)
+		}
 	case "relay-bench":
 		relayBench(args)
 	case "responder":
@@ -183,7 +201,7 @@ func call(args []string) {
 	answered := time.Now()
 	if media != nil {
 		if err := media.verify(res.Body); err != nil {
-			_, _ = ua1.Hangup(ctx, d)
+			_, _ = releaseCall(ua1, d)
 			die(err)
 		}
 	}
@@ -205,12 +223,14 @@ func call(args []string) {
 		}
 		return
 	}
-	bye, err := ua1.Hangup(ctx, d)
+	bye, err := releaseCall(ua1, d)
 	if err != nil {
 		die(err)
 	}
 	fmt.Printf("BYE: %d %s\n", bye.StatusCode, bye.Reason)
-	res2, err := ua1.SendMessage(ctx, *target, "Hello from Hyperion IMS")
+	msgCtx, msgCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer msgCancel()
+	res2, err := ua1.SendMessage(msgCtx, *target, "Hello from Hyperion IMS")
 	if err == nil {
 		fmt.Printf("MESSAGE: %d %s (callee received %d)\n", res2.StatusCode, res2.Reason, ua2.Messages.Load())
 	}
@@ -417,6 +437,42 @@ func loadReg(args []string) {
 	printReport(st.report("IMS registration (AKA, P->I->S, UAR+MAR+SAR)", c.pcscf, time.Since(start)), *asJSON)
 }
 
+type loadCaller interface {
+	Call(context.Context, string) (*ua.Dialog, *sip.Message, error)
+	Hangup(context.Context, *ua.Dialog) (*sip.Message, error)
+}
+
+// The duration flag gates call arrivals. Even after arrivals stop, a call
+// already offered gets its full talk time and a separate release budget.
+func placeLoadCall(caller loadCaller, target string, hold time.Duration) (time.Duration, error) {
+	t0 := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	d, _, err := caller.Call(ctx, target)
+	setup := time.Since(t0)
+	cancel()
+	if err != nil {
+		return setup, err
+	}
+	if hold > 0 {
+		select {
+		case <-d.Ended:
+			return setup, errors.New("call ended before requested hold")
+		case <-time.After(hold):
+		}
+	}
+	res, err := releaseCall(caller, d)
+	if err == nil && res.StatusCode != 200 {
+		err = fmt.Errorf("BYE %d", res.StatusCode)
+	}
+	return setup, err
+}
+
+func releaseCall(caller loadCaller, d *ua.Dialog) (*sip.Message, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return caller.Hangup(ctx, d)
+}
+
 func loadCall(args []string) {
 	fs := flag.NewFlagSet("load-call", flag.ExitOnError)
 	c := flags(fs)
@@ -429,8 +485,16 @@ func loadCall(args []string) {
 	dur := fs.Duration("duration", 10*time.Second, "test duration")
 	asJSON := fs.Bool("json", false, "JSON output")
 	_ = fs.Parse(args)
-	ta, _ := ua.Listen(c.local)
-	tb, _ := ua.Listen(c.local)
+	ta, err := ua.Listen(c.local)
+	if err != nil {
+		die(err)
+	}
+	defer ta.Close()
+	tb, err := ua.Listen(c.local)
+	if err != nil {
+		die(err)
+	}
+	defer tb.Close()
 	caller, callee := c.ue(ta, *aBase, ""), c.ue(tb, *bBase, "")
 	rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
 	for _, u := range []*ua.UA{caller, callee} {
@@ -455,21 +519,10 @@ func loadCall(args []string) {
 						return
 					}
 				}
-				t0 := time.Now()
-				cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
-				d, _, err := caller.Call(cctx, *target)
-				setup := time.Since(t0)
-				if err == nil {
-					if *hold > 0 {
-						time.Sleep(*hold)
-					}
-					var res *sip.Message
-					res, err = caller.Hangup(cctx, d)
-					if err == nil && res.StatusCode != 200 {
-						err = fmt.Errorf("BYE %d", res.StatusCode)
-					}
+				if ctx.Err() != nil {
+					return
 				}
-				ccancel()
+				setup, err := placeLoadCall(caller, *target, *hold)
 				st.add(setup, err)
 			}
 		}()

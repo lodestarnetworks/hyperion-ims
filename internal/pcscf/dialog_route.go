@@ -5,10 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
@@ -36,7 +40,24 @@ const routeParam = "rs"
 
 // routeKeyFile is where the signing key is kept, beside the registration
 // snapshot, so that dialogs outlive a restart as registrations do.
-const routeKeyFile = "pcscf-route.key"
+// earlierKeyFile has the one before it, once the nodes of a cluster have come
+// to share a key (shareRouteKey).
+const (
+	routeKeyFile   = "pcscf-route.key"
+	earlierKeyFile = "pcscf-route-earlier.key"
+)
+
+// earlierKeys are keys that nothing is signed with any more. The dialogs that
+// were go on, for days if they are subscriptions, but not for ever.
+type earlierKeys struct {
+	mu   sync.RWMutex
+	keys map[string]earlierKey // by the node that signed with it ("": this one)
+}
+
+type earlierKey struct {
+	key   [32]byte
+	until time.Time // it counts until then (RouteKeyEnd)
+}
 
 // routeSecret is the key that signs handset route sets: the one kept on
 // disk once Start has read it, a key of this process until then.
@@ -57,6 +78,7 @@ func (p *PCSCF) routeSecret() *[32]byte {
 // first start with route signing, when every dialog in progress was set
 // up without it (legacy_route.go).
 func (p *PCSCF) loadRouteKey(path string) (created bool) {
+	p.loadEarlierKey(path)
 	missing := false
 	if b, err := os.ReadFile(path); err == nil {
 		raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
@@ -79,6 +101,100 @@ func (p *PCSCF) loadRouteKey(path string) (created bool) {
 		return false
 	}
 	return missing
+}
+
+// shareRouteKey signs with the key that every node of the cluster has, not with
+// one of this P-CSCF's own: the node that takes its address over then knows the
+// dialogs by it. The file has it too, so an earlier version goes on with it. The
+// key that was there before is kept beside, for the dialogs that were signed
+// with it. The result is that of loadRouteKey: whether there was no key at all.
+func (p *PCSCF) shareRouteKey(path string, key [32]byte) (created bool) {
+	p.routeKey.Store(&key)
+	own, err := readRouteKey(path)
+	if err != nil {
+		p.Log.Warn("P-CSCF dialog route key not read: handsets' requests in dialogs begun before the nodes shared a key are refused", "file", path, "err", err)
+	}
+	if own != nil && *own != key {
+		if err = writeRouteKey(filepath.Join(filepath.Dir(path), earlierKeyFile), own); err != nil {
+			p.Log.Warn("P-CSCF dialog route key of before the nodes shared one not kept beside it: left where it is", "file", path, "err", err)
+			p.AcceptRouteKey("", *own, p.RouteKeyEnd(time.Now()))
+			return false
+		}
+	}
+	p.loadEarlierKey(path)
+	if own != nil && *own == key {
+		return false
+	}
+	missing := own == nil && err == nil
+	if err := writeRouteKey(path, &key); err != nil {
+		p.Log.Warn("P-CSCF dialog route key not saved: an earlier version would not know the dialogs signed with it", "file", path, "err", err)
+		return false
+	}
+	return missing
+}
+
+// loadEarlierKey reads the key kept beside the one at path, if there is one. Its
+// file was written when it had signed its last dialog.
+func (p *PCSCF) loadEarlierKey(path string) {
+	file := filepath.Join(filepath.Dir(path), earlierKeyFile)
+	k, err := readRouteKey(file)
+	if err != nil {
+		p.Log.Warn("P-CSCF's earlier dialog route key not read", "err", err)
+	} else if k != nil {
+		last := time.Now()
+		if st, err := os.Stat(file); err == nil && st.ModTime().Before(last) {
+			last = st.ModTime()
+		}
+		p.AcceptRouteKey("", *k, p.RouteKeyEnd(last))
+	}
+}
+
+// RouteKeyEnd is until when a key counts that has signed no dialog since a time. By
+// then those that it signed are over: a subscription ends with its registration, and
+// a call has a limit too. Whoever finds the key later, on a server that is not in use
+// any more for example, can do nothing with it.
+func (p *PCSCF) RouteKeyEnd(last time.Time) time.Time {
+	return last.Add(max(time.Duration(p.Cfg().SCSCF.Registration.Max)*time.Second, legRecordLife))
+}
+
+// readRouteKey reads a key, or nil when there is no such file.
+func readRouteKey(path string) (*[32]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			err = nil
+		}
+		return nil, err
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(raw) != 32 {
+		return nil, errors.New("not a key")
+	}
+	return (*[32]byte)(raw), nil
+}
+
+func writeRouteKey(path string, k *[32]byte) error {
+	return statefile.Replace(path, []byte(hex.EncodeToString(k[:])+"\n"))
+}
+
+// AcceptRouteKey lets dialogs go on until a time that a node of the cluster signed
+// with a key of its own, before the nodes shared one.
+func (p *PCSCF) AcceptRouteKey(node string, k [32]byte, until time.Time) {
+	p.earlier.mu.Lock()
+	defer p.earlier.mu.Unlock()
+	if p.earlier.keys == nil {
+		p.earlier.keys = map[string]earlierKey{}
+	}
+	p.earlier.keys[node] = earlierKey{k, until}
+}
+
+// EarlierRouteKey is the key this P-CSCF signed with before the nodes shared
+// one, for the others to accept, and until when. There is none once that is over.
+func (p *PCSCF) EarlierRouteKey() (k [32]byte, until time.Time, ok bool) {
+	p.earlier.mu.RLock()
+	defer p.earlier.mu.RUnlock()
+	e := p.earlier.keys[""]
+	return e.key, e.until, time.Now().Before(e.until)
 }
 
 // canonURI is a URI as routing sees it, so that a handset may rewrite the
@@ -126,7 +242,10 @@ func canonTarget(uri string) string {
 // routeMAC signs a handset's entry of a dialog with the route set behind
 // it (rest, next hop first) and, when there is none, the remote target.
 func (p *PCSCF) routeMAC(callID string, entry sip.URI, rest []string, target string) string {
-	k := p.routeSecret()
+	return routeMACOf(p.routeSecret(), callID, entry, rest, target)
+}
+
+func routeMACOf(k *[32]byte, callID string, entry sip.URI, rest []string, target string) string {
 	h := hmac.New(sha256.New, k[:])
 	put := func(s string) {
 		h.Write([]byte(s))
@@ -242,11 +361,27 @@ func (p *PCSCF) handsetRoute(popped []sip.Addr, out *sip.Message) (sip.Addr, int
 		if len(rest) > 0 && out.First(sip.HdrRoute) != rest[0] {
 			return a, 403
 		}
-		want := p.routeMAC(out.CallID(), a.URI, rest, out.RequestURI)
-		if hmac.Equal([]byte(strings.ToLower(sig)), []byte(want)) {
+		if p.signedBy(sig, func(k *[32]byte) string { return routeMACOf(k, out.CallID(), a.URI, rest, out.RequestURI) }) {
 			return a, 0
 		}
 		return a, 403
 	}
 	return sip.Addr{}, 481
+}
+
+// signedBy reports whether a signature is what mac gives with the key in use,
+// or with an earlier one.
+func (p *PCSCF) signedBy(sig string, mac func(k *[32]byte) string) bool {
+	got := []byte(strings.ToLower(sig))
+	if hmac.Equal(got, []byte(mac(p.routeSecret()))) {
+		return true
+	}
+	p.earlier.mu.RLock()
+	defer p.earlier.mu.RUnlock()
+	for _, e := range p.earlier.keys {
+		if time.Now().Before(e.until) && hmac.Equal(got, []byte(mac(&e.key))) {
+			return true
+		}
+	}
+	return false
 }

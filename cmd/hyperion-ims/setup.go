@@ -816,6 +816,10 @@ EnvironmentFile=-@ENV@
 ExecStartPre=@EXE@ -config @CONFIG@ -check
 ExecStart=@EXE@ -config @CONFIG@
 ExecReload=/bin/kill -HUP $MAINPID
+# A service that was killed could not give its floating addresses up. This
+# removes them at once. Otherwise they stay on the interface for some seconds,
+# beside the next node's. With the dash a failure here changes nothing.
+ExecStopPost=-@EXE@ -config @CONFIG@ -release-floating
 Restart=on-failure
 RestartSec=2
 # While it keeps failing, wait longer between attempts, up to 30 s

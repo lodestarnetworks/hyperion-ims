@@ -20,6 +20,9 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/ua"
 )
 
+// clusterNodeLog replaces the nodes' logger where a test keeps their log.
+var clusterNodeLog *slog.Logger
+
 // clusterNode starts one node of a test cluster: "edge" runs a P-CSCF,
 // "core" an I-CSCF and an S-CSCF. All share the S-CSCF pool name the fake
 // HSS hands out, so the HSS sees one S-CSCF.
@@ -90,7 +93,11 @@ func clusterNode(t *testing.T, hss *fakeHSS, name, site, kind string, port int, 
 		f(cfg)
 	}
 	cfg.ApplyDefaults()
-	a, err := New(cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	log := clusterNodeLog
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	}
+	a, err := New(cfg, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +117,9 @@ func clusterNode(t *testing.T, hss *fakeHSS, name, site, kind string, port int, 
 			return true
 		})
 	}
+	// For three heartbeats a node that has just come is named last in the
+	// pools, its own included. What the tests expect is the order after that.
+	time.Sleep(4 * cfg.Cluster.Heartbeat.Duration)
 	return a
 }
 
@@ -238,11 +248,19 @@ func TestPCSCFRestoration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hss := tc.hss
 			hss.start(t)
+			// Only Alice's P-CSCF should fail here. A transient loss of a
+			// pool member must not turn Bob's first hop into a resolution
+			// failure. TestClusterCoreFailover exercises named service routes.
+			const interrogating = "sip:127.0.0.1:24191"
+			serving := netip.MustParseAddrPort("127.0.0.1:24192")
+			pinCore := func(c *config.Config) { c.PCSCF.ICSCF = interrogating }
 			core := clusterNode(t, hss, "core-1", "leeds", "core", 24191, nil, func(c *config.Config) {
+				c.SCSCF.Name = "sip:" + serving.String()
+				c.SCSCF.ICSCF = interrogating
 				c.Timers.NoResponse = config.D(2 * time.Second)
 			})
-			edgeA := clusterNode(t, hss, "edge-a", "leeds", "edge", 25191, core)
-			edgeB := clusterNode(t, hss, "edge-b", "leeds", "edge", 25195, core, func(c *config.Config) {
+			edgeA := clusterNode(t, hss, "edge-a", "leeds", "edge", 25191, core, pinCore)
+			edgeB := clusterNode(t, hss, "edge-b", "leeds", "edge", 25195, core, pinCore, func(c *config.Config) {
 				c.PCSCF.Media = "builtin"
 				c.Media.Builtin.Address = "127.0.0.1"
 				c.Media.Builtin.PortMin, c.Media.Builtin.PortMax = 33300, 33399
@@ -270,8 +288,28 @@ func TestPCSCFRestoration(t *testing.T) {
 					t.Fatalf("register %s: %v", u.IMPU, err)
 				}
 			}
+			requireHop := func(label string, routes []string, want netip.AddrPort) {
+				t.Helper()
+				if len(routes) != 1 {
+					t.Fatalf("%s has %d hops, want one", label, len(routes))
+				}
+				hop, err := sip.ParseAddr(routes[0])
+				if err != nil || hop.URI.Scheme != "sip" || hop.URI.HostAddr() != want.Addr().String() ||
+					hop.URI.Port != int(want.Port()) || !hop.URI.HasParam("lr") ||
+					(hop.URI.Transport() != "" && !strings.EqualFold(hop.URI.Transport(), "udp")) {
+					t.Fatalf("%s must be a numeric UDP route to %v", label, want)
+				}
+			}
+			requireHop("Bob's service route", bob.ServiceRoute, serving)
+			binding, ok := core.S.Reg.Get(alice.IMPU)
+			if !ok || len(binding.Contacts) != 1 {
+				t.Fatal("expected one contact for Alice before edge loss")
+			}
+			requireHop("Alice's registered path", binding.Contacts[0].Path, alice.Cfg.PCSCF)
 			edgeA.Close() // alice's P-CSCF goes away
-			before := core.TL.Stats.Timeouts.Load()
+			// A node that has said goodbye is not waited for (txn.SetGone).
+			failures := func() uint64 { return core.TL.Stats.Timeouts.Load() + core.TL.Stats.PeerGone.Load() }
+			before := failures()
 			if _, res, err := bob.Call(ctx, "tel:+447700900101"); err == nil || res == nil || res.StatusCode != 408 {
 				t.Fatalf("expected 408 for dead P-CSCF: %v %+v", err, res)
 			}
@@ -283,11 +321,11 @@ func TestPCSCFRestoration(t *testing.T) {
 				}
 				return false
 			})
-			// Only the dead P-CSCF should time out. The co-located
+			// Only the dead P-CSCF should fail to answer. The co-located
 			// I-CSCF and terminating S-CSCF have to pass the failure
 			// upstream instead of racing the terminal hop with CANCEL.
-			if delta := core.TL.Stats.Timeouts.Load() - before; delta != 1 {
-				t.Fatalf("one unreachable P-CSCF caused %d core timeouts", delta)
+			if delta := failures() - before; delta != 1 {
+				t.Fatalf("one unreachable P-CSCF caused %d failures at the core", delta)
 			}
 			eventuallyApp(t, "release of failed call legs and media", func() bool {
 				relay := edgeB.relay.Load()

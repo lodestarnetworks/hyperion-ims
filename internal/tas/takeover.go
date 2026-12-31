@@ -77,9 +77,10 @@ const (
 // party's requests carry and the route they go on by.
 type takeover struct {
 	d     *dialog
-	hop   string // the TAS's entry in the call whose record it is (o, t)
-	party string // the party's tag
-	own   string // the tag of the side the TAS took over (the transferor's)
+	rated *proxy.Dialog // original rating path for re-INVITE sequence tracking
+	hop   string        // the TAS's entry in the call whose record it is (o, t)
+	party string        // the party's tag
+	own   string        // the tag of the side the TAS took over (the transferor's)
 	// onward is the route the party's requests have left past the TAS's
 	// entry, the route set towards the side the TAS took over; back is
 	// the one towards the party (d's), the other side's requests'. Both
@@ -300,7 +301,7 @@ func (t *TAS) release(pc *proxiedCall, tk *takeover) {
 		// The rated call is this one, not a later one with its Call-ID
 		// (ratedDialog), and not one the rating helper has revoked, which
 		// its revocation settles (isRevoked).
-		ours := rc.dialog != nil && !rc.revoked && (rc.fromTag == tk.party && rc.toTag == tk.own || rc.fromTag == tk.own && rc.toTag == tk.party)
+		ours := (pc.grant == nil || pc.grant == rc) && rc.dialog != nil && !rc.revoked && rc.matchesTakeover(tk)
 		rc.mu.Unlock()
 		if ours {
 			t.finishRatedCall(rc)
@@ -381,6 +382,9 @@ func (t *TAS) transferPanicked(pc *proxiedCall, tk *takeover, da, db, dc *dialog
 			switch {
 			case cons == nil:
 			case !moved:
+				if cons.tk != nil {
+					cons.tk.state.CompareAndSwap(takeoverPending, takeoverDropped)
+				}
 				cons.pc.pd.Unclaim()
 			default:
 				t.sideDialog(cons.pc.pd, cons.side, t.Node.DefaultListener().URI("", false)).hangup("")

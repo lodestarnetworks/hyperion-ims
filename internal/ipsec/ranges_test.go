@@ -35,6 +35,58 @@ func TestSPIRanges(t *testing.T) {
 	}
 }
 
+// TestSPIsAnywhere: two nodes give out SPIs of one range, and each knows only what the
+// other one gave out until they lost each other. They do not give the same ones to two
+// handsets. All of a range is still given out, each once.
+func TestSPIsAnywhere(t *testing.T) {
+	node := func() *Manager {
+		return &Manager{min: 4096, max: 0x7fffffff, next: map[[2]uint32]uint32{}, used: map[uint32]bool{}, Disabled: true}
+	}
+	first, second := node(), node()
+	give := func(m *Manager, lo, hi uint32) [2]uint32 {
+		t.Helper()
+		pc, ps, err := m.AllocSPIsIn(lo, hi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return [2]uint32{pc, ps}
+	}
+	for range 40 {
+		known := give(first, 0, 0)
+		second.Reserve(known[:]...)
+	}
+	second.StartAnywhere()
+	seen := map[uint32]bool{}
+	for range 40 {
+		for _, m := range []*Manager{first, second} {
+			for _, spi := range give(m, 0, 0) {
+				if seen[spi] || spi < 4096 {
+					t.Fatalf("SPI %d is given out at both nodes, or out of the range", spi)
+				}
+				seen[spi] = true
+			}
+		}
+	}
+	for range 50 {
+		seen := map[uint32]bool{}
+		for range 4 {
+			for _, spi := range give(second, 65536, 65544) {
+				if seen[spi] || spi < 65536 || spi >= 65544 {
+					t.Fatalf("SPI %d twice, or out of the range", spi)
+				}
+				seen[spi] = true
+			}
+		}
+		if _, _, err := second.AllocSPIsIn(65536, 65544); err == nil {
+			t.Fatal("a full range must refuse")
+		}
+		for spi := range seen {
+			second.ReleaseSPIs(spi)
+		}
+		second.StartAnywhere()
+	}
+}
+
 // TestReqidIsSPI: every state and policy template carries its SPI as the
 // request id, as Kamailio's ims_ipsec_pcscf does, for firewall rules
 // written as "ipsec in reqid <SPI range>".

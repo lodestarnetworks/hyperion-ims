@@ -39,6 +39,9 @@ type Contact struct {
 	// TempGRUU is the token of the binding's temporary GRUU (RFC 5627,
 	// TS 24.229 §5.4.7A), kept for as long as the binding lives.
 	TempGRUU string `json:"temp_gruu,omitempty"`
+	// ServingProof identifies the exact in-memory P-CSCF registration
+	// required for delivery to an HSS-recovered binding.
+	ServingProof time.Time `json:"serving_proof,omitzero"`
 }
 
 // Priority returns the Contact q-value in thousandths (RFC 3261 §25.1).
@@ -162,6 +165,7 @@ type Event struct {
 
 // Store holds every registration.
 type Store struct {
+	withdrawals *servingWithdrawals
 	// Serialize periodic and shutdown snapshots through the final rename.
 	snapshotMu                 sync.Mutex
 	mu                         sync.RWMutex
@@ -487,6 +491,12 @@ func newToken() string {
 }
 
 func (s *Store) dropLocked(r *Record) {
+	if s.withdrawals != nil {
+		s.withdrawals.mark(privateKey(r.IMPI))
+		for _, id := range r.Implicit {
+			s.withdrawals.mark(id)
+		}
+	}
 	s.unindexLocked(r)
 	s.unindexTempLocked(r)
 	for _, k := range append(append([]string(nil), r.Implicit...), r.Aliases...) {
@@ -547,6 +557,7 @@ func (s *Store) UnregisterForRestoration(expected *Record) (*Record, bool) {
 func (s *Store) Remove(impu string) (*Record, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.withdrawals.mark(key(impu))
 	r, ok := s.byIMPU[key(impu)]
 	if !ok {
 		return nil, false
@@ -563,6 +574,7 @@ func (s *Store) Remove(impu string) (*Record, bool) {
 func (s *Store) RemoveByIMPI(impi string) []*Record {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.withdrawals.mark(privateKey(impi))
 	var out []*Record
 	p := privateKey(impi)
 	rs := s.byIMPI[p]

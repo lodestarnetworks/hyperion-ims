@@ -206,17 +206,23 @@ func (t *TAS) Start() error {
 		return err
 	}
 	if addr := t.Cfg().TAS.Ut.Listen; addr != "" {
-		t.utSrv = utServer(addr, t.UtHandler())
-		safe.Go(t.Log, "tas Ut server", func() {
-			ln, err := net.Listen("tcp", addr)
-			if err == nil {
-				err = t.utSrv.Serve(netutil.LimitListener(ln, utMaxConns))
-			}
-			if err != nil && err != http.ErrServerClosed {
-				t.Log.Error("Ut server failed", "addr", addr, "err", err)
-				t.Emit("tas.ut", "tas", addr, "Ut (XCAP) server failed: "+err.Error(), nil)
-			}
-		})
+		// Bind before reporting startup, as on the TLS side. A client may
+		// begin bootstrapping immediately. Keep a bind failure local to Ut.
+		failed := func(err error) {
+			t.Log.Error("Ut server failed", "addr", addr, "err", err)
+			t.Emit("tas.ut", "tas", addr, "Ut (XCAP) server failed: "+err.Error(), nil)
+		}
+		if ln, err := net.Listen("tcp", addr); err != nil {
+			failed(err)
+		} else {
+			srv := utServer(ln.Addr().String(), t.UtHandler())
+			t.utSrv = srv
+			safe.Go(t.Log, "tas Ut server", func() {
+				if err := srv.Serve(netutil.LimitListener(ln, utMaxConns)); err != nil && err != http.ErrServerClosed {
+					failed(err)
+				}
+			})
+		}
 	}
 	t.startRating()
 	t.startEventSocket()
@@ -288,13 +294,21 @@ func (t *TAS) Close() {
 		// A panic in one hang-up (in an end hook, say) ends that one only,
 		// logged and counted; its wg.Done still runs, so Close does not
 		// wait out its two seconds for it.
-		var wg sync.WaitGroup
+		// Schedule both halves of each bridge before starting either.
+		// Otherwise an end hook can synchronously wait eight seconds for
+		// an absent peer before the first side even sends its own BYE.
+		var pending []*dialog
 		t.dialogs.Range(func(_, v any) bool {
-			wg.Add(1)
 			d := v.(*dialog)
-			safe.Go(t.Log, "tas shutdown hang-up", func() { defer wg.Done(); d.hangup("") })
+			d.shutdownHangup.Store(true)
+			pending = append(pending, d)
 			return true
 		})
+		var wg sync.WaitGroup
+		wg.Add(len(pending))
+		for _, d := range pending {
+			safe.Go(t.Log, "tas shutdown hang-up", func() { defer wg.Done(); d.hangup("") })
+		}
 		done := make(chan struct{})
 		safe.Go(t.Log, "tas shutdown wait", func() { wg.Wait(); close(done) })
 		select {
@@ -952,7 +966,7 @@ func (t *TAS) watchAnswer(r *proxy.Request, s served) {
 			t.busy.start(r.In.CallID(), s.key)
 			if r.In.Method == sip.MethodInvite && t.proxied.get(r.In.CallID()+"|"+hopName(s)) == nil {
 				t.proxied.put(r.In.CallID()+"|"+hopName(s), &proxiedCall{pd: t.capture(r, b, resp), s: s, caller: s.orig,
-					account: t.servedAccount(r.In, s), peer: callerURI(r.In), hidden: withheld(r.In), since: time.Now()})
+					grant: t.grantAtAnswer(r, resp), account: t.servedAccount(r.In, s), peer: callerURI(r.In), hidden: withheld(r.In), since: time.Now()})
 			}
 		}
 		if prev != nil {

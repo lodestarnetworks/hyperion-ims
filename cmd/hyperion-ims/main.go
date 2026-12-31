@@ -75,8 +75,13 @@ func main() {
 	}
 	path := flag.String("config", envOr("HIMS_CONFIG", "/etc/hyperion-ims/hyperion-ims.yaml"), "configuration file")
 	check := flag.Bool("check", false, "validate the configuration and exit")
+	release := flag.Bool("release-floating", false, "remove the floating addresses that a killed service left on this host's interfaces, and exit (the service's unit runs this)")
 	flag.Parse()
 	if clusterAfterFlags(*path) {
+		return
+	}
+	if *release {
+		releaseFloating(*path, os.Stdout)
 		return
 	}
 
@@ -109,7 +114,7 @@ func main() {
 		os.Exit(1)
 	}
 	switch lock, err := lockInstance(cfg.Data.Dir); {
-	case errors.Is(err, errInstanceRunning):
+	case errors.Is(err, errInstanceRunning) || err != nil && (cfg.Cluster.MobileRestartPeer != "" || cfg.Cluster.FloatingPermit != ""):
 		log.Error("startup", "err", err)
 		os.Exit(1)
 	case err != nil:
@@ -186,6 +191,7 @@ func main() {
 		break
 	}
 	log.Info("shutting down")
+	a.Stopping()
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = srv.Shutdown(sctx)
 	scancel()

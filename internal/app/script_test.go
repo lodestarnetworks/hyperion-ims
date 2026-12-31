@@ -276,16 +276,14 @@ session:hangup()
   <param name="listen-port" value="8021"/><param name="password" value="s3cret-test"/></settings></configuration>`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := probe.Addr().String()
-	probe.Close()
-	_, newUE := startTAS(t, func(cfg *config.Config) {
-		cfg.TAS.Scripts.EventSocket = config.EventSocket{Listen: addr, PasswordFile: pwFile,
+	a, newUE := startTAS(t, func(cfg *config.Config) {
+		cfg.TAS.Scripts.EventSocket = config.EventSocket{Listen: "127.0.0.1:0", PasswordFile: pwFile,
 			Command: []string{os.Args[0], "hx-lua"}, Vars: map[string]string{"out": out}}
 	})
+	addr := a.T.EventSocketAddr()
+	if addr == "" {
+		t.Fatal("event socket did not start")
+	}
 	alice, _ := newUE("001010000000001")
 	rang := make(chan *sip.Message, 2)
 	alice.SetOnInvite(func(d *ua.Dialog, inv *sip.Message) (int, []byte) { rang <- inv; return 200, pcmaSDP(41300) })

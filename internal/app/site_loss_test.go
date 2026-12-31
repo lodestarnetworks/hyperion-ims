@@ -22,14 +22,19 @@ import (
 
 type siteLossCore struct {
 	HSS, Dir, Peer string
+	TAS            bool // with the built-in services
+	Charged        bool // chargedCore
 }
 
 // Run the preferred I/S-CSCF in a separate copy of this test executable.
 // Killing this child bypasses App.Close, the final replication flush and
 // the cluster goodbye. The parent owns all temporary files.
-func startSiteLossCore(t *testing.T, hss *fakeHSS, other *App) *exec.Cmd {
+func startSiteLossCore(t *testing.T, hss *fakeHSS, other *App, tweaks ...func(*siteLossCore)) *exec.Cmd {
 	t.Helper()
 	spec := siteLossCore{HSS: hss.addr, Dir: t.TempDir(), Peer: other.Cluster.Addr()}
+	for _, f := range tweaks {
+		f(&spec)
+	}
 	token, err := cluster.NewToken(other.Cluster.Dir(), spec.Peer, time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +77,25 @@ func startSiteLossCore(t *testing.T, hss *fakeHSS, other *App) *exec.Cmd {
 	return cmd
 }
 
+// prefersCoreA waits until core-b sees core-a, and the edge names core-a, at
+// its own site, before core-b. It has to do so for a while: a node that has
+// just come is named last, and the two did not come at the same moment.
+func prefersCoreA(t *testing.T, edge, b *App) {
+	t.Helper()
+	var since time.Time
+	eventuallyApp(t, "access prefers the local core and sees the survivor", func() bool {
+		p := edge.Cluster.Pool("scscf", "")
+		if len(p) != 2 || p[0].Name != "core-a" || p[1].Name != "core-b" || !b.Cluster.Alive("core-a") {
+			since = time.Time{}
+			return false
+		}
+		if since.IsZero() {
+			since = time.Now()
+		}
+		return time.Since(since) > 400*time.Millisecond
+	})
+}
+
 // TestSiteLossCallContinuity loses the serving core during a call. The
 // P-CSCF, its RTP relay and a simulated HSS remain available on loopback.
 func TestSiteLossCallContinuity(t *testing.T) {
@@ -80,8 +104,15 @@ func TestSiteLossCallContinuity(t *testing.T) {
 		if err := json.NewDecoder(os.Stdin).Decode(&spec); err != nil {
 			t.Fatal(err)
 		}
-		clusterNode(t, &fakeHSS{addr: spec.HSS}, "core-a", "alpha", "core", 24761, nil, func(c *config.Config) {
+		kind := "core"
+		if spec.TAS {
+			kind = "full"
+		}
+		clusterNode(t, &fakeHSS{addr: spec.HSS}, "core-a", "alpha", kind, 24761, nil, func(c *config.Config) {
 			c.Cluster.Dir, c.Cluster.Peers = spec.Dir, []string{spec.Peer}
+			if spec.Charged {
+				chargedCore(c)
+			}
 		})
 		if err := json.NewEncoder(os.Stdout).Encode(true); err != nil {
 			t.Fatal(err)
@@ -99,10 +130,7 @@ func TestSiteLossCallContinuity(t *testing.T) {
 		c.Media.Builtin.PortMin, c.Media.Builtin.PortMax = 37600, 37699
 	})
 	a := startSiteLossCore(t, hss, b)
-	eventuallyApp(t, "access prefers the local core and sees the survivor", func() bool {
-		p := edge.Cluster.Pool("scscf", "")
-		return len(p) == 2 && p[0].Name == "core-a" && p[1].Name == "core-b" && b.Cluster.Alive("core-a")
-	})
+	prefersCoreA(t, edge, b)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

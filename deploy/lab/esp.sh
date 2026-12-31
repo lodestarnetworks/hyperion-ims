@@ -9,9 +9,13 @@ if [[ $EUID -eq 0 ]]; then
 fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-go test -mod=readonly -c -o "$scratch/" ./internal/ipsec ./internal/app
+go test -mod=readonly -c -o "$scratch/" ./internal/ipsec ./internal/pcscf ./internal/app
 unshare -Urn env HYPERION_IPSEC_NETNS=1 "$scratch/ipsec.test" \
     -test.run '^TestKernelDatapath$' -test.timeout=45s -test.v
+unshare -Urn env HYPERION_IPSEC_NETNS=1 "$scratch/ipsec.test" \
+    -test.run '^TestKernelHandover$' -test.timeout=45s -test.v
+unshare -Urn env HYPERION_IPSEC_NETNS=1 "$scratch/pcscf.test" \
+    -test.run '^TestAssociationsAfterARestart$' -test.timeout=45s -test.v
 unshare -Urnmfp --mount-proc --kill-child bash -eu -c '
     mount --make-rprivate /
     mount -t tmpfs none /run

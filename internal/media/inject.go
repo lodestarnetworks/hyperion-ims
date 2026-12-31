@@ -279,4 +279,5 @@ func (r *Relay) Answered(key string) {
 		st.stopGen(0, genRingback)
 	}
 	sess.mu.Unlock()
+	r.recordAnswered(sess)
 }

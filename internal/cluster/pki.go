@@ -9,6 +9,7 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -594,7 +595,7 @@ func Join(dir, node, tok string, timeout time.Duration) (Info, error) {
 			return errors.New("the node does not belong to the cluster named in the token")
 		}}
 	d := &tlsDialer{timeout: timeout}
-	nc, err := d.dial(t.Addr, cfg)
+	nc, err := d.dial(context.Background(), t.Addr, cfg)
 	if err != nil {
 		return in, fmt.Errorf("joining through %s: %w", t.Addr, err)
 	}

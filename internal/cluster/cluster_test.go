@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -124,12 +125,15 @@ func TestClusterJoinReplicateFailover(t *testing.T) {
 			return ok && string(it.Data) == `{"v":2}`
 		})
 	}
-	// Pools: this node first, then its site, then the rest.
-	if p := b.Pool("scscf", "k"); len(p) != 2 || p[0].Name != "lon-1" || p[1].Name != "man-1" {
-		t.Fatalf("lon-1's S-CSCF pool: %+v", names(p))
-	}
-	if p := c.Pool("scscf", "k"); len(p) != 2 || p[0].Name != "lon-1" {
-		t.Fatalf("lon-2 (an edge) should prefer its own site's core: %+v", names(p))
+	// Pools: this node first, then its site, then the rest, once the nodes are
+	// no longer new (TestPoolNamesNewNodeLast).
+	eventually(t, "lon-1's S-CSCF pool", func() bool { return slices.Equal(names(b.Pool("scscf", "k")), []string{"lon-1", "man-1"}) })
+	eventually(t, "lon-2 (an edge) preferring its own site's core", func() bool {
+		p := names(c.Pool("scscf", "k"))
+		return len(p) == 2 && p[0] == "lon-1"
+	})
+	if len(c.Pool("scscf", "k")) != 2 {
+		t.Fatal("lon-2 does not see both cores")
 	}
 	// Calls between nodes.
 	b.HandleRPC("echo", func(ctx context.Context, from string, body json.RawMessage) (any, error) {

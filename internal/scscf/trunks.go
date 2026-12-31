@@ -38,8 +38,11 @@ func (tm *trunkManager) start() {
 	tm.reconfigure(tm.s.Cfg())
 }
 
-func signature(t config.Trunk) string {
-	return fmt.Sprintf("%v|%s|%s|%s|%s|%s|%v|%d|%s", t.Enabled, t.Address, t.Transport, t.Username, t.Password, t.Realm, t.Register, t.RegExpires, t.OptionsPing)
+// signature has what a trunk's worker goes by. When any of it changes, another
+// worker begins, and the registration of this one is withdrawn.
+func signature(c *config.Config, t config.Trunk) string {
+	l, _ := c.ListenerByName(t.Listener)
+	return fmt.Sprintf("%v|%s|%s|%s|%s|%s|%s|%v|%d|%s|%s|%s", t.Enabled, t.Address, t.Transport, t.Username, t.AuthUser, t.Password, t.Realm, t.Register, t.RegExpires, t.OptionsPing, t.Listener, l.Address)
 }
 
 func (tm *trunkManager) reconfigure(c *config.Config) {
@@ -60,7 +63,7 @@ func (tm *trunkManager) reconfigure(c *config.Config) {
 		}
 	}
 	for id, w := range tm.workers {
-		if t, ok := want[id]; !ok || signature(t) != w.sig {
+		if t, ok := want[id]; !ok || signature(c, t) != w.sig {
 			close(w.stop)
 			delete(tm.workers, id)
 		}
@@ -69,7 +72,7 @@ func (tm *trunkManager) reconfigure(c *config.Config) {
 		if _, ok := tm.workers[id]; ok {
 			continue
 		}
-		w := &trunkWorker{sig: signature(t), stop: make(chan struct{})}
+		w := &trunkWorker{sig: signature(c, t), stop: make(chan struct{})}
 		tm.workers[id] = w
 		go tm.run(t, w.stop)
 	}
@@ -92,14 +95,31 @@ func (tm *trunkManager) run(t config.Trunk, stop chan struct{}) {
 	cseq := 1
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	away := false
 	for {
 		select {
 		case <-stop:
-			if t.Register {
+			// A core that has given the trunk's address up leaves the
+			// registration to the one that takes it: the contact is the same.
+			if t.Register && !s.away(s.trunkListener(&t)) {
 				tm.register(t, callID, &cseq, 0)
 			}
 			return
 		case now := <-tick.C:
+			if s.away(s.trunkListener(&t)) {
+				// The carrier knows the trunk by an address that another core
+				// holds. That one registers there, and asks how the carrier is.
+				if st := s.Routing().Trunk(t.ID); st != nil && !away {
+					st.Registered.Store(false)
+					st.RegError.Store(nil)
+					st.Healthy.Store(true)
+				}
+				away = true
+				continue
+			}
+			if away {
+				away, nextReg, nextPing = false, now, now
+			}
 			if t.Register && !now.Before(nextReg) {
 				granted, err := tm.register(t, callID, &cseq, t.RegExpires)
 				st := s.Routing().Trunk(t.ID)
@@ -159,6 +179,16 @@ func trunkURI(t config.Trunk, user string) string {
 	return u
 }
 
+// ask sends a request of this core's own to a trunk. A carrier that knows the
+// trunk by a floating address is asked from there.
+func (tm *trunkManager) ask(ctx context.Context, t *config.Trunk, req *sip.Message, timeout time.Duration) (*sip.Message, error) {
+	s := tm.s
+	if l := s.trunkListener(t); l != nil && s.Floating != nil && s.Floating(l.LocalAddr().Addr()) {
+		return s.Node.SendRequestFrom(ctx, req, l, timeout)
+	}
+	return s.Node.SendRequestVetted(ctx, req, "", timeout) // the trunk's configured address
+}
+
 // register sends REGISTER (answering one digest challenge) and returns the
 // granted expiry.
 func (tm *trunkManager) register(t config.Trunk, callID string, cseq *int, expires int) (int, error) {
@@ -192,7 +222,7 @@ func (tm *trunkManager) register(t config.Trunk, callID string, cseq *int, expir
 			req.Headers = append(req.Headers, sip.Header{Name: hdr, Value: val})
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		res, err := s.Node.SendRequestVetted(ctx, req, "", 10*time.Second) // the trunk's configured address
+		res, err := tm.ask(ctx, &t, req, 10*time.Second)
 		cancel()
 		if err != nil {
 			return 0, err
@@ -229,6 +259,9 @@ func (tm *trunkManager) ping(t config.Trunk) {
 	s := tm.s
 	st := s.Routing().Trunk(t.ID)
 	l := s.Node.DefaultListener()
+	if tl := s.trunkListener(&t); tl != nil && s.Floating != nil && s.Floating(tl.LocalAddr().Addr()) {
+		l = tl
+	}
 	if l == nil || st == nil {
 		return
 	}
@@ -236,7 +269,7 @@ func (tm *trunkManager) ping(t config.Trunk) {
 	req := proxy.NewRequest(sip.MethodOptions, trunkURI(t, ""), from, "<"+trunkURI(t, "")+">", sip.NewCallID(""), 1)
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	res, err := s.Node.SendRequestVetted(ctx, req, "", 5*time.Second) // the trunk's configured address
+	res, err := tm.ask(ctx, &t, req, 5*time.Second)
 	cancel()
 	st.LastPing.Store(time.Now().Unix())
 	healthy := err == nil && res != nil && res.StatusCode != 503

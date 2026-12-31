@@ -82,6 +82,10 @@ type SDP struct {
 	// media is silent. All of these are taken when the anchoring is
 	// created.
 	EarlyRingback bool
+	// Record has the built-in relay record the anchoring for the reason Why
+	// (Relay.Record).
+	Record bool
+	Why    string
 	// Provisional marks an answer that came in a provisional response.
 	Provisional bool
 	// Reoffer stages an in-dialog offer and its answers until the final response.
@@ -112,6 +116,9 @@ type DirStats struct {
 	Bytes    uint64  `json:"bytes"`
 	Lost     uint64  `json:"lost"`      // RTP packets missing from the sequence
 	JitterMs float64 `json:"jitter_ms"` // RFC 3550 interarrival jitter
+	// MaxGapMs is the longest measured interval between accepted audio
+	// packets at this relay, including normal spacing. Zero means unavailable.
+	MaxGapMs float64 `json:"max_gap_ms,omitempty"`
 }
 
 // LossPercent is the share of RTP packets lost.
@@ -128,6 +135,14 @@ type Stats struct {
 	FromCallee DirStats `json:"from_callee"`
 	// Recording is the call's recording (a WAV file), when it was recorded.
 	Recording string `json:"recording,omitempty"`
+	// RecordingParts are all parts of the recording, the one above among them,
+	// when the call has been at more nodes than this. Each has its own.
+	RecordingParts []RecordingPart `json:"recording_parts,omitempty"`
+}
+
+// Any reports whether there is something to record of the anchoring.
+func (s Stats) Any() bool {
+	return s.FromCaller.Packets+s.FromCallee.Packets > 0 || len(s.RecordingParts) > 0
 }
 
 // OneWay names the silent direction when media flowed only one way ("" when
@@ -190,6 +205,24 @@ func anchorable(m *sdp.Media) bool {
 	}
 	p := strings.ToUpper(m.Proto)
 	return strings.Contains(p, "RTP/") || strings.Contains(p, "UDPTL")
+}
+
+// ValidateRelaySDP checks that no active media section would be passed
+// through outside the relay. A port of zero declines the stream.
+func ValidateRelaySDP(body []byte) (*sdp.Session, error) {
+	session, err := sdp.Parse(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(session.Media) == 0 {
+		return nil, sdp.ErrSDP
+	}
+	for _, m := range session.Media {
+		if m.Port != 0 && (!anchorable(m) || m.NumPorts != 1) {
+			return nil, sdp.ErrSDP
+		}
+	}
+	return session, nil
 }
 
 // keepAddr gives a media section passed on unanchored the session's
@@ -273,27 +306,49 @@ type relayPool struct {
 
 // Relay is the in-process RTP/RTCP relay.
 type Relay struct {
-	ifaces   map[string]Interface // by name; "" is the default
-	mu       sync.Mutex
-	free     map[string][]int        // by port range (Interface.pool): even RTP ports; RTCP uses the next one
-	pools    []relayPool             // immutable, default first then ascending dedicated ranges
-	traffic  map[string]*trafficPool // immutable, shared by allocator aliases
-	pairs    int                     // port pairs in all ranges together, free or not
-	sessions map[string]*session
+	// An indexed address different from the default permanently disables
+	// the single-address shortcut. A removed leg never resets this hint.
+	defaultBind netip.Addr
+	otherBind   atomic.Bool
+	sockets     relaySockets
+	ifaces      map[string]Interface // by name; "" is the default
+	mobile      *mobilePair          // immutable, only on a paired P-CSCF
+	mu          sync.Mutex
+	free        map[string][]int        // by port range (Interface.pool): even RTP ports; RTCP uses the next one
+	pools       []relayPool             // immutable, default first then ascending dedicated ranges
+	traffic     map[string]*trafficPool // immutable, shared by allocator aliases
+	pairs       int                     // port pairs in all ranges together, free or not
+	sessions    map[string]*session
+	standbys    int // subset of sessions, guarded by mu
+	// Promotion waits for in-progress copies. Independent keys still
+	// restore concurrently and ordinary RTP forwarding takes none of
+	// these locks. Notify uses separate stripes so callbacks can inspect
+	// the relay without blocking promotion.
+	handover sync.RWMutex
+	copies   [64]sync.Mutex
+	notify   [64]sync.Mutex
 	// timeout and holdTimeout are how long media may stop before Idle
 	// reports the anchoring (calls on hold may legitimately go quiet).
 	timeout, holdTimeout time.Duration
 	holdAudio, ringback  AudioSource
 	srtpOffer            []string // suites offered to SRTP parties
-	recDir               string   // where recordings go ("" off)
-	recRate              int
+	recs                 *recordings
 	legs                 sync.Map // local address -> legRef, for in-kernel forwarding
 	// OnChange is told when a session on a floating address changes (its
 	// SDP, a party learnt from its packets) or ends, to copy it to the
 	// nodes standing by (failover.go). It must not block.
 	OnChange func(key string, deleted bool)
-	policy   atomic.Pointer[Policy] // what is taken as a party's address (policy.go)
-	ranges   [][2]int               // the port ranges, first and last port, immutable
+	// OnAgreed, if set, is told before OnChange when the parties of a call that is
+	// up have agreed on something else, a hold for example. Whoever asked for it
+	// hears so when this returns. It reports whether it has copied the session.
+	OnAgreed func(key string) bool
+	// OnUnrecorded is told, once for each call, that one which is to be recorded
+	// is not, or not any more, or that a party is missing, and why.
+	OnUnrecorded func(key string, err error)
+	// Node is this node's name in a cluster, for the parts of recordings.
+	Node   string
+	policy atomic.Pointer[Policy] // what is taken as a party's address (policy.go)
+	ranges [][2]int               // the port ranges, first and last port, immutable
 	// peerSignalling are the cluster's other nodes' signalling endpoints
 	// as Policy.Peers last gave them (signalling.go).
 	peerSignalling atomic.Pointer[endpoints]
@@ -306,6 +361,8 @@ type Relay struct {
 type session struct {
 	relay                      *Relay
 	key, callID                string
+	incarnation                string // immutable, empty on replicas from legacy snapshots
+	retired                    bool   // under mu, prevents work on a detached session
 	created                    time.Time
 	ifA, ifB                   Interface // facing the caller and the callee
 	transcode                  bool
@@ -318,16 +375,49 @@ type session struct {
 	srtp, hold [2]bool // by party: 0 the caller, 1 the callee
 	webrtc     [2]bool
 	ringback   bool
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	streams    []*stream
-	version    uint64 // committed media revision, under mu
+	removed    [2]DirStats // cumulative counters for negotiated stream removals, under mu
+	version    uint64      // committed media revision, under mu
 	held       bool
-	answered   bool
+	// Odd during negotiated hold. A promotion advances by two. The audio
+	// reader can spot a pause even if no packets arrived during it.
+	gapEpoch atomic.Uint64
+	answered bool
 	// standby: a copy of another node's session on a floating address
 	// this node does not hold (yet); it carries on when the address comes.
-	standby   atomic.Bool
-	restored  time.Time
-	floatAddr netip.Addr // the floating address of a copy (as the snapshot says)
+	standby       atomic.Bool
+	activated     atomic.Int64 // local start of the idle watchdog (unix ns)
+	deferredSince time.Time    // idle interval in doubt during a partition, under mu
+	pace          pace         // copies made because RTP streams began (began)
+	restored      time.Time
+	floatAddr     netip.Addr // the floating address of a copy (as the snapshot says)
+	// recorded: the call is to be recorded on this session (RecordingMark), and
+	// why is the reason, also of a recording that has ended. unmarked: the node
+	// that the session came from does not say. parts are what has been recorded
+	// of it, here and elsewhere, without what is being made. All under the lock
+	// of the relay's recordings.
+	recorded, unmarked bool
+	why                string
+	parts              []RecordingPart
+}
+
+// setHeld runs under the session lock, or before the session is visible.
+// Keep the measured interval separate from forwarding and timeout state.
+func (s *session) setHeld(v bool) {
+	if s.held != v {
+		s.held = v
+		s.gapEpoch.Add(1)
+	}
+}
+
+// setAudioPaused tracks one media line independently of call-wide hold.
+// Video may stay active throughout an audio pause. Called with the session
+// locked or before the stream is published.
+func (st *stream) setAudioPaused(paused bool) {
+	if st.audio && (st.pauseEpoch.Load()&1 != 0) != paused {
+		st.pauseEpoch.Add(1)
+	}
 }
 
 // stream relays one m= line between the caller (side a) and the callee
@@ -336,6 +426,7 @@ type stream struct {
 	line         int // zero-based SDP m-line, including declined lines
 	a, b         [2]*leg
 	fromA, fromB rtpStats
+	pauseEpoch   atomic.Uint64                 // odd while this audio line is paused or carrying fax
 	clock        atomic.Pointer[map[uint8]int] // payload type -> RTP clock rate
 	start        time.Time
 	neg          *negotiation              // outstanding offer (session lock)
@@ -357,6 +448,7 @@ type stream struct {
 	sess        *session
 	kmu         sync.Mutex
 	kern        kernelState // in-kernel forwarding (kmu)
+	over        atomic.Bool // the stream has ended (kernelClear)
 }
 
 type leg struct {
@@ -377,8 +469,8 @@ func NewRelay(ifaces []Interface, portMin, portMax int, timeout, holdTimeout tim
 	if len(ifaces) == 0 {
 		return nil, errors.New("media: the relay needs an address")
 	}
-	r := &Relay{ifaces: map[string]Interface{}, sessions: map[string]*session{}, timeout: timeout, holdTimeout: holdTimeout,
-		free: map[string][]int{}}
+	r := &Relay{defaultBind: ifaces[0].Bind.Unmap(), ifaces: map[string]Interface{}, sessions: map[string]*session{}, timeout: timeout, holdTimeout: holdTimeout,
+		free: map[string][]int{}, recs: newRecordings()}
 	for i, f := range ifaces {
 		if !f.Bind.IsValid() {
 			return nil, fmt.Errorf("media: interface %q has no address", f.Name)
@@ -464,8 +556,9 @@ func (r *Relay) iface(name string) Interface {
 	return r.ifaces[""]
 }
 
-// BindAddress returns the immutable bind address for a relay interface.
-func (r *Relay) BindAddress(name string) netip.Addr { return r.ifaces[name].Bind }
+// BindAddress returns the immutable bind address for a relay interface, the
+// default one's for a name that is not configured, as a session has it.
+func (r *Relay) BindAddress(name string) netip.Addr { return r.iface(name).Bind }
 
 // Interfaces lists the interface names (the default first).
 func (r *Relay) Interfaces() []string {
@@ -521,7 +614,11 @@ func (r *Relay) allocPair(f Interface) ([2]*leg, error) {
 func (r *Relay) bindPair(f Interface, port int, pool string) ([2]*leg, error) {
 	lc := net.ListenConfig{Control: failover.BindControl}
 	open := func(p int) (*net.UDPConn, error) {
-		c, err := lc.ListenPacket(context.Background(), "udp", netip.AddrPortFrom(f.Bind, uint16(p)).String())
+		at := netip.AddrPortFrom(f.Bind, uint16(p))
+		if c, ok, err := r.sockets.take(at); ok {
+			return c, err
+		}
+		c, err := lc.ListenPacket(context.Background(), "udp", at.String())
 		if err != nil {
 			return nil, err
 		}
@@ -561,16 +658,26 @@ func (r *Relay) SetSRTPOffer(suites []string) {
 func (r *Relay) Offer(ctx context.Context, d SDP) ([]byte, error) {
 	out, err := r.relaySDP(d, true)
 	if err == nil && d.Reoffer == nil {
-		r.changed(d.Key, false)
+		r.passed(d)
 	}
 	return out, err
+}
+
+// passed does what follows an SDP that the relay has taken. The recording begins
+// first: the first copy of the session is to say so, as its node may fail before
+// there is another one.
+func (r *Relay) passed(d SDP) {
+	if d.Record {
+		_ = r.Record(d.Key, d.Why)
+	}
+	r.changed(d.Key, false)
 }
 
 // Answer implements Anchor.
 func (r *Relay) Answer(ctx context.Context, d SDP) ([]byte, error) {
 	out, err := r.relaySDP(d, false)
 	if err == nil && d.Reoffer == nil {
-		r.changed(d.Key, false)
+		r.passed(d)
 	}
 	return out, err
 }
@@ -620,7 +727,7 @@ func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 		return nil, errors.New("media: call ended during reoffer")
 	}
 	if sess == nil {
-		sess = &session{relay: r, key: d.Key, callID: d.CallID, created: time.Now(), ifA: r.iface(d.CallerIface), ifB: r.iface(d.CalleeIface),
+		sess = &session{relay: r, key: d.Key, callID: d.CallID, incarnation: newIncarnation(), created: time.Now(), ifA: r.iface(d.CallerIface), ifB: r.iface(d.CalleeIface),
 			transcode: d.Transcode || len(d.CalleeCodecs) > 0, callerCodecs: d.CallerCodecs, calleeCodecs: d.CalleeCodecs,
 			takes: [2][]string{d.CallerTakes, d.CalleeTakes},
 			srtp:  [2]bool{d.CallerSRTP, d.CalleeSRTP}, hold: [2]bool{d.CallerHold, d.CalleeHold}, ringback: d.EarlyRingback,
@@ -630,6 +737,9 @@ func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 	r.mu.Unlock()
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	if sess.retired || sess.standby.Load() {
+		return nil, errInactiveSession
+	}
 	if change != nil {
 		if offer {
 			if change.live != nil {
@@ -653,7 +763,7 @@ func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 		if err != nil {
 			// A refused SDP leaves no streams behind.
 			for _, st := range created {
-				r.dropStream(sess, st)
+				r.dropStream(sess, st, false)
 			}
 		}
 	}()
@@ -670,7 +780,7 @@ func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 			// ports go back (a re-offer's, when it is accepted: Finish).
 			if !offer && change == nil && !d.Provisional {
 				if st := sess.streamAt(i); st != nil {
-					r.dropStream(sess, st)
+					r.dropStream(sess, st, true)
 				}
 			}
 			continue
@@ -710,6 +820,8 @@ func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 		// makes it RTP again.
 		if fresh || !offer {
 			fax := isUDPTL(m)
+			addr, _ := s.Addr(m)
+			st.setAudioPaused(!strings.EqualFold(m.Type, "audio") || s.Direction(m) != "sendrecv" || addr.IsValid() && addr.IsUnspecified() && !isWebRTC(s, m))
 			st.udptl.Store(fax)
 			st.faxTLS.Store(faxOverTLS(m))
 			if fax && change == nil {
@@ -868,7 +980,7 @@ func (r *Relay) relaySDP(d SDP, offer bool) (_ []byte, err error) {
 	if !sess.webrtc[toParty] {
 		s.StripICE()
 	}
-	sess.held = held(s)
+	sess.setHeld(held(s))
 	if change == nil {
 		sess.version++
 	} else if !offer {
@@ -931,13 +1043,22 @@ func firstAudio(m *sdp.Media) *sdp.Codec {
 	return nil
 }
 
-func (st *stream) clockOf(pt uint8) int {
-	if m := st.clock.Load(); m != nil {
-		if r, ok := (*m)[pt]; ok {
-			return r
-		}
+// The clock map is immutable. Renegotiation, re-offer commit and restore
+// replace its pointer. Keep one result per receiver under receive so a
+// stable payload avoids a second map lookup on every local hop.
+func (s *rtpStats) clockRate(rates *map[uint8]int, pt uint8) int {
+	if rates == nil {
+		return 8000
 	}
-	return 8000
+	if s.rates == rates && s.payload == pt {
+		return s.rate
+	}
+	rate, ok := (*rates)[pt]
+	if !ok {
+		rate = 8000
+	}
+	s.rates, s.payload, s.rate = rates, pt, rate
+	return rate
 }
 
 // start launches the forwarding goroutines: what arrives on the caller's
@@ -1020,6 +1141,7 @@ func (r *Relay) pump(st *stream, side, sock int) {
 		p.stats, p.xc = &st.fromB, &st.xc[1]
 	}
 	buf := make([]byte, 2048)
+	r.sockets.wait(p.in.conn)
 	for {
 		n, src, err := p.in.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -1053,6 +1175,19 @@ type pumper struct {
 // reports false when doing so panicked.
 func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
 	defer safe.Handle(nil, "media relay", func(any) { ok = false })
+	learned := p.relay(data, src)
+	// The standby nodes' copy is taken once the packet has gone on. Taken
+	// before, it could lack the packet's place in the SRTP stream to the
+	// other party (began).
+	if p.began() || learned {
+		p.r.changed(p.st.sess.key, false)
+	}
+	return true
+}
+
+// relay passes a datagram on, and reports whether it taught the relay where
+// the party sends from.
+func (p *pumper) relay(data []byte, src netip.AddrPort) (learned bool) {
 	st, side, sock, other, in := p.st, p.side, p.sock, p.other, p.in
 	n := len(data)
 	rtpSocket := sock == 0
@@ -1062,11 +1197,11 @@ func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
 		if w := st.webLive[side].Load(); w != nil {
 			if isSTUN(data) {
 				st.iceLite(w, side, in, data, src)
-				return true
+				return false
 			}
 			if isDTLS(data) {
 				st.dtlsIn(w, side, in, data, src)
-				return true
+				return false
 			}
 		}
 	}
@@ -1075,24 +1210,24 @@ func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
 		// that is done nothing from its side is relayed.
 		st.srtpDrops.Add(1)
 		in.traffic.srtpDrops.Add(1)
-		return true
+		return false
 	}
 	if in.latch.Load() {
 		if peer := in.peer.Load(); peer != nil && *peer != src {
 			in.traffic.sourceDrops.Add(1)
-			return true
+			return false
 		}
 	} else if !p.r.admits(st.iface(side), in, src) {
 		// Not from where the party's SDP says it is (policy.go).
 		in.traffic.sourceDrops.Add(1)
-		return true
+		return false
 	}
 	// Only media is relayed, and only what looks like media for this
 	// stream teaches the relay where its party is (datagram.go).
 	kind := kindOf(data, st.udptl.Load(), st.faxTLS.Load())
 	if kind == notMedia {
 		in.traffic.nonMediaDrops.Add(1)
-		return true
+		return false
 	}
 	pkt := data
 	rtp := kind == mediaRTP
@@ -1109,7 +1244,7 @@ func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
 		if err != nil {
 			st.srtpDrops.Add(1)
 			in.traffic.srtpDrops.Add(1)
-			return true
+			return false
 		}
 	}
 	if !in.latch.Load() {
@@ -1118,33 +1253,29 @@ func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
 		// its destination changes. Only the first accepted packet after
 		// a move needs a heap copy. Taking &src here allocates on every
 		// socket read.
-		learned := src
-		in.peer.Store(&learned)
+		from := src
+		in.peer.Store(&from)
 		in.latch.Store(true)
 		st.kernelSync()
-		p.r.changed(st.sess.key, false)
+		learned = true
 	}
 	if kind == mediaCheck {
-		return true // STUN or DTLS that this stream does not use: not relayed
+		return learned // STUN or DTLS that this stream does not use: not relayed
 	}
-	now := time.Now()
 	stats := p.stats
-	stats.last.Store(now.UnixNano())
 	if rtpSocket && rtp {
-		stats.packets.Add(1)
-		stats.bytes.Add(uint64(n))
-		in.traffic.packetsIn.Add(1)
-		in.traffic.bytesIn.Add(uint64(n))
-		stats.observe(pkt, now.Sub(st.start), st.clockOf, in.traffic)
+		stats.accepted(pkt, n, st, in.traffic)
 		if rec := st.rec.Load(); rec != nil {
 			rec.write(side, pkt, st.formatOf)
 		}
+	} else {
+		stats.last.Store(time.Now().UnixNano())
 	}
 	if rtp {
 		// Audio the relay plays to the other party holds this
 		// party's back.
 		if g := st.gen[other].Load(); g != nil && g.blocks(pkt) {
-			return true
+			return learned
 		}
 	}
 	if x := p.xc.Load(); x != nil {
@@ -1168,10 +1299,18 @@ func (p *pumper) packet(data []byte, src netip.AddrPort) (ok bool) {
 			// This party asks for a keyframe of the video made for it.
 			y.video.RequestKeyframe()
 		}
-		return true
+		return learned
+	}
+	if rtpSocket && rtp && !learned {
+		if next, side := p.localAudio(pkt, src); next != nil {
+			// Use the usual final send, including its current peer and
+			// protection checks. Never recurse into another local hop.
+			next.send(side, 0, pkt, true, &p.scratch)
+			return learned
+		}
 	}
 	st.send(other, sock, pkt, rtp, &p.scratch)
-	return true
+	return learned
 }
 
 // abort stops a stream whose packets cannot be relayed safely any more: its
@@ -1193,11 +1332,19 @@ func isRTP(p []byte) bool {
 }
 
 // rtpStats follows one party's RTP. The counters are read by the console;
-// the sequence and jitter state is owned by the RTP socket's goroutine.
+// serialize the socket pump and a local handoff for timing and sequence state.
 type rtpStats struct {
+	rates                          *map[uint8]int
+	rate                           int
+	payload                        uint8
+	receive                        sync.Mutex
 	packets, bytes, lost, jitterUs atomic.Uint64
 	last                           atomic.Int64 // unix nanoseconds of the last RTP or RTCP packet
 
+	maxGapUs      atomic.Uint64
+	previousAt    time.Duration // previous accepted RTP arrival on the stream's monotonic clock
+	previousEpoch uint64
+	previousPause uint64
 	started       bool
 	ssrc          uint32
 	base, max     uint16
@@ -1210,8 +1357,48 @@ type rtpStats struct {
 	jitter, clock float64
 }
 
+func (s *rtpStats) accepted(pkt []byte, n int, st *stream, traffic *trafficShard) {
+	s.receive.Lock()
+	defer s.receive.Unlock()
+	now := time.Now()
+	s.last.Store(now.UnixNano())
+	s.packets.Add(1)
+	s.bytes.Add(uint64(n))
+	traffic.packetsIn.Add(1)
+	traffic.bytesIn.Add(uint64(n))
+	s.observeArrival(pkt, now.Sub(st.start), st, traffic)
+}
+
+// observeArrival runs with receive held. The maximum is local to the
+// stream. Do not bridge source changes, kernel forwarding, negotiated
+// hold or an interval when a different node owned this session.
+func (s *rtpStats) observeArrival(pkt []byte, at time.Duration, st *stream, traffic *trafficShard) {
+	var epoch uint64
+	if st.sess != nil {
+		if st.sess.standby.Load() {
+			return
+		}
+		epoch = st.sess.gapEpoch.Load()
+	}
+	pause := st.pauseEpoch.Load()
+	if s.started && (s.previousEpoch != epoch || s.previousPause != pause) {
+		// Sequence numbers advanced on a different owner or while the
+		// line was paused. Keep earlier losses and rebase jitter too.
+		s.lostBefore = s.lost.Load()
+		s.started = false
+	}
+	s.observe(pkt, at, st.clock.Load(), traffic)
+	// observe restarts received at one for a new source or sample period.
+	if st.audio && st.sess != nil && (epoch|pause)&1 == 0 && s.received > 1 && at > s.previousAt {
+		if gap := uint64((at - s.previousAt).Microseconds()); gap > s.maxGapUs.Load() {
+			s.maxGapUs.Store(gap)
+		}
+	}
+	s.previousAt, s.previousEpoch, s.previousPause = at, epoch, pause
+}
+
 // observe updates loss (RFC 3550 A.3) and interarrival jitter (A.8).
-func (s *rtpStats) observe(p []byte, arrival time.Duration, clockOf func(uint8) int, totals *trafficShard) {
+func (s *rtpStats) observe(p []byte, arrival time.Duration, rates *map[uint8]int, totals *trafficShard) {
 	pt := p[1] & 0x7f
 	seq := binary.BigEndian.Uint16(p[2:4])
 	ts := binary.BigEndian.Uint32(p[4:8])
@@ -1237,7 +1424,7 @@ func (s *rtpStats) observe(p []byte, arrival time.Duration, clockOf func(uint8) 
 		}
 		s.lost.Store(lost)
 	}
-	rate := clockOf(pt)
+	rate := s.clockRate(rates, pt)
 	// Keep timestamp differences modulo 2^32 across RTP wrap. Convert
 	// seconds and nanoseconds separately to avoid overflow on long calls.
 	ticks := uint32(arrival/time.Second)*uint32(rate) + uint32(int64(arrival%time.Second)*int64(rate)/int64(time.Second))
@@ -1268,20 +1455,21 @@ func (s *rtpStats) lostNow() uint64 {
 }
 
 func (s *rtpStats) snapshot() DirStats {
-	return DirStats{Packets: s.packets.Load(), Bytes: s.bytes.Load(), Lost: s.lost.Load(), JitterMs: float64(s.jitterUs.Load()) / 1000}
+	return DirStats{Packets: s.packets.Load(), Bytes: s.bytes.Load(), Lost: s.lost.Load(), JitterMs: float64(s.jitterUs.Load()) / 1000, MaxGapMs: float64(s.maxGapUs.Load()) / 1000}
 }
 
 func addStats(sum *DirStats, d DirStats) {
 	sum.Packets += d.Packets
 	sum.Bytes += d.Bytes
 	sum.Lost += d.Lost
+	sum.MaxGapMs = max(sum.MaxGapMs, d.MaxGapMs)
 	if d.JitterMs > sum.JitterMs {
 		sum.JitterMs = d.JitterMs
 	}
 }
 
 func (sess *session) stats() (Stats, time.Time) {
-	var out Stats
+	out := Stats{FromCaller: sess.removed[0], FromCallee: sess.removed[1]}
 	var last time.Time
 	for _, st := range sess.streams {
 		st.kernelHarvest()
@@ -1300,28 +1488,33 @@ func (sess *session) stats() (Stats, time.Time) {
 func (r *Relay) Delete(ctx context.Context, key string) (Stats, error) {
 	r.mu.Lock()
 	sess := r.sessions[key]
+	if sess != nil && sess.standby.Load() {
+		r.standbys--
+	}
 	delete(r.sessions, key)
 	r.mu.Unlock()
 	if sess == nil {
 		return Stats{}, nil
 	}
+	return r.retire(sess), nil
+}
+
+// retire closes a session detached by its single owner. Never look it up
+// by key here: the key may already belong to a replacement.
+func (r *Relay) retire(sess *session) Stats {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	sess.retired = true
 	stats, _ := sess.stats()
-	var recs []*recorder
-	for _, st := range sess.streams {
-		if rec := st.rec.Swap(nil); rec != nil {
-			recs = append(recs, rec)
-			stats.Recording = rec.path
-		}
-	}
-	if len(recs) > 0 {
-		// The file is assembled after the call; its name is known now.
-		safe.Go(nil, "call recording", func() {
-			for _, rec := range recs {
-				_, _ = rec.finish()
-			}
-		})
+	rec := r.recs.take(sess, false)
+	stats.RecordingParts = r.recs.parts(sess, rec)
+	if p := stats.RecordingParts; rec != nil {
+		// The file is completed after the call; its name is known now.
+		stats.Recording = rec.file()
+		r.recs.complete(rec)
+	} else if len(p) == 1 && sess.restored.IsZero() {
+		// It ended before the call, which has never been at another node.
+		stats.Recording, stats.RecordingParts = p[0].File, nil
 	}
 	for _, st := range sess.streams {
 		r.unindexLegs(st)
@@ -1335,16 +1528,16 @@ func (r *Relay) Delete(ctx context.Context, key string) (Stats, error) {
 		r.releaseSockets(st)
 	}
 	if !sess.standby.Load() {
-		r.changed(key, true)
+		r.changed(sess.key, true)
 	}
-	return stats, nil
+	return stats
 }
 
 // dropStream ends a stream the parties no longer use (its m-line refused
 // or removed with port 0, RFC 3264 §8.2) and gives its ports back; the
 // other streams keep their m-line positions. A stream being recorded
 // stays until the call ends, with its recording. The session is locked.
-func (r *Relay) dropStream(sess *session, st *stream) {
+func (r *Relay) dropStream(sess *session, st *stream, keepStats bool) {
 	if st.rec.Load() != nil {
 		return
 	}
@@ -1355,6 +1548,12 @@ func (r *Relay) dropStream(sess *session, st *stream) {
 	st.stopGen(0, 0)
 	st.stopGen(1, 0)
 	r.releaseSockets(st)
+	if keepStats {
+		// kernelClear harvested its last counters. Only retain numbers,
+		// never the sockets, last activity time or a rejected draft.
+		addStats(&sess.removed[0], st.fromA.snapshot())
+		addStats(&sess.removed[1], st.fromB.snapshot())
+	}
 	sess.streams = slices.DeleteFunc(sess.streams, func(s *stream) bool { return s == st })
 }
 
@@ -1417,8 +1616,85 @@ func (r *Relay) Sessions() []SessionInfo {
 type Quiet struct {
 	Key  string
 	Held bool
-	// Since is when media was last seen (the anchoring's creation if never).
+	// Since is the start of the idle interval, no earlier than promotion.
 	Since time.Time
+	// Bind a watchdog decision to this session and negotiated media.
+	source         *session
+	version, epoch uint64
+}
+
+// Floating returns the media address and the local session's creation time.
+// A standby can be older than its promotion and have no local call record.
+func (q Quiet) Floating() (netip.Addr, time.Time) {
+	if q.source == nil {
+		return netip.Addr{}, time.Time{}
+	}
+	return q.source.floatingAddr(), q.source.created
+}
+
+// DeferIdle marks this particular quiet interval as uncertain. The first
+// uncontested sweep gives the winning relay a full timeout for its route to
+// come back. A new packet, replacement or promotion starts its own interval.
+func (q Quiet) DeferIdle() {
+	if s := q.source; s != nil {
+		s.mu.Lock()
+		s.deferredSince = q.Since
+		s.mu.Unlock()
+	}
+}
+
+// Harvest offload counters before taking the allocator lock. Read the
+// atomic packet times at the decision, even if that lock was busy.
+func (s *session) harvestMedia() {
+	for _, st := range s.streams {
+		st.kernelHarvest()
+	}
+}
+
+func (s *session) lastMedia() int64 {
+	var last int64
+	for _, st := range s.streams {
+		last = max(last, st.fromA.last.Load(), st.fromB.last.Load())
+	}
+	return last
+}
+
+// ReleaseIdle consumes a still-current observation from Idle. Between the
+// scan and this decision a call can resume, change media, move to standby
+// or be replaced under the same key. Never retire any of those sessions.
+func (r *Relay) ReleaseIdle(q Quiet, now, answered time.Time) (Stats, bool) {
+	s := q.source
+	if s == nil || s.relay != r || s.key != q.Key || answered.After(q.Since) {
+		return Stats{}, false
+	}
+	s.mu.Lock()
+	if s.retired || s.version != q.version || s.held != q.Held {
+		s.mu.Unlock()
+		return Stats{}, false
+	}
+	s.harvestMedia()
+	r.mu.Lock()
+	limit := r.timeout
+	if s.held {
+		limit = r.holdTimeout
+	}
+	ok := r.sessions[q.Key] == s && !s.standby.Load() && s.gapEpoch.Load() == q.epoch &&
+		limit > 0 && now.Sub(q.Since) > limit && max(s.activated.Load(), s.lastMedia()) <= q.Since.UnixNano()
+	if ok && s.deferredSince.Equal(q.Since) {
+		s.deferredSince = time.Time{}
+		s.activated.Store(now.UnixNano())
+		ok = false
+	}
+	if ok {
+		s.retired = true
+		delete(r.sessions, q.Key)
+	}
+	r.mu.Unlock()
+	s.mu.Unlock()
+	if !ok {
+		return Stats{}, false
+	}
+	return r.retire(s), true
 }
 
 // Idle lists anchorings whose media stopped: no RTP or RTCP either way for
@@ -1437,16 +1713,16 @@ func (r *Relay) Idle(now time.Time, after func(key string) time.Time) []Quiet {
 	var out []Quiet
 	for _, s := range r.sessionList() {
 		s.mu.Lock()
-		held := s.held
-		var last int64
-		for _, st := range s.streams {
-			st.kernelHarvest()
-			last = max(last, st.fromA.last.Load(), st.fromB.last.Load())
-		}
+		held, version, epoch := s.held, s.version, s.gapEpoch.Load()
+		s.harvestMedia()
+		last := s.lastMedia()
 		s.mu.Unlock()
 		if s.standby.Load() {
 			continue
 		}
+		// A new holder has no traffic history from the previous owner.
+		// Give it the usual timeout to receive the first local packet.
+		last = max(last, s.activated.Load())
 		limit := timeout
 		if held {
 			limit = hold
@@ -1467,7 +1743,7 @@ func (r *Relay) Idle(now time.Time, after func(key string) time.Time) []Quiet {
 			}
 		}
 		if now.Sub(since) > limit {
-			out = append(out, Quiet{Key: s.key, Held: held, Since: since})
+			out = append(out, Quiet{Key: s.key, Held: held, Since: since, source: s, version: version, epoch: epoch})
 		}
 	}
 	return out
@@ -1534,6 +1810,9 @@ func (r *Relay) SecureOffer(key string, toCaller bool, body []byte) ([]byte, err
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	if sess.retired || sess.standby.Load() {
+		return nil, errInactiveSession
+	}
 	for i, m := range s.Media {
 		st := sess.streamAt(i)
 		if m.Port == 0 || st == nil || isSAVP(m.Proto) || !strings.HasPrefix(strings.ToUpper(m.Proto), "RTP/AVP") {
@@ -1544,4 +1823,12 @@ func (r *Relay) SecureOffer(key string, toCaller bool, body []byte) ([]byte, err
 		}
 	}
 	return s.Bytes(), nil
+}
+
+// RelayCounts samples local work without copying session details or
+// walking the media table. A pending local offer counts as active.
+func (r *Relay) RelayCounts() (active, standby int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.sessions) - r.standbys, r.standbys
 }

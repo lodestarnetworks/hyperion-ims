@@ -30,7 +30,8 @@ func (p *Reoffer) prepare(s *session, fromCaller bool) {
 	d := &session{relay: s.relay, key: s.key, callID: s.callID, ifA: s.ifA, ifB: s.ifB,
 		transcode: s.transcode, callerCodecs: s.callerCodecs, calleeCodecs: s.calleeCodecs,
 		takes: s.takes, bridged: s.bridged, hold: s.hold, srtp: s.srtp, webrtc: s.webrtc,
-		answered: true, held: s.held}
+		answered: true}
+	d.setHeld(s.held)
 	for _, live := range s.streams {
 		st := &stream{line: live.line, audio: live.audio, sdes: live.sdes}
 		for i := range 2 {
@@ -46,6 +47,7 @@ func (p *Reoffer) prepare(s *session, fromCaller bool) {
 		}
 		st.clock.Store(live.clock.Load())
 		st.formats.Store(live.formats.Load())
+		st.setAudioPaused(live.pauseEpoch.Load()&1 != 0)
 		st.udptl.Store(live.udptl.Load())
 		st.faxTLS.Store(live.faxTLS.Load())
 		d.streams = append(d.streams, st)
@@ -55,23 +57,33 @@ func (p *Reoffer) prepare(s *session, fromCaller bool) {
 
 // Finish is idempotent. A final failure, a missing answer, a lost race to
 // another accepted offer or a call ending mid-negotiation discards the draft.
+// When it returns, the nodes that stand by for the session are being told of a
+// change (Relay.OnAgreed).
 func (p *Reoffer) Finish(success bool) {
 	if p.done {
 		return
 	}
 	p.done = true
-	s, d := p.live, p.draft
-	if d == nil {
+	if p.draft == nil {
 		return
 	}
 	defer func() { p.live, p.draft = nil, nil }()
+	if p.settle(success) {
+		p.live.relay.agreed(p.live.key)
+	}
+}
+
+// settle has the live session go on as the draft says, or drops that. It reports
+// whether the session has changed.
+func (p *Reoffer) settle(success bool) (commit bool) {
+	s, d := p.live, p.draft
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.relay
 	r.mu.Lock()
 	current := r.sessions[s.key] == s
 	r.mu.Unlock()
-	commit := success && p.answered && current && s.version == p.version && len(s.streams) == p.base
+	commit = success && p.answered && current && s.version == p.version && len(s.streams) == p.base
 	var declined []*stream // live streams the accepted answer refused (port 0)
 	for i, st := range d.streams {
 		if !commit || !p.accepted[st.line] {
@@ -116,6 +128,7 @@ func (p *Reoffer) Finish(success bool) {
 			live.formats.Store(st.formats.Load())
 			// Fax (T.38) or audio again, as the accepted answer says.
 			fax := st.udptl.Load()
+			live.setAudioPaused(st.pauseEpoch.Load()&1 != 0)
 			live.udptl.Store(fax)
 			live.faxTLS.Store(st.faxTLS.Load())
 			switch {
@@ -143,10 +156,11 @@ func (p *Reoffer) Finish(success bool) {
 	}
 	if commit {
 		for _, st := range declined {
-			r.dropStream(s, st)
+			r.dropStream(s, st, true)
 		}
-		s.held, s.bridged, s.webrtc = d.held, d.bridged, d.webrtc
+		s.setHeld(d.held)
+		s.bridged, s.webrtc = d.bridged, d.webrtc
 		s.version++
-		r.changed(s.key, false)
 	}
+	return commit
 }

@@ -238,6 +238,13 @@ func mcd(mc MediaComponent) *d.AVP {
 
 // STR ends an Rx session (Termination-Cause DIAMETER_LOGOUT by default).
 func (c *Client) STR(ctx context.Context, sid string, cause uint32) error {
+	_, err := c.End(ctx, sid, cause)
+	return err
+}
+
+// End is STR, and reports whether the PCRF had the session. One that it does not
+// know is over, unless it goes by the name of the client that opened it.
+func (c *Client) End(ctx context.Context, sid string, cause uint32) (known bool, err error) {
 	if cause == 0 {
 		cause = 1
 	}
@@ -245,12 +252,13 @@ func (c *Client) STR(ctx context.Context, sid string, cause uint32) error {
 	m.Add(d.TerminationCause.U32(cause))
 	ans, err := c.Node.Send(ctx, m)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if code, _, _ := ans.ResultCodes(); code != d.ResultSuccess && code != d.ResultUnknownSessionID {
-		return fmt.Errorf("STR answered %d", code)
+	code, _, _ := ans.ResultCodes()
+	if code != d.ResultSuccess && code != d.ResultUnknownSessionID {
+		return false, fmt.Errorf("STR answered %d", code)
 	}
-	return nil
+	return code == d.ResultSuccess, nil
 }
 
 // Handlers serve PCRF-initiated requests.

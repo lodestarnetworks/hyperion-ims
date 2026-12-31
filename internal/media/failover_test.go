@@ -113,6 +113,13 @@ func TestRelayFailover(t *testing.T) {
 	if err := standby.Restore(copied); err != nil { // again: brought up to date in place
 		t.Fatal(err)
 	}
+	counts := func(wantActive, wantStandby int) {
+		t.Helper()
+		if a, b := standby.RelayCounts(); a != wantActive || b != wantStandby {
+			t.Fatalf("active=%d standby=%d, want %d and %d", a, b, wantActive, wantStandby)
+		}
+	}
+	counts(0, 1)
 	si := standby.Sessions()
 	if len(si) != 1 || !si[0].Standby || si[0].Transcoding != "PCMA ↔ PCMU" || si[0].SRTP == "" {
 		t.Fatalf("standby copy %+v", si)
@@ -132,6 +139,7 @@ func TestRelayFailover(t *testing.T) {
 	moved := func(ap netip.AddrPort) netip.AddrPort {
 		return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), ap.Port())
 	}
+	counts(1, 0)
 	exchange(moved(toPhoneSide), moved(toCoreSide), 10)
 	if si := standby.Sessions(); si[0].Standby || si[0].Stats.FromCaller.Packets < 10 {
 		t.Fatalf("after taking over: %+v", si)
@@ -143,8 +151,149 @@ func TestRelayFailover(t *testing.T) {
 	if keys := standby.Standby(netip.MustParseAddr("127.0.0.1")); len(keys) != 1 {
 		t.Fatalf("standby %v", keys)
 	}
+	counts(0, 1)
 	standby.DropStandby("k")
+	counts(0, 0)
 	if len(standby.Sessions()) != 0 || standby.FreePorts() != owner.FreePorts() {
 		t.Fatalf("after dropping the copy: %d sessions, %d and %d free ports", len(standby.Sessions()), standby.FreePorts(), owner.FreePorts())
+	}
+}
+
+// A copy may wait much longer than either media timeout. A watchdog tick
+// between promotion and the first packet must not tear down that call.
+func TestRelayActivationIdleGrace(t *testing.T) {
+	r := relay(t)
+	r.SetTimeouts(time.Minute, 3*time.Minute)
+	vip := netip.MustParseAddr("192.0.2.20")
+	old := time.Now().Add(-time.Hour)
+	for _, key := range []string{"silent", "held"} {
+		s := &session{relay: r, key: key, floatAddr: vip, created: old, held: key == "held"}
+		s.standby.Store(true)
+		r.sessions[key] = s
+	}
+	before := time.Now()
+	if len(r.Activate(vip)) != 2 {
+		t.Fatal("missing promoted sessions")
+	}
+	now := time.Now()
+	if q := r.Idle(now, nil); len(q) != 0 {
+		t.Fatalf("timed out immediately after promotion: %+v", q)
+	}
+	if q := r.Idle(now.Add(2*time.Minute), nil); len(q) != 1 || q[0].Key != "silent" || q[0].Since.Before(before) || q[0].Since.After(now) {
+		t.Fatalf("normal idle timeout did not start at promotion: %+v", q)
+	}
+	if q := r.Idle(now.Add(4*time.Minute), nil); len(q) != 2 {
+		t.Fatalf("held copy did not expire: %+v", q)
+	}
+	for _, si := range r.Sessions() {
+		if !si.Created.Equal(old) || !si.LastSeen.IsZero() {
+			t.Fatal("promotion rewrote call or packet history")
+		}
+	}
+}
+
+// Count silence afresh once after a disputed election, without changing
+// timestamps used by the console.
+func TestRelayIdleAfterPartition(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
+			r := relay(t)
+			r.SetTimeouts(time.Minute, 3*time.Minute)
+			vip := netip.MustParseAddr("192.0.2.20")
+			now := time.Now()
+			old := now.Add(-time.Hour)
+			s := &session{relay: r, key: "quiet", created: old, floatAddr: vip, held: held}
+			s.activated.Store(now.Add(-10 * time.Minute).UnixNano())
+			r.sessions[s.key] = s
+			q := r.Idle(now, nil)
+			if len(q) != 1 {
+				t.Fatalf("missing idle session: %v", q)
+			}
+			if addr, since := q[0].Floating(); addr != vip || !since.Equal(old) {
+				t.Fatalf("copy from %v on %v", since, addr)
+			}
+			q[0].DeferIdle()
+			now = now.Add(time.Hour)
+			if _, ok := r.ReleaseIdle(r.Idle(now, nil)[0], now, time.Time{}); ok {
+				t.Fatal("released before the route could return")
+			}
+			limit := time.Minute
+			if held {
+				limit *= 3
+			}
+			if len(r.Idle(now.Add(limit), nil)) != 0 {
+				t.Fatal("route grace shorter than the configured timeout")
+			}
+			if info := r.Sessions()[0]; !info.Created.Equal(old) || !info.LastSeen.IsZero() {
+				t.Fatal("watchdog changed call or packet history")
+			}
+			now = now.Add(limit + time.Second)
+			q = r.Idle(now, nil)
+			if len(q) != 1 {
+				t.Fatal("silent session never expired after reunion")
+			}
+			if _, ok := r.ReleaseIdle(q[0], now, time.Time{}); !ok {
+				t.Fatal("uncontested session should expire")
+			}
+			if _, ok := r.ReleaseIdle(q[0], now, time.Time{}); ok {
+				t.Fatal("same observation released a session twice")
+			}
+		})
+	}
+}
+
+func TestRelayStaleIdle(t *testing.T) {
+	for _, event := range []string{"traffic A", "traffic B", "standby", "reacquired", "hold", "resumed", "reoffer", "answer", "reload", "reuse"} {
+		t.Run(event, func(t *testing.T) {
+			r := relay(t)
+			r.SetTimeouts(time.Minute, time.Minute)
+			vip := netip.MustParseAddr("192.0.2.20")
+			ctx := t.Context()
+			caller := newParty(t, "127.0.0.1", 0xA)
+			open := func() *session {
+				if _, err := r.Offer(ctx, SDP{Key: "quiet", CallID: "same-id", FromCaller: true, Body: caller.sdp("sendrecv")}); err != nil {
+					t.Fatal(err)
+				}
+				s := r.sessions["quiet"]
+				s.floatAddr = vip
+				return s
+			}
+			s := open()
+			defer r.Delete(ctx, s.key)
+			now := time.Now().Add(2 * time.Minute)
+			q := r.Idle(now, nil)
+			if len(q) != 1 {
+				t.Fatal("missing initial quiet interval")
+			}
+			var answered time.Time
+			switch event {
+			case "traffic A":
+				s.streams[0].fromA.last.Store(now.UnixNano())
+			case "traffic B":
+				s.streams[0].fromB.last.Store(now.UnixNano())
+			case "standby":
+				r.Standby(vip)
+			case "reacquired":
+				r.Standby(vip)
+				r.Activate(vip)
+			case "hold":
+				s.setHeld(true)
+			case "resumed":
+				s.setHeld(true)
+				s.setHeld(false)
+			case "reoffer":
+				s.version++
+			case "answer":
+				answered = now
+			case "reload":
+				r.SetTimeouts(0, time.Minute)
+			case "reuse":
+				r.Delete(ctx, s.key)
+				s = open()
+			}
+			if _, ok := r.ReleaseIdle(q[0], now, answered); ok || r.sessions[s.key] != s {
+				t.Fatalf("stale observation released a session after %s", event)
+			}
+		})
 	}
 }

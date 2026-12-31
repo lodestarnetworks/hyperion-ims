@@ -2,7 +2,9 @@ package media
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
+	"time"
 
 	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
 )
@@ -92,6 +94,61 @@ func TestReofferMediaLifetime(t *testing.T) {
 	later.Finish(false)
 	if len(r.Sessions()) != 0 || r.FreePorts() != free {
 		t.Fatal("late answer restored a deleted session or lost ports")
+	}
+}
+
+// TestReofferCopiedBeforeItsAnswer: the nodes that stand by for the session get a copy
+// of what the parties have agreed on before the party that asked for it hears that it
+// counts. They hear nothing of a change that was refused. One that nobody has copied is
+// told like any other.
+func TestReofferCopiedBeforeItsAnswer(t *testing.T) {
+	failover.SetFloating([]netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	defer failover.SetFloating(nil)
+	ctx, r := t.Context(), relay(t)
+	a, b := newParty(t, "127.0.0.1", 0xa), newParty(t, "127.0.0.1", 0xb)
+	change := func(p *Reoffer, offer, answer string) {
+		t.Helper()
+		if _, err := r.Offer(ctx, SDP{Key: "k", FromCaller: true, Body: a.sdp(offer), Reoffer: p}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Answer(ctx, SDP{Key: "k", Body: b.sdp(answer), Reoffer: p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(nil, "sendrecv", "sendrecv")
+	var copied []bool // whether the call was on hold in each copy
+	copies, told := true, make(chan string, 8)
+	r.OnAgreed = func(key string) bool {
+		if snap, ok := r.Snapshot(key); ok && copies {
+			copied = append(copied, snap.Held)
+		}
+		return copies
+	}
+	r.OnChange = func(key string, _ bool) { told <- key }
+	for i, tc := range []struct {
+		offer, answer string
+		taken         bool
+		copied        []bool
+	}{{"sendonly", "recvonly", false, nil}, {"sendonly", "recvonly", true, []bool{true}}, {"sendrecv", "sendrecv", true, []bool{true, false}}} {
+		p := new(Reoffer)
+		change(p, tc.offer, tc.answer)
+		if p.Finish(tc.taken); !slices.Equal(copied, tc.copied) {
+			t.Errorf("change %d: the copies say %v as its answer goes on, want %v", i+1, copied, tc.copied)
+		}
+	}
+	select {
+	case <-told:
+		t.Error("a change that has been copied is told again")
+	case <-time.After(50 * time.Millisecond):
+	}
+	copies = false
+	p := new(Reoffer)
+	change(p, "sendonly", "recvonly")
+	p.Finish(true)
+	select {
+	case <-told:
+	case <-time.After(time.Second):
+		t.Error("nobody was told of a change that has not been copied")
 	}
 }
 

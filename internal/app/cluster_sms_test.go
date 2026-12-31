@@ -156,12 +156,15 @@ func TestClusterSMS(t *testing.T) {
 
 	// 2. Bob registers through the London edge. Manchester delivers.
 	bob.register()
-	if _, ok := lon.S.Reg.Get("tel:+" + bobPhone); !ok {
+	if r, ok := lon.S.Reg.Get("tel:+" + bobPhone); !ok || r.State != "registered" || len(r.Contacts) != 1 {
 		t.Fatal("Bob should be served by the London core (the edge's site)")
 	}
 	in := bob.next("the text after Bob registered in London")
 	if _, ud := deliverOf(t, in); ud.Text != first {
 		t.Fatalf("Bob was sent %q", ud.Text)
+	}
+	if r, ok := lon.S.Reg.Get("sip:+" + bobPhone + "@" + testDomain); !ok || r.State != "registered" || len(r.Contacts) != 1 {
+		t.Fatal("Bob's originating identity lost its London binding before his report")
 	}
 	bob.ack(in.rp.Ref)
 	// The report went to London and was passed on: delivered, once.

@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/turn"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +40,7 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/pcscf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/rf"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/safe"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/scscf"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sh"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
@@ -64,6 +67,8 @@ type App struct {
 	Calls  *calls.Table
 	IPsec  *ipsec.Manager
 
+	maintenance maintenanceState
+
 	certMu sync.Mutex
 	certs  map[string]*heldCert // listeners' TLS certificates, by files
 
@@ -88,14 +93,23 @@ type App struct {
 	mu        sync.Mutex
 	listeners map[string]*openListener // by config name
 	dia       map[string]*diaNode      // by function
-	anchorCfg string
+	relayCfg  string                   // what the relay and
+	engineCfg string                   // the rtpengine client were made with
 	relay     atomic.Pointer[media.Relay]
-	float     *floating // floating addresses (failover.go)
+	float     *floating    // floating addresses (failover.go)
+	edge      *edgePhones  // the phones that go with one of them (edgephones.go)
+	legs      *servingLegs // whose the answered legs of a cluster are (servingdialog.go)
+	unlinked  []func()     // OnUnlinked
 	turnCfg   string
 	TURN      atomic.Pointer[turn.Server]
+
+	carrierReleases *accountReleases
 	// mediaEvery is how often the media watchdog looks for dead calls.
 	mediaEvery time.Duration
 	closeOnce  sync.Once
+	stopping   atomic.Pointer[time.Time] // when Stopping was called
+	// gone has watchGone look at the other nodes again (lookGone).
+	gone chan struct{}
 }
 
 type openListener struct {
@@ -114,7 +128,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	a := &App{Log: log, listeners: map[string]*openListener{}, dia: map[string]*diaNode{}, Started: time.Now()}
+	a := &App{Log: log, listeners: map[string]*openListener{}, dia: map[string]*diaNode{}, Started: time.Now(), gone: make(chan struct{}, 1)}
 	// Codec libraries are looked for (once) where the configuration says
 	// (an empty list keeps directories set before, such as by tests).
 	codec.SetAMRWBRate(cfg.Media.Builtin.AMRWBRate)
@@ -130,14 +144,27 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		a.float = newFloating(cfg)
 	}
 	a.TM = transport.NewManager(log)
+	if a.float != nil {
+		if pair := a.float.pair; pair.primary.IsValid() {
+			a.TM.GuardMobilePair(pair.primary, pair.companion.Prefix.Addr())
+		}
+		a.placeListeners() // elsewhere until this node is elected: nothing is sent from them before
+	}
 	a.TL = txn.NewLayer(a.TM, log)
+	a.TL.Peer = a.peerNode
 	a.Res = proxy.NewResolver()
 	a.Engine = proxy.NewEngine(a.TL, a.TM, a.Res, log)
+	a.Engine.Keeps = a.keepsCall
+	a.Engine.OfEmergency = a.ofEmergency
 	a.Events = events.NewBus(4000)
 	a.Calls = calls.NewTable(5000, filepath.Join(cfg.Data.Dir, "cdr"))
 	a.Calls.LoadRecent()
 	a.Trace = trace.NewBuffer(cfg.Trace.Buffer, config.SMSPrivacyRequired())
 	a.Env = core.NewEnv(cfg, log, a.Engine, a.Events, a.Calls)
+	a.maintenanceMetrics()
+	if a.float != nil {
+		a.TL.StillTakes = a.stillTakes
+	}
 	a.Calls.OnEnd = func(c calls.Call) {
 		if c.State == "ended" {
 			a.Env.M.Reg.Series.Add("call.answered", 1)
@@ -168,6 +195,9 @@ func (a *App) Start(ctx context.Context) error {
 	if err := a.buildFunctions(cfg); err != nil {
 		return err
 	}
+	if err := a.beginMobileRestart(cfg); err != nil {
+		return fmt.Errorf("mobile restart receipt: %w", err)
+	}
 	if err := a.apply(cfg, true); err != nil {
 		return err
 	}
@@ -193,6 +223,7 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	go a.sampler(ctx)
 	go a.sweeper(ctx)
+	go a.recoverRecordings(ctx)
 	go a.mediaWatch(ctx)
 	a.Env.Emit("system.start", "system", cfg.Node.Name, "Hyperion IMS "+Version+" started", nil)
 	return nil
@@ -224,7 +255,7 @@ func (a *App) buildFunctions(cfg *config.Config) error {
 					DestRealm: off.CDFRealm, DestHost: off.CDFHost}
 			},
 			Done: func(kind, result string) { a.Env.M.Rf.With(kind, result).Inc() }}
-		a.Calls.OnAnswer = a.Rf.Answered
+		a.Calls.ReserveAnswer = a.Rf.ReserveAnswer
 		prevEnd := a.Calls.OnEnd
 		a.Calls.OnEnd = func(c calls.Call) {
 			if prevEnd != nil {
@@ -244,6 +275,16 @@ func (a *App) buildFunctions(cfg *config.Config) error {
 	if cfg.PCSCF.Enabled {
 		n := a.diameterNode("pcscf", cfg, cfg.PCSCF.Diameter, []string{"Rx"})
 		a.P = pcscf.New(a.Env, n, a.IPsec)
+		if a.P.N5 != nil {
+			if err := a.P.N5.RecoveryError(); err != nil {
+				return fmt.Errorf("N5 recovery: %w", err)
+			}
+		}
+		if cfg.Cluster.RecoverMobileCalls {
+			if err := a.shareEdge(cfg); err != nil {
+				return err
+			}
+		}
 		a.P.Node = a.Engine.NewNode(a.P, pcscf.NodeConfig(cfg))
 		a.startDiameter("pcscf", cfg, cfg.PCSCF.Diameter, n)
 	}
@@ -355,7 +396,8 @@ func (a *App) diameterNode(fn string, cfg *config.Config, id config.DiameterIden
 	n := d.NewNode(d.Config{OriginHost: id.OriginHost, OriginRealm: id.OriginRealm, ProductName: "Hyperion IMS",
 		VendorID: d.Vendor3GPP, WatchdogInterval: cfg.Diameter.WatchdogInterval.Duration, RequestTimeout: cfg.Diameter.RequestTimeout.Duration,
 		AllowUnknownPeers: cfg.Diameter.AllowUnknownPeers, Peers: peers, Routes: rts, Logger: a.Log.With("function", fn),
-		ServesRealm: func(string) bool { return true }})
+		SessionsGoOn: fn == "pcscf" && cfg.Cluster.RecoverMobileCalls,
+		ServesRealm:  func(string) bool { return true }})
 	n.SetHooks(d.Hooks{OnPeerState: func(p *d.Peer) {
 		a.Env.Emit("diameter.peer", fn, p.Host(), "Diameter peer "+p.Host()+" is "+p.State().String(), nil)
 	}})
@@ -494,6 +536,24 @@ func (a *App) Apply(cfg *config.Config) ([]string, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if a.Env.Cfg().PermitRestartRequired(cfg) {
+		return nil, errors.New("changing cluster.floating_permit or its node, quorum or addresses requires a restart")
+	}
+	if a.Env.Cfg().Cluster.AccountRecoveryRestartRequired(cfg.Cluster) {
+		return nil, errors.New("changing account dialog recovery requires draining and restarting the cluster member")
+	}
+	if old := a.Env.Cfg(); old.Cluster.MobileRestartPeer != "" && (old.Data.Dir != cfg.Data.Dir || old.Node.Name != cfg.Node.Name || old.ClusterDir() != cfg.ClusterDir()) {
+		return nil, errors.New("changing a mobile restart member or its data directories requires a restart")
+	}
+	if a.Env.Cfg().EdgeMoves(cfg) {
+		return nil, errors.New("changing cluster.recover_mobile_calls, cluster.mobile_restart_peer, or the address of a P-CSCF that has it, requires restarting the cluster member")
+	}
+	if old := a.Env.Cfg(); old.PCSCF.Rx.N5Recovery && old.Data.Dir != cfg.Data.Dir {
+		return nil, errors.New("changing the N5 recovery directory requires draining and restarting the P-CSCF")
+	}
+	if a.Env.Cfg().PCSCF.Rx.PolicyRestartRequired(cfg.PCSCF.Rx) {
+		return nil, errors.New("changing mixed policy mode, access pools or peers requires draining and restarting the P-CSCF")
+	}
 	a.ReloadCertificates()
 	codec.SetAMRWBRate(cfg.Media.Builtin.AMRWBRate)
 	configureMRF(cfg)
@@ -505,7 +565,7 @@ func (a *App) Apply(cfg *config.Config) ([]string, error) {
 	if old.Accounts.Enabled != cfg.Accounts.Enabled {
 		notes = append(notes, "Enabling or disabling SIP accounts takes effect after a restart")
 	}
-	if prev, next := old.TAS.Rating, cfg.TAS.Rating; prev.MaxAuthorizing != next.MaxAuthorizing || prev.CompletionWorkers != next.CompletionWorkers || prev.MaxOutstanding != next.MaxOutstanding || prev.DurableCompletion != next.DurableCompletion {
+	if prev, next := old.TAS.Rating, cfg.TAS.Rating; prev.MaxAuthorizing != next.MaxAuthorizing || prev.CompletionWorkers != next.CompletionWorkers || prev.MaxOutstanding != next.MaxOutstanding || prev.DurableCompletion != next.DurableCompletion || prev.TrackGrants != next.TrackGrants {
 		notes = append(notes, "Rating worker limits and durable completion settings take effect after a restart")
 	}
 	if old.TAS.Enabled != cfg.TAS.Enabled {
@@ -621,6 +681,9 @@ func (a *App) reconcileDiameter(cfg *config.Config) {
 		case "pcscf":
 			a.P.SetDiameter(n)
 			reinstallPCSCF(a.P, n)
+			if a.edge != nil && a.Cluster != nil {
+				a.edge.nameAtPolicy(a.Cluster)
+			}
 		}
 		// The new node listens on the addresses the old one holds.
 		oldNode.CloseListeners()
@@ -788,8 +851,11 @@ func (a *App) reconcileListeners(cfg *config.Config) error {
 		}
 		tcfg := transport.ListenerConfig{Name: name, Proto: strings.ToUpper(lc.Proto), Addr: ap, Advertise: lc.Advertise, Workers: workers,
 			DSCP: lc.DSCP, DialFromPort: lc.DialFromPort || strings.HasPrefix(name, "pcscf-ipsec-pc-")}
-		if tcfg.Proto == "UDP" && strings.HasPrefix(name, "pcscf-ipsec-") {
-			tcfg.ReplyToSource = a.P.MatchesSecurityAssociation
+		if strings.HasPrefix(name, "pcscf-ipsec-") {
+			tcfg.Answers = a.P.AcceptAnswer
+			if tcfg.Proto == "UDP" {
+				tcfg.ReplyToSource = a.P.MatchesSecurityAssociation
+			}
 		}
 		if lc.TLSCert != "" {
 			held, err := a.certificate(lc.TLSCert, lc.TLSKey, "")
@@ -943,14 +1009,17 @@ func firstUDP(ls []*transport.Listener) *transport.Listener {
 	return nil
 }
 
-// reconcileMedia (re)creates the media anchors. Changing only the relay's
-// timeouts keeps it (and the calls it carries) running.
+// reconcileMedia (re)creates the media anchors. The relay is kept unless a
+// setting has changed that it is made with: calls that are up stay with the one
+// they began on, and another one would know nothing of them when a floating
+// address moves.
 func (a *App) reconcileMedia(cfg *config.Config) {
 	b := cfg.Media.Builtin
 	if r := a.relay.Load(); r != nil {
 		r.SetTimeouts(b.Timeout.Duration, b.HoldTimeout.Duration)
 		a.relayAudio(r, b)
-		r.SetRecording(cfg.RecordingDir(), cfg.Media.Recording.Rate)
+		a.recordingsEnded("Recording", r.SetRecording(cfg.RecordingDir(), cfg.Media.Recording.Rate))
+		a.recordingsEnded("Recording of every call", r.SetRecordAll(cfg.Media.Recording.All))
 	}
 	// In-kernel forwarding is attached (or moved, or detached) without
 	// touching the relay.
@@ -960,19 +1029,23 @@ func (a *App) reconcileMedia(cfg *config.Config) {
 	} else if len(b.KernelInterfaces) > 0 {
 		a.Log.Info("in-kernel media forwarding on", "interfaces", b.KernelInterfaces)
 	}
-	// Timeouts, audio and SRTP suites change on the running relay.
-	ident := b
-	ident.Timeout, ident.HoldTimeout, ident.TimeoutAction = config.Duration{}, config.Duration{}, ""
-	ident.HoldAudio, ident.HoldRepeat, ident.HoldLoop, ident.Ringback, ident.SRTPSuites = "", 0, false, "", nil
-	ident.KernelInterfaces = nil
-	sig := fmt.Sprintf("%+v|%+v", ident, cfg.Media.RTPEngine)
-	if sig == a.anchorCfg {
+	// The other settings change on the running relay, or are read for each call or
+	// at the start. Only values may be compared: after every save a pointer is
+	// another one.
+	sig := fmt.Sprintf("%q|%q|%+v|%d|%d|%d", b.Address, b.Advertise, b.Interfaces, b.PortMin, b.PortMax, b.DSCP)
+	engine := fmt.Sprintf("%+v", cfg.Media.RTPEngine)
+	another := sig != a.relayCfg
+	if !another && engine == a.engineCfg {
 		return
 	}
-	a.anchorCfg = sig
 	anchors := map[string]media.Anchor{}
-	a.relay.Store(nil)
-	if b.Address != "" {
+	maps.Copy(anchors, a.Env.Anchors())
+	var before *media.Relay
+	if another {
+		a.relayCfg, before = sig, a.relay.Swap(nil)
+		delete(anchors, "builtin")
+	}
+	if another && b.Address != "" {
 		var ifaces []media.Interface
 		add := func(name, addr, adv string, lo, hi int) bool {
 			bind, err := netip.ParseAddr(addr)
@@ -993,17 +1066,31 @@ func (a *App) reconcileMedia(cfg *config.Config) {
 			if err != nil {
 				a.Log.Warn("built-in media relay not started", "err", err)
 			} else {
-				r.OnChange = a.mediaChanged
+				if cfg.Cluster.RecoverMobileCalls {
+					if v4, v6, _ := cfg.EdgeAddresses(); v6.IsValid() {
+						r.SetMobilePair(v4, v6)
+					}
+				}
+				r.OnChange, r.OnAgreed, r.OnUnrecorded, r.Node = a.mediaChanged, a.mediaAgreed, a.callNotRecorded, cfg.Node.Name
 				a.relayAudio(r, b)
+				if before != nil {
+					r.ShareRecordings(before)
+				}
 				r.SetRecording(cfg.RecordingDir(), cfg.Media.Recording.Rate)
+				r.SetRecordAll(cfg.Media.Recording.All)
 				a.relay.Store(r)
 				anchors["builtin"] = r
 			}
 		}
 	}
-	if r := cfg.Media.RTPEngine; r.Address != "" {
+	if engine != a.engineCfg {
+		a.engineCfg = engine
+		delete(anchors, "rtpengine")
+	}
+	if r := cfg.Media.RTPEngine; r.Address != "" && anchors["rtpengine"] == nil {
 		e, err := media.NewRTPEngine(r.Address, r.Timeout.Duration, r.Flags)
 		if err != nil {
+			a.engineCfg = "" // the next save tries again
 			a.Log.Warn("rtpengine not reachable", "err", err)
 		} else {
 			anchors["rtpengine"] = e
@@ -1012,23 +1099,59 @@ func (a *App) reconcileMedia(cfg *config.Config) {
 	a.Env.SetAnchors(anchors)
 }
 
+// recordingsEnded says that n recordings have ended because somebody has switched
+// off what they were made for.
+func (a *App) recordingsEnded(what string, n int) {
+	if n == 0 {
+		return
+	}
+	a.Log.Info(what+" switched off: the recordings that were running have ended", "recordings", n)
+	a.Env.Emit("call.recording", "media", "", fmt.Sprintf("%s was switched off: %d recordings that were running have ended, with what was said until then", what, n), nil)
+}
+
+// OnUnlinked has Close call f once nothing comes from the cluster any more, and
+// wait for it: what other nodes have asked for is finished before the rest goes.
+func (a *App) OnUnlinked(f func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.unlinked = append(a.unlinked, f)
+}
+
+// Stopping notes that this process has been told to stop. Close follows, when the
+// console has finished: what that takes comes off what Close may take (awaitNext).
+func (a *App) Stopping() {
+	now := time.Now()
+	a.stopping.Store(&now)
+}
+
 // Close stops the application gracefully.
 func (a *App) Close() { a.closeOnce.Do(a.close) }
 
 func (a *App) close() {
 	a.Env.Emit("system.stop", "system", "", "Hyperion IMS stopping", nil)
+	a.awaitNext()
 	if t := a.TURN.Swap(nil); t != nil {
 		t.Close()
 	}
+	a.endSetups()
 	// Floating addresses go first, then the cluster: other nodes take over
 	// at once rather than after missed heartbeats.
 	a.stopFailover()
+	a.finishEdgeCalls()
 	if a.Cluster != nil {
 		if a.flushRegistrations != nil {
 			a.flushRegistrations()
 		}
+		a.leaveCalls()
 		a.Cluster.Stop()
+		a.mu.Lock()
+		unlinked := a.unlinked
+		a.mu.Unlock()
+		for _, f := range unlinked {
+			f()
+		}
 	}
+	a.closeSetupLegs()
 	if a.T != nil {
 		a.T.Close()
 	}
@@ -1053,7 +1176,51 @@ func (a *App) close() {
 	}
 	wg.Wait()
 	a.TM.Close()
+	// Closing the sockets joins transport readers, but a BYE already
+	// accepted by the transaction layer can still be on the work queue.
+	// Let it end its own call before closing the record writer. Never
+	// invent an end for a call another node may still be carrying.
+	until := time.Now().Add(250 * time.Millisecond)
+	for a.Calls.LiveCount() > 0 && a.TL.Handling() {
+		if time.Now().After(until) {
+			a.Log.Warn("SIP handlers still active at call record shutdown", "live_legs", a.Calls.LiveCount())
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	a.Calls.Close()
+	if r := a.relay.Load(); r != nil {
+		if left := r.StopRecordings(recordingsWait); left > 0 {
+			a.Log.Warn("the disk is too slow to complete all recordings now: the next start does it", "files", left)
+		}
+	}
+}
+
+// recordingsWait bounds how long a stop waits for the files of calls that are
+// being recorded. Each takes a moment, unless the disk does not answer.
+const recordingsWait = 3 * time.Second
+
+// leaveCalls leaves to the other cores what still comes for this node's S-CSCF
+// and for its application server: once the cluster has stopped, this node can no
+// longer tell them of a call that ends here. A request that gets no answer is sent
+// to another core as soon as this node has said goodbye, or past its application
+// server, and this node's own P-CSCF turns to another at once. Hang-ups that have
+// been taken already are finished first.
+func (a *App) leaveCalls() {
+	if a.S == nil || a.S.Node == nil || len(a.Cluster.Pool("scscf", "")) < 2 {
+		return
+	}
+	a.Cluster.Leave()
+	a.S.Node.Leave()
+	if a.T != nil && a.T.Node != nil {
+		// The next core goes past this node's application server when it hears of the
+		// goodbye. A hang-up that is on its way there would reach the other party twice.
+		a.T.Node.Leave()
+	}
+	for until := time.Now().Add(100 * time.Millisecond); a.TL.Handling() && time.Now().Before(until); {
+		time.Sleep(2 * time.Millisecond)
+	}
+	a.legs.flush()
 }
 
 // sampler feeds per-minute message counts into the console history.
@@ -1084,8 +1251,10 @@ func (a *App) sweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if n := a.Calls.Sweep(12*time.Hour, 10*time.Minute); n > 0 {
-				a.Log.Info("stale calls removed", "count", n)
+			if a.P == nil || a.P.MayEndCalls() {
+				if n := a.Calls.Sweep(12*time.Hour, 10*time.Minute); n > 0 {
+					a.Log.Info("stale calls removed", "count", n)
+				}
 			}
 			if n := a.Calls.Prune(a.Env.Cfg().Data.CDRRetentionDays); n > 0 {
 				a.Log.Info("old call record files removed", "files", n)
@@ -1093,11 +1262,45 @@ func (a *App) sweeper(ctx context.Context) {
 			if g := a.Engine.Guard.Load(); g != nil {
 				g.Sweep(10 * time.Minute)
 			}
-			if cfg := a.Env.Cfg(); cfg.RecordingDir() != "" {
-				if n := media.ExpireRecordings(cfg.RecordingDir(), cfg.Media.Recording.RetentionDays); n > 0 {
-					a.Log.Info("old recordings removed", "files", n)
-				}
-			}
+			a.expireRecordings()
+		}
+	}
+}
+
+// expireRecordings has the retention do its work, whether recording is on or not:
+// what was recorded before it was switched off must not stay for good.
+func (a *App) expireRecordings() {
+	cfg := a.Env.Cfg()
+	if n := media.ExpireRecordings(cfg.RecordingStore(), cfg.Media.Recording.RetentionDays); n > 0 {
+		a.Log.Info("old recordings removed", "files", n)
+	}
+}
+
+// recoverRecordings completes what an earlier run of the service has left of its
+// recordings when it crashed, and then once an hour what could not be completed
+// at the time. That, too, does not depend on whether recording is on.
+func (a *App) recoverRecordings(ctx context.Context) {
+	defer safe.Recover(a.Log, "recordings left unfinished")
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		a.expireRecordings() // what goes now need not be completed first
+		cfg := a.Env.Cfg()
+		node := cfg.Node.Name
+		if cfg.Media.Recording.Dir == "" {
+			node = "" // a service has its data directory to itself
+		}
+		n, err := media.RecoverRecordings(cfg.RecordingStore(), cfg.Media.Recording.Rate, node)
+		if n > 0 {
+			a.Log.Info("recordings completed that had been left unfinished", "files", n)
+		}
+		if err != nil {
+			a.Log.Warn("recordings left unfinished", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
 		}
 	}
 }
@@ -1158,23 +1361,69 @@ func (a *App) mediaWatch(ctx context.Context) {
 		if r == nil {
 			continue
 		}
-		cfg := a.Env.Cfg().Media.Builtin
+		settings := a.Env.Cfg()
+		cfg := settings.Media.Builtin
 		answeredAt := func(key string) time.Time { at, _ := a.Calls.AnsweredAt(key); return at }
-		for _, q := range r.Idle(time.Now(), answeredAt) {
-			at, live := a.Calls.AnsweredAt(q.Key)
+		quiet := r.Idle(time.Now(), answeredAt)
+		if limit := cfg.Timeout.Duration; a.P != nil && limit > 0 && cfg.TimeoutAction != "release" {
+			for _, key := range a.P.MuteLegs(limit) {
+				quiet = append(quiet, media.Quiet{Key: key})
+			}
+		}
+		var members []cluster.Member
+		if len(quiet) != 0 && cfg.TimeoutAction == "release" && a.Cluster != nil && a.float != nil {
+			members = a.Cluster.Members()
+		}
+		for _, q := range quiet {
+			leg, live := a.Calls.Snapshot(q.Key)
+			at := leg.Answered
 			switch {
-			case !live:
-				_, _ = r.Delete(ctx, q.Key) // left behind by a leg that has gone
-			case at.IsZero():
+			case live && at.IsZero():
 				// Still being set up: no media before the answer is normal.
+			case members != nil && !leg.Emergency && a.audioInDoubt(q, at, members, &settings.Cluster):
+				// Check before orphan cleanup too. Without phone recovery a
+				// promoted relay has no local SIP leg and MayEnd has no peer view.
+				q.DeferIdle()
+			case !live:
+				// Left behind by a leg that has gone, or come from another node
+				// without one. The call may have several, and one of them says it.
+				says := r.HasParts(q.Key)
+				st, released := r.ReleaseIdle(q, time.Now(), at)
+				if !released {
+					continue
+				}
+				parts := st.RecordingParts
+				if len(parts) == 0 && st.Recording != "" { // nobody was heard before it came here
+					parts = []media.RecordingPart{{Node: r.Node, File: st.Recording}}
+				}
+				if says && len(parts) > 0 {
+					a.recordingWithoutCall(q.Key, parts)
+				}
+			case strings.HasPrefix(q.Key, "pcscf|") && a.P != nil && !a.P.MayEnd(q.Key):
+				// Another node may have the call by now, with its audio.
 			case cfg.TimeoutAction == "release":
-				_, _ = r.Delete(ctx, q.Key)
-				a.Log.Info("media released after silence", "call", q.Key)
+				if _, released := r.ReleaseIdle(q, time.Now(), at); released {
+					a.Log.Info("media released after silence", "call", q.Key)
+				}
 			default:
 				pending.start(q, a.endDeadCall)
 			}
 		}
 	}
+}
+
+// audioInDoubt checks a floating phone relay against this sweep's membership.
+// A copy with no local leg dates from its creation, not from promotion:
+// it can belong to a call already up when the two nodes lost contact.
+func (a *App) audioInDoubt(q media.Quiet, answered time.Time, members []cluster.Member, cfg *config.Cluster) bool {
+	addr, created := q.Floating()
+	if !strings.HasPrefix(q.Key, "pcscf|") || !addr.IsValid() || !a.float.candidate(addr) {
+		return false
+	}
+	if answered.IsZero() {
+		answered = created
+	}
+	return !a.float.holds(addr) || !a.Cluster.ClaimsStand() || peerMayHave(addr, members, cfg, answered)
 }
 
 // endDeadCall ends a call whose media stopped, with BYE to both parties
@@ -1202,6 +1451,56 @@ func (a *App) endDeadCall(q media.Quiet) {
 		a.Calls.End(q.Key, 200, rel.Text, rel.By)
 	}
 	a.Env.Emit("call.media_timeout", strings.SplitN(q.Key, "|", 2)[0], q.Key, "Call ended: "+rel.Text, nil)
+}
+
+// keepsCall reports whether the P-CSCF or the accounts function, whichever
+// listens at l, has a leg of the call that a request belongs to.
+func (a *App) keepsCall(l *transport.Listener, m *sip.Message) bool {
+	switch {
+	case a.P != nil && slices.Contains(a.P.Node.Listeners(), l):
+		if a.P.PhonesAway() {
+			// The node that has the address knows the phone, and tells it.
+			a.P.EndedElsewhere(m)
+			return false
+		}
+		return a.Calls.Has("pcscf", m.CallID())
+	case a.A != nil && a.A.Node != nil && slices.Contains(a.A.Node.Listeners(), l):
+		return a.Calls.Has("accounts", m.CallID())
+	}
+	return false
+}
+
+// recordingWithoutCall says where the recording of a call is that has come to this
+// node with its audio alone: no call record here will name it.
+func (a *App) recordingWithoutCall(key string, parts []media.RecordingPart) {
+	files := make([]string, len(parts))
+	for i, p := range parts {
+		files[i] = p.File + " at " + p.Node
+	}
+	a.Log.Info("recording of a call that has no record here", "call", key, "files", files)
+	a.Env.Emit("call.recording", strings.SplitN(key, "|", 2)[0], key, "This call has no record at this node. It was recorded in "+strings.Join(files, ", "), nil)
+}
+
+// endMovedCall ends a leg of this node whose media another node has carried
+// since the leg's floating address moved there, now that that node has let go of
+// the media: nothing came from either party any more. A phone's hang-up goes to
+// the address, and the node there does not know the call. This one does, and
+// tells whoever is left. Legs of the S-CSCF are passed on by themselves
+// (servingdialog.go). st is what the relay here has carried before.
+func (a *App) endMovedCall(key string, st media.Stats) {
+	rel := core.Release{Reason: `RELEASE_CAUSE;cause=2;text="RTP/RTCP time-out"`, Text: "Media ended at the node its address moved to", By: "media"}
+	if st.Any() {
+		a.Calls.Update(key, func(c *calls.Call) { c.MediaStats = &st })
+	}
+	switch fn, _, _ := strings.Cut(key, "|"); {
+	case fn == "pcscf" && a.P != nil:
+		_, _, _ = a.P.EndCall(key, rel, 4*time.Second)
+	case fn == "accounts" && a.A != nil:
+		_, _, _ = a.A.EndCall(key, rel, 4*time.Second)
+	default:
+		return
+	}
+	a.Calls.End(key, 200, rel.Text, rel.By) // if it could not tell anyone
 }
 
 // ErrReadOnly is returned when a change cannot be saved.

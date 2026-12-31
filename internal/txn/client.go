@@ -2,6 +2,7 @@ package txn
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"sync"
@@ -24,14 +25,31 @@ const (
 // ErrTimeout is reported when no final response arrives in time.
 var ErrTimeout = errors.New("txn: no response")
 
+// ErrConnLost is reported when the connection a request went on closed
+// before anything came back, and it could not be sent again. It is an
+// ErrTimeout, as nothing will answer the request: what follows from a next
+// hop that does not answer (another address, a diversion, voicemail)
+// follows at once instead of after the timeout.
+var ErrConnLost = fmt.Errorf("%w: connection lost", ErrTimeout)
+
+// ErrUnsent is reported for a request that was not sent: its caller hung up
+// while a connection for it was being opened, or no new call leaves any more from
+// the address it was to leave from (TakeNoCalls). It says nothing against the
+// next hop.
+var ErrUnsent = fmt.Errorf("%w: not sent", ErrTimeout)
+
 // ClientEvents receives the outcome of a client transaction. Callbacks run
 // on transport goroutines and must not block.
 type ClientEvents struct {
 	// Response receives provisional responses, the first final response and,
 	// for INVITE, every 2xx (including retransmissions, RFC 6026).
 	Response func(ct *ClientTx, resp *sip.Message)
-	// Failure reports a timeout (ErrTimeout) or a transport error.
+	// Failure reports a timeout (ErrTimeout) or a lost connection
+	// (ErrConnLost).
 	Failure func(ct *ClientTx, err error)
+	// Wanted, when set, reports whether the request is still to be sent. It is
+	// asked once a connection it had to wait for is open.
+	Wanted func() bool
 	// NoResponse optionally overrides the layer's initial deadline.
 	NoResponse time.Duration
 	// Ringing bounds an INVITE after a provisional response. A 100 uses
@@ -66,7 +84,14 @@ type ClientTx struct {
 	timerEnd *timerwheel.Timer
 	cancel   bool // CANCEL wanted once a provisional arrives
 	got1xx   bool
+	heardAt  time.Time // when the first provisional response came
+	answered time.Time // when an INVITE got its 2xx
+	rang     bool      // a provisional response other than 100 has come
 	final    int
+	expires  time.Time       // when timerB fires
+	conn     *transport.Conn // the connection the request went on, until a response comes (transmit)
+	resent   bool            // the request went out again on a new connection (connLost)
+	adrift   bool            // it has no connection any more, and is not sent again (linger)
 }
 
 // Send starts a client transaction for req, whose top Via must carry branch.
@@ -83,16 +108,156 @@ func (l *Layer) Send(req *sip.Message, branch string, sock *transport.Listener, 
 	// that comes at once finds everything installed, a send that waits for
 	// a connection to open holds up nobody else, and Timer B bounds the
 	// transaction whatever the send does.
+	if !ct.loop && l.refused(req, sock) {
+		ct.drop()
+		return ct, nil
+	}
+	if !ct.loop && l.IsGone(dst.Addr) {
+		gopool.Default.Go(func() { ct.peerGone(Gone, time.Time{}) })
+		return ct, nil
+	}
 	if ct.loop {
 		_, err = l.TM.Send(sock, req, dst)
 	} else {
-		err = l.TM.SendBytes(sock, raw, dst)
+		err = ct.transmit(raw)
+	}
+	if errors.Is(err, transport.ErrUnwanted) {
+		// Never sent. Its user has been told if it ran out of time, and is
+		// told now if the caller hung up.
+		ct.drop()
+		return ct, nil
 	}
 	if err != nil {
 		ct.abort()
 		return nil, err
 	}
 	return ct, nil
+}
+
+// drop ends a transaction whose request was not sent and is not to be.
+func (ct *ClientTx) drop() {
+	var tell func(*ClientTx, error)
+	ct.lockedDo(func() {
+		if ct.state == ctCalling {
+			ct.state, tell = ctTerminated, ct.ev.Failure
+			ct.stopTimers()
+		}
+	})
+	ct.remove()
+	if tell != nil {
+		tell(ct, ErrUnsent)
+	}
+}
+
+// transmit sends the request. On a stream it follows the connection the
+// request went on until a response comes. A request whose transaction has
+// ended while the connection was being opened, or whose caller has hung up,
+// is not sent: nobody would follow it.
+func (ct *ClientTx) transmit(raw []byte) error {
+	conn, err := ct.l.TM.SendOn(ct.sock, raw, ct.dst, ct.wanted)
+	if err != nil || conn == nil {
+		return err
+	}
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.state != ctCalling {
+		return nil // answered already, or given up
+	}
+	ct.conn = conn
+	lost := func() { ct.connLost(conn) }
+	if !conn.OnClose(ct, lost) {
+		gopool.Default.Go(lost)
+	}
+	return nil
+}
+
+func (ct *ClientTx) wanted() bool {
+	ct.mu.Lock()
+	wanted, ask := ct.state == ctCalling && !ct.cancel, ct.ev.Wanted
+	ct.mu.Unlock()
+	return wanted && (ask == nil || ask())
+}
+
+// unfollow stops following the connection. ct.mu is held.
+func (ct *ClientTx) unfollow() {
+	if ct.conn != nil {
+		ct.conn.Forget(ct)
+		ct.conn = nil
+	}
+}
+
+// lostGrace is how long a request that has lost its connection waits for an
+// answer that comes another way.
+const lostGrace = time.Second
+
+// repeatable reports whether a request may reach a peer twice. A peer that
+// has answered a request over a stream forgets it at once (RFC 3261
+// §17.2.2, Timer J is zero there), and would carry a repeated one out again:
+// a MESSAGE would be delivered twice. An INVITE is remembered until its ACK.
+// Doing the others twice does nothing more, and the setting up of a call
+// waits for PRACK and UPDATE.
+func repeatable(method string) bool {
+	switch method {
+	case sip.MethodInvite, sip.MethodCancel, sip.MethodBye, sip.MethodOptions, sip.MethodRegister, "PRACK", "UPDATE":
+		return true
+	}
+	return false
+}
+
+// connLost runs when the connection the request went on has closed and
+// nothing has come back. A peer may close a connection it has not used for
+// a while just as a request arrives on it: TCP took the request, and
+// nothing will ever answer it. It is sent again, once, on a new connection,
+// if a repeated one does no harm. It is the same request on the same branch,
+// so a peer that did read the first one takes this one for a retransmission
+// (RFC 3261 §17.2.3).
+//
+// A peer that has sent a provisional response has the request. Its final
+// response can come on another connection (RFC 3261 §18.2.2), so the
+// transaction then waits as before.
+func (ct *ClientTx) connLost(conn *transport.Conn) {
+	raw, waiting := ct.lost(conn)
+	if !waiting {
+		return
+	}
+	if raw != nil && ct.transmit(raw) == nil {
+		ct.l.Stats.ConnResent.Add(1)
+		return
+	}
+	ct.linger()
+}
+
+// lost returns what to send again now that conn has closed, nil when the
+// request is not to go out again. waiting is false when the transaction does
+// not wait on conn any more.
+func (ct *ClientTx) lost(conn *transport.Conn) (raw []byte, waiting bool) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.conn != conn || ct.state != ctCalling {
+		return nil, false
+	}
+	ct.conn = nil
+	if ct.resent || ct.cancel || ct.dst.ExactConn || !repeatable(ct.Req.Method) {
+		return nil, true
+	}
+	ct.resent = true
+	return ct.Req.Bytes(), true
+}
+
+// linger waits a moment longer for a request that has no connection any
+// more. The peer may have read it all the same, and answer from another
+// connection or, a handset, with a datagram (answers). After that the
+// transaction fails, rather than when its timer runs out (expire).
+func (ct *ClientTx) linger() {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.state != ctCalling {
+		return
+	}
+	ct.adrift = true
+	if time.Until(ct.expires) > lostGrace {
+		ct.armLocked(lostGrace)
+	}
 }
 
 // start admits and publishes the transaction and arms its timers. It
@@ -106,7 +271,12 @@ func (ct *ClientTx) start() ([]byte, error) {
 	if ct.slot == nil {
 		return nil, ErrCapacity
 	}
-	if _, created := l.cli.getOrPut(ct.key, func() *ClientTx { return ct }); !created {
+	if _, created := l.cli.getOrPut(ct.key, func() *ClientTx {
+		if ct.invite {
+			l.invites.Add(1)
+		}
+		return ct
+	}); !created {
 		ct.slot.release()
 		return nil, ErrDuplicate
 	}
@@ -127,6 +297,7 @@ func (ct *ClientTx) start() ([]byte, error) {
 		tm.NoResponse = ct.ev.NoResponse
 	}
 	ct.timerB = after(tm.NoResponse, ct.timeout)
+	ct.expires = time.Now().Add(tm.NoResponse)
 	return raw, nil
 }
 
@@ -155,14 +326,21 @@ func (ct *ClientTx) lockedDo(f func()) {
 // only from the address the request went to, arriving at the address and
 // port it was sent from: for a handset behind IPsec, the protected port of
 // the same security association (TS 33.203 §7). dgram reports one. A
-// datagram from anywhere else is not believed.
+// datagram from anywhere else is not believed. The listener that the request
+// went out from can ask for more (transport.ListenerConfig.Answers).
 func (ct *ClientTx) answers(resp *sip.Message, via *sip.Via) (ok, dgram bool) {
 	if !sameHost(via.Host, ct.via.Host) || via.PortOrDefault() != ct.via.PortOrDefault() ||
 		!strings.EqualFold(via.Transport, ct.via.Transport) {
 		return false, false
 	}
 	r := resp.Recv
-	if r == nil || r.Loopback || ct.loop || !ct.dst.IsReliable() || transport.Reliable(r.Proto) {
+	if r == nil || r.Loopback || ct.loop {
+		return true, false
+	}
+	if ct.sock != nil && ct.sock.Cfg.Answers != nil && !ct.sock.Cfg.Answers(ct.dst.Addr, resp) {
+		return false, false
+	}
+	if !ct.dst.IsReliable() || transport.Reliable(r.Proto) {
 		return true, false
 	}
 	if r.Src.Addr().Unmap() != ct.dst.Addr.Addr().Unmap() || !arrivedAt(r.Local, ct.sock) {
@@ -244,42 +422,72 @@ func (ct *ClientTx) armLocked(d time.Duration) {
 	ct.timerGen++
 	gen := ct.timerGen
 	ct.timerB = after(d, func() { ct.deadlineExpired(gen) })
+	ct.expires = time.Now().Add(d)
 }
 
 // Once there is a provisional response, CANCEL and allow 64*T1 for the
 // INVITE final. Further provisional responses cannot extend that grace.
 func (ct *ClientTx) deadlineExpired(gen uint64) {
-	cancel, ended, f := ct.expire(gen)
-	if cancel {
+	act := ct.expire(gen)
+	if act.cancel {
 		ct.sendCancel()
 		return
 	}
-	if !ended {
+	if act.over {
+		ct.remove()
+	}
+	if act.err == nil {
 		return
 	}
-	ct.remove()
-	ct.l.Stats.Timeouts.Add(1)
-	if f != nil {
-		f(ct, ErrTimeout)
+	if act.err == ErrConnLost {
+		ct.l.Stats.ConnLost.Add(1)
+	} else {
+		ct.l.Stats.Timeouts.Add(1)
+	}
+	if act.tell != nil {
+		act.tell(ct, act.err)
 	}
 }
 
-// expire applies a deadline: it reports whether to CANCEL, or whether the
-// transaction has ended, with the callback to tell.
-func (ct *ClientTx) expire(gen uint64) (cancel, ended bool, f func(*ClientTx, error)) {
+// expiry is what a deadline asks for once the transaction is unlocked.
+type expiry struct {
+	cancel bool // send a CANCEL
+	over   bool // the transaction has ended
+	err    error
+	tell   func(*ClientTx, error)
+}
+
+// expire applies a deadline.
+func (ct *ClientTx) expire(gen uint64) expiry {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 	if ct.state >= ctCompleted || gen != ct.timerGen {
-		return false, false, nil
+		return expiry{}
 	}
 	if ct.invite && ct.got1xx && !ct.cancel {
 		ct.cancel = true
 		ct.armLocked(64 * ct.l.Timers().T1)
-		return true, false, nil
+		return expiry{cancel: true}
+	}
+	err, tell := ErrTimeout, ct.ev.Failure
+	if ct.adrift && !ct.got1xx {
+		err = ErrConnLost
+		if ct.invite && tell != nil {
+			// The call goes on elsewhere, much sooner than a peer has to
+			// answer. One that took the INVITE and says so only now is told
+			// to stop (onResponse sends the CANCEL), and its final response
+			// gets its ACK.
+			ct.cancel, ct.ev = true, ClientEvents{}
+			ct.armLocked(64 * ct.l.Timers().T1)
+			return expiry{err: err, tell: tell}
+		}
+	}
+	if ct.adrift && tell == nil {
+		err = nil // its user was told when it was given up
 	}
 	ct.state = ctTerminated
 	ct.stopTimers()
-	return false, true, ct.ev.Failure
+	return expiry{over: true, err: err, tell: tell}
 }
 
 // ExtendTimeout replaces the current deadline while a request is pending.
@@ -291,7 +499,9 @@ func (ct *ClientTx) ExtendTimeout(d time.Duration) {
 	}
 }
 
+// stopTimers ends what the transaction was waiting for. ct.mu is held.
 func (ct *ClientTx) stopTimers() {
+	ct.unfollow()
 	for _, t := range []*timerwheel.Timer{ct.timerA, ct.timerB, ct.timerEnd} {
 		if t != nil {
 			t.Stop()
@@ -390,8 +600,12 @@ func (ct *ClientTx) onResponse(resp *sip.Message) (act rxAction) {
 			return act
 		}
 		ct.state = ctProceeding
+		ct.unfollow()
 		first := !ct.got1xx
-		ct.got1xx = true
+		if first {
+			ct.got1xx, ct.heardAt = true, time.Now()
+		}
+		ct.rang = ct.rang || code > 100
 		if ct.invite && ct.timerA != nil {
 			ct.timerA.Stop()
 		}
@@ -411,6 +625,10 @@ func (ct *ClientTx) onResponse(resp *sip.Message) (act rxAction) {
 				d = max(0, d-time.Since(ct.created))
 			}
 			ct.armLocked(d)
+		} else if !ct.invite && first {
+			// The next hop has the request and waits itself: it has what is
+			// left of Timer F, and no other is asked meanwhile.
+			ct.armLocked(max(0, max(64*tm.T1, ct.ev.NoResponse)-time.Since(ct.created)))
 		}
 	case code < 300:
 		switch ct.state {
@@ -418,7 +636,7 @@ func (ct *ClientTx) onResponse(resp *sip.Message) (act rxAction) {
 			ct.final = code
 			ct.stopTimers()
 			if ct.invite {
-				ct.state = ctAccepted
+				ct.state, ct.answered = ctAccepted, time.Now()
 				// A reliable downstream hop may still repeat its answer until
 				// it receives the end-to-end ACK. Retain the translated reply.
 				ct.endIn(tm.wait()) // Timer M on every transport

@@ -51,6 +51,7 @@ type Server struct {
 	hash     string // pbkdf2 hash of the admin password
 	salt     []byte
 	cfgMu    sync.Mutex             // serialises configuration changes
+	applying sync.WaitGroup         // settings that another node shared
 	failures map[string][]time.Time // console sign-in failures by address
 	handler  http.Handler           // the routes (requests forwarded by other nodes run here)
 	routes   []route                // the API routes and the key scopes that may call them
@@ -145,13 +146,22 @@ func (s *Server) Handler() http.Handler {
 	// administrators only (keyAllows).
 	api := func(pattern string, h http.HandlerFunc, scopes ...string) {
 		s.routes = append(s.routes, route{pattern, scopes})
-		mux.Handle(pattern, s.auth(h, scopes))
+		handler := s.auth(h, scopes)
+		if pattern == lookupPattern {
+			handler = lookupGuard(handler)
+		} else if pattern == "GET /api/v1/maintenance" || pattern == "POST /api/v1/maintenance" {
+			handler = maintenanceGuard(handler)
+		}
+		mux.Handle(pattern, handler)
 	}
 	everyKey := []string{scopeRead, scopeAccounts, scopeServices, scopeContent, scopeTrace}
 	api("GET /api/v1/auth/me", s.me, everyKey...)
 	api("GET /api/v1/system", s.system, scopeRead)
 	api("GET /api/v1/overview", s.overview, scopeRead)
 	api("GET /api/v1/checks", s.checks, scopeRead)
+	api(lookupPattern, s.lookupHandler(), scopeRead)
+	api("GET /api/v1/maintenance", s.maintenanceStatus, scopeRead)
+	api("POST /api/v1/maintenance", s.setMaintenance)
 	api("GET /api/v1/config", s.getConfig)
 	api("PUT /api/v1/config", s.putConfig)
 	api("POST /api/v1/config/validate", s.validateConfig)
@@ -173,6 +183,7 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/v1/cdrs", s.cdrs, scopeRead)
 	api("GET /api/v1/trunks", s.trunks, scopeRead)
 	api("POST /api/v1/routing/test", s.routeTest)
+	api("POST /api/v1/routing/preview", s.routePreview)
 	api("GET /api/v1/diameter/peers", s.peers, scopeRead)
 	api("GET /api/v1/transport", s.transport, scopeRead)
 	api("GET /api/v1/media", s.media, scopeRead)
@@ -222,7 +233,9 @@ func (s *Server) Handler() http.Handler {
 	s.handler = mux
 	if cl := s.App.Cluster; cl != nil {
 		cl.HandleRPC("api", s.serveForwarded)
+		cl.HandleRPC(legsRPC, s.legsHandler())
 		cl.Handle(app.NSCfg, s.applyShared)
+		s.App.OnUnlinked(s.applying.Wait)
 	}
 	static := web.FS()
 	files := http.FileServer(http.FS(static))
@@ -693,9 +706,16 @@ func (s *Server) version(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, errors.New("no such version"))
 		return
 	}
-	cur, _ := app.RedactedVersion(s.App.Env.Cfg()).Marshal()
+	live, preview := func() (*config.Config, restorePreview) {
+		s.cfgMu.Lock()
+		defer s.cfgMu.Unlock()
+		cur := s.App.Env.Cfg()
+		return cur, s.previewRestore(id, c, cur)
+	}()
+	cur, _ := app.RedactedVersion(live).Marshal()
 	old, _ := app.RedactedVersion(c).Marshal()
-	writeJSON(w, 200, map[string]any{"id": id, "yaml": string(old), "diff": app.Diff(old, cur)})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"id": id, "yaml": string(old), "diff": app.Diff(old, cur), "preview": preview})
 }
 
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
@@ -707,6 +727,15 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	// Console requests include the state reviewed by the operator. Older
+	// API clients may still use the original endpoint without a precondition.
+	if expected, present := r.URL.Query()["expected"]; present {
+		check := s.previewRestore(id, c, s.App.Env.Cfg())
+		if len(expected) != 1 || !check.Allowed || expected[0] == "" || expected[0] != check.Expected {
+			fail(w, http.StatusConflict, errors.New("configuration or history changed, review the version again"))
+			return
+		}
+	}
 	if err := app.PrepareRestore(c, s.App.Env.Cfg()); err != nil {
 		fail(w, http.StatusConflict, err)
 		return

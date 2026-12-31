@@ -16,6 +16,8 @@ import (
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/events"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
+	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
 )
 
 // fakeInterface stands for the interface of the floating addresses: the
@@ -24,9 +26,13 @@ type fakeInterface struct {
 	mu       sync.Mutex
 	has      bool
 	moves    []string
-	announce error // what announcing returns
-	broken   error // what adding the address returns (not added)
-	unknown  error // what asking whether it has the address returns
+	renewed  []time.Duration  // for how long, each time (not among the moves)
+	announce error            // what announcing returns
+	broken   error            // what adding the address returns (not added)
+	unknown  error            // what asking whether it has the address returns
+	lost     func(netip.Addr) // tells the node that it has lost an address
+
+	noCarrier bool // the cable is out
 }
 
 func (fi *fakeInterface) install(t *testing.T) {
@@ -34,10 +40,13 @@ func (fi *fakeInterface) install(t *testing.T) {
 	saved := floatActions
 	t.Cleanup(func() { floatActions = saved; failover.SetFloating(nil) })
 	move := func(what string, has bool) func(failover.Address) error {
-		return func(failover.Address) error {
+		return func(addr failover.Address) error {
 			fi.mu.Lock()
 			defer fi.mu.Unlock()
 			fi.moves = append(fi.moves, what)
+			if has && addr.Until.IsZero() {
+				t.Errorf("%s: it does not say until when", what)
+			}
 			if what == "give" {
 				fi.has = false
 				return nil
@@ -49,9 +58,27 @@ func (fi *fakeInterface) install(t *testing.T) {
 			return fi.announceErr()
 		}
 	}
+	floatActions.usable = func(failover.Address) bool { fi.mu.Lock(); defer fi.mu.Unlock(); return !fi.noCarrier }
 	floatActions.acquire = move("take", true)
 	floatActions.refresh = move("announce", true)
 	floatActions.release = move("give", false)
+	floatActions.renew = func(addr failover.Address) error {
+		fi.mu.Lock()
+		defer fi.mu.Unlock()
+		fi.renewed = append(fi.renewed, addr.Keep)
+		if addr.Until.IsZero() {
+			t.Error("a renewal does not say until when")
+		}
+		if fi.unknown == nil && !fi.has {
+			return fmt.Errorf("renewing: %w", failover.ErrGone)
+		}
+		return fi.unknown
+	}
+	floatActions.watch = func(stop <-chan struct{}, lost func(netip.Addr)) error {
+		fi.set(func(fi *fakeInterface) { fi.lost = lost })
+		<-stop
+		return nil
+	}
 	floatActions.present = func(failover.Address) (bool, error) {
 		fi.mu.Lock()
 		defer fi.mu.Unlock()
@@ -84,6 +111,9 @@ func floatApp(t *testing.T, cfg *config.Config) *App {
 	log := slog.New(slog.DiscardHandler)
 	a := &App{Log: log, Env: core.NewEnv(cfg, log, nil, events.NewBus(64), nil)}
 	a.float = newFloating(cfg)
+	// Most tests hold their elections by hand. A pause of the test's own on a
+	// busy host must not count as one of the node (floating.overdue).
+	a.float.deadAfter = time.Minute
 	return a
 }
 
@@ -129,7 +159,7 @@ func TestFloatingLeftoverReleased(t *testing.T) {
 }
 
 func member(name string, self bool, held bool, prio int) cluster.Member {
-	return cluster.Member{Name: name, Self: self, State: "alive",
+	return cluster.Member{Name: name, Self: self, State: "alive", Confirmed: time.Now(),
 		Floating: []failover.Claim{{Address: "192.0.2.10", Priority: prio, Held: held}}}
 }
 
@@ -173,6 +203,148 @@ func TestFloatingAnnouncedAgain(t *testing.T) {
 	}
 }
 
+// TestFloatingHolderStillHeard: a standby that has lost the holder does not
+// take its address while another member hears the holder, or while nothing
+// says that it has stopped. It takes it at the first election after that.
+func TestFloatingHolderStillHeard(t *testing.T) {
+	fi := &fakeInterface{}
+	fi.install(t)
+	a := floatApp(t, floatConfig("n2", 100))
+	vip := netip.MustParseAddr("192.0.2.10")
+	elect := func(holder cluster.Member) {
+		a.electAmong("n2", []cluster.Member{member("n2", true, a.float.holds(vip), 100), holder, member("n3", false, false, 50)})
+	}
+	holder := member("n1", false, true, 200)
+	elect(holder)
+	holder.State, holder.HeardBy = "dead", []string{"n3"}
+	elect(holder)
+	holder.HeardBy, holder.Unsure = nil, true
+	elect(holder)
+	if a.float.holds(vip) || fi.list() != "" {
+		t.Fatalf("took the address of a holder that may still be there: %q", fi.list())
+	}
+	holder.Unsure = false
+	elect(holder)
+	if !a.float.holds(vip) || fi.list() != "take" {
+		t.Fatalf("did not take the address of a holder that is gone: %q", fi.list())
+	}
+	// Back, and holding it as well: the one that outranks the other keeps it.
+	holder.State, holder.HeardBy = "dead", []string{"n3"}
+	elect(holder)
+	if a.float.holds(vip) {
+		t.Fatal("kept the address beside a holder that outranks this node")
+	}
+}
+
+// TestFloatingListenerIsWhereTheAddressIs: a node that stands by for an
+// address listens on it, but what it sends there belongs to the holder. Its
+// own function, which knows none of the holder's phones and calls, must not
+// answer in the holder's place: an S-CSCF on a standby node would get 480 or
+// 481 for a phone the holder could have rung.
+func TestFloatingListenerIsWhereTheAddressIs(t *testing.T) {
+	fi := &fakeInterface{}
+	fi.install(t)
+	cfg := floatConfig("n2", 100)
+	cfg.Cluster.Floating[0].Address = "127.0.0.2/8"
+	a := floatApp(t, cfg)
+	a.TM = transport.NewManager(a.Log)
+	defer a.TM.Close()
+	vip := netip.MustParseAddr("127.0.0.2")
+	got := make(chan *sip.Message, 4)
+	at, err := a.TM.Listen(transport.ListenerConfig{Name: "p", Proto: "UDP", Addr: netip.AddrPortFrom(vip, 0)}, func(m *sip.Message) { got <- m })
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, err := a.TM.Listen(transport.ListenerConfig{Name: "s", Proto: "UDP", Addr: netip.MustParseAddrPort("127.0.0.1:0")}, func(*sip.Message) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inMemory := func() bool {
+		t.Helper()
+		m := &sip.Message{Method: "OPTIONS", RequestURI: "sip:x@127.0.0.2", Headers: []sip.Header{{Name: sip.HdrVia, Value: "SIP/2.0/UDP 127.0.0.1;branch=" + sip.NewBranch()},
+			{Name: sip.HdrFrom, Value: "<sip:a@x>;tag=1"}, {Name: sip.HdrTo, Value: "<sip:x@x>"}, {Name: sip.HdrCallID, Value: "c"}, {Name: sip.HdrCSeq, Value: "1 OPTIONS"}}}
+		if _, err := a.TM.Send(from, m, transport.Target{Proto: "UDP", Addr: at.LocalAddr()}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case m := <-got:
+			return m.Recv.Loopback
+		case <-time.After(3 * time.Second):
+			t.Fatal("the request arrived nowhere")
+			return false
+		}
+	}
+	claim := func(name string, self, held bool, prio int) cluster.Member {
+		return cluster.Member{Name: name, Self: self, State: "alive", Confirmed: time.Now(), Floating: []failover.Claim{{Address: vip.String(), Priority: prio, Held: held}}}
+	}
+	elect := func(otherHolds, otherLeft bool) {
+		other := claim("n1", false, otherHolds, 200)
+		if otherLeft {
+			other.State = "left"
+		}
+		a.electAmong("n2", []cluster.Member{claim("n2", true, a.float.holds(vip), 100), other})
+	}
+	a.placeListeners() // as at the start
+	elect(true, false)
+	if inMemory() {
+		t.Error("standing by: this node's own function answered for the holder")
+	}
+	elect(false, true)
+	if !a.float.holds(vip) || !inMemory() {
+		t.Errorf("holding the address (%v): the request took the long way", a.float.holds(vip))
+	}
+	elect(true, false)
+	if a.float.holds(vip) || inMemory() {
+		t.Error("given up again: this node's own function answered for the holder")
+	}
+}
+
+// TestFloatingNeedsMutualMajority: a holder keeps its address only with a
+// majority that it hears and that hears it, heard recently.
+func TestFloatingNeedsMutualMajority(t *testing.T) {
+	vip := netip.MustParseAddr("192.0.2.10")
+	hears := func(names ...string) map[string]cluster.Heard {
+		out := map[string]cluster.Heard{}
+		for _, n := range names {
+			out[n] = cluster.Heard{}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(n2, n3 *cluster.Member)
+		keeps  bool
+	}{
+		{"both hear it", func(_, _ *cluster.Member) {}, true},
+		{"one does not", func(n2, _ *cluster.Member) { n2.Hears = hears("n3") }, true},
+		{"neither does", func(n2, n3 *cluster.Member) { n2.Hears, n3.Hears = hears("n3"), hears("n2") }, false},
+		{"one has gone quiet", func(n2, _ *cluster.Member) { n2.Quiet = true }, true},
+		{"both have gone quiet", func(n2, n3 *cluster.Member) { n2.Quiet, n3.Quiet = true, true }, false},
+		{"one does not hear it, the other is quiet", func(n2, n3 *cluster.Member) { n2.Hears, n3.Quiet = hears("n3"), true }, false},
+		{"nodes of an earlier version", func(n2, n3 *cluster.Member) { n2.Hears, n3.Hears = nil, nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fi := &fakeInterface{}
+			fi.install(t)
+			a := floatApp(t, floatConfig("n1", 200))
+			n2, n3 := member("n2", false, false, 100), member("n3", false, false, 50)
+			n2.Hears, n3.Hears = hears("n1", "n3"), hears("n1", "n2")
+			elect := func() {
+				a.electAmong("n1", []cluster.Member{member("n1", true, a.float.holds(vip), 200), n2, n3})
+			}
+			elect()
+			if !a.float.holds(vip) {
+				t.Fatal("did not take the address with everybody there")
+			}
+			tc.change(&n2, &n3)
+			elect()
+			if a.float.holds(vip) != tc.keeps {
+				t.Fatalf("holds the address: %v, want %v", !tc.keeps, tc.keeps)
+			}
+		})
+	}
+}
+
 // TestFloatingAnnounceFailure: an address added but not announced is held
 // (the interface has it), the failure is reported once and not taken for
 // an announcement, and announcing is tried again at the heartbeat a second
@@ -196,7 +368,7 @@ func TestFloatingAnnounceFailure(t *testing.T) {
 		a.float.mu.Unlock()
 	}
 	elect()
-	if !a.float.holds(vip) || !slices.Contains(a.float.claims(), failover.Claim{Address: "192.0.2.10", Priority: 200, Held: true}) {
+	if !a.float.holds(vip) || !slices.Contains(a.float.claims(), failover.Claim{Address: "192.0.2.10", Priority: 200, Held: true, Since: a.float.since[vip]}) {
 		t.Fatal("an address on the interface but not announced is not held")
 	}
 	a.float.mu.Lock()
@@ -344,4 +516,135 @@ func TestFloatingNotTakenWithdrawn(t *testing.T) {
 	if len(alone.float.claims()) != 1 {
 		t.Fatal("withdrawn with no other node standing by")
 	}
+}
+
+// TestFloatingDeadPort: the cable of the holder's interface is out, and the
+// holder is up otherwise. It gives the address up to the node that stands by,
+// and does not claim it for a while. A node on its own keeps it.
+func TestFloatingDeadPort(t *testing.T) {
+	fi := &fakeInterface{noCarrier: true}
+	fi.install(t)
+	a := floatApp(t, floatConfig("n1", 200))
+	vip := netip.MustParseAddr("192.0.2.10")
+	a.float.held[vip] = true
+	member := func(name string, self bool, prio int) cluster.Member {
+		return cluster.Member{Name: name, Self: self, State: "alive", Confirmed: time.Now(), Floating: []failover.Claim{{Address: vip.String(), Priority: prio}}}
+	}
+	if a.electAmong("n1", []cluster.Member{member("n1", true, 200)}); !a.float.holds(vip) {
+		t.Fatal("given up although nobody else can take it")
+	}
+	if a.electAmong("n1", []cluster.Member{member("n1", true, 200), member("n2", false, 100)}); a.float.holds(vip) || len(a.float.claims()) != 0 {
+		t.Fatalf("still held %v, claims %v", a.float.holds(vip), a.float.claims())
+	}
+	b := floatApp(t, floatConfig("n1", 200))
+	if b.electAmong("n1", []cluster.Member{member("n1", true, 200), member("n2", false, 100)}); b.float.holds(vip) || len(b.float.claims()) != 0 {
+		t.Error("a node with its cable out took the address, or still claims it")
+	}
+}
+
+// TestFloatingWaitingClaim: a better ranked node that cannot take the address
+// now is not waited for once the address has been held. When the whole cluster
+// has just started it is, for a while.
+func TestFloatingWaitingClaim(t *testing.T) {
+	vip := netip.MustParseAddr("192.0.2.10")
+	first := cluster.Member{Name: "n1", State: "alive", Confirmed: time.Now(), Floating: []failover.Claim{{Address: vip.String(), Priority: 200, Preempt: true, Waiting: true}}}
+	self := cluster.Member{Name: "n2", Self: true}
+	for _, tc := range []struct {
+		name string
+		set  func(*floating)
+		want bool
+	}{
+		{"the cluster has just started", func(f *floating) { f.ready = time.Now() }, false},
+		{"it did not get ready in time", func(f *floating) { f.ready = time.Now().Add(-2 * time.Minute) }, true},
+		{"the address was held before", func(f *floating) { f.ready, f.seen[vip] = time.Now(), true }, true},
+		{"this node holds it", func(f *floating) { f.ready, f.held[vip] = time.Now(), true }, true},
+	} {
+		(&fakeInterface{}).install(t)
+		a := floatApp(t, floatConfig("n2", 100))
+		a.float.settle = time.Minute
+		tc.set(a.float)
+		if a.electAmong("n2", []cluster.Member{self, first}); a.float.holds(vip) != tc.want {
+			t.Errorf("%s: held %v, want %v", tc.name, a.float.holds(vip), tc.want)
+		}
+	}
+}
+
+// TestFloatingCutOff: a holder whose connections are all reset at once keeps
+// the address while the others cannot have given it up, lets go after that, and
+// says that it cannot take it back. By such members nobody takes an address.
+func TestFloatingCutOff(t *testing.T) {
+	(&fakeInterface{}).install(t)
+	vip := netip.MustParseAddr("192.0.2.10")
+	hears := map[string]cluster.Heard{"n1": {}}
+	members := func(leased bool) []cluster.Member {
+		return []cluster.Member{{Name: "n1", Self: true}, {Name: "n2", State: "dead", Leased: leased, Hears: hears, Confirmed: time.Now().Add(-40 * time.Second)},
+			{Name: "n3", State: "dead", Leased: leased, Hears: hears, Confirmed: time.Now().Add(-50 * time.Second)}}
+	}
+	a := floatApp(t, floatConfig("n1", 200))
+	a.float.ready = time.Now()
+	if a.electAmong("n1", members(true)); a.float.holds(vip) {
+		t.Error("taken without a majority")
+	}
+	a.float.held[vip] = true
+	if a.electAmong("n1", members(true)); !a.float.holds(vip) {
+		t.Error("let go of although the others are still bound to wait")
+	}
+	// Until the first of them may take it over (dead_after is a minute here).
+	if d := time.Until(a.float.until); d < 19*time.Second || d > 20*time.Second {
+		t.Errorf("the interface is told to keep it for %v more, want 20s", d)
+	}
+	if a.electAmong("n1", members(false)); a.float.holds(vip) {
+		t.Error("kept without a majority")
+	}
+	if c := a.float.claims(); len(c) != 1 || !c[0].Waiting {
+		t.Errorf("claims %+v of a node that is cut off", c)
+	}
+	late := []cluster.Member{{Name: "n1", Self: true}, {Name: "n2", State: "alive", Hears: hears, Late: true, Confirmed: time.Now()},
+		{Name: "n3", State: "alive", Hears: hears, Late: true, Confirmed: time.Now()}}
+	if a.electAmong("n1", late); a.float.holds(vip) {
+		t.Error("taken with word from the others that is not recent")
+	}
+	a.float.held[vip] = true
+	if a.electAmong("n1", late); !a.float.holds(vip) {
+		t.Error("let go of although the others have answered within the lease")
+	}
+	a.float.held[vip] = false
+	back := []cluster.Member{{Name: "n1", Self: true}, {Name: "n2", State: "alive", Hears: hears, Confirmed: time.Now()},
+		{Name: "n3", State: "alive", Hears: hears, Confirmed: time.Now()}}
+	if a.electAmong("n1", back); !a.float.holds(vip) || a.float.claims()[0].Waiting {
+		t.Error("not taken again with the others back")
+	}
+}
+
+// A conflict can clear between scrapes. Both the node that keeps the address
+// and one that yields immediately must remember seeing the competing claim.
+func TestFloatingConflictReported(t *testing.T) {
+	fi := &fakeInterface{}
+	fi.install(t)
+	a := floatApp(t, floatConfig("n1", 200))
+	vip := netip.MustParseAddr("192.0.2.10")
+	elect := func(other cluster.Member, want int) {
+		t.Helper()
+		a.electAmong("n1", []cluster.Member{member("n1", true, a.float.holds(vip), 200), other})
+		if got := promCounter(a, "ims_floating_conflicts_total"); got != float64(want) {
+			t.Fatalf("counted %v conflicts, want %d", got, want)
+		}
+		if got := len(a.Env.Events.Recent(10, "cluster.floating.conflict", vip.String())); got != want {
+			t.Fatalf("received %d events, want %d", got, want)
+		}
+	}
+	standby := member("n2", false, false, 100)
+	rival := member("n2", false, true, 100)
+	dead := member("n2", false, true, 100)
+	dead.State = "dead"
+	elect(standby, 0)
+	elect(dead, 0)
+	elect(rival, 1)
+	elect(rival, 1)
+	elect(standby, 1)
+	elect(member("n2", false, true, 300), 2)
+	if a.float.holds(vip) {
+		t.Fatal("did not yield to the preferred holder")
+	}
+	elect(rival, 2)
 }

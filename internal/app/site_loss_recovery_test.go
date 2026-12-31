@@ -84,6 +84,7 @@ func TestSiteLossNewRegistration(t *testing.T) {
 		_, err := os.Stat(filepath.Join(dir, "ready"))
 		return err == nil && b.Cluster.Alive("ims-a")
 	})
+	time.Sleep(400 * time.Millisecond) // a node that has just come names the others first in its pools
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -195,4 +196,83 @@ func TestSiteLossNewRegistration(t *testing.T) {
 		t.Fatalf("missing records after recovery: %v", want)
 	}
 	t.Logf("primary IMS exit through explicit UE re-registration, fresh call, 32 RTP packets each way and release: %v", time.Since(start))
+}
+
+// TestSiteLossRingingCall kills the core that is setting a call up while the
+// other phone rings. The answer could only go back through that core. The
+// caller must hear that the call failed, and the phone must stop ringing,
+// within moments: both ends used to wait out the ringing time, minutes.
+func TestSiteLossRingingCall(t *testing.T) {
+	hss := &fakeHSS{}
+	hss.start(t)
+	b := clusterNode(t, hss, "core-b", "beta", "core", 24771, nil)
+	edge := clusterNode(t, hss, "access", "alpha", "edge", 25761, b)
+	a := startSiteLossCore(t, hss, b)
+	prefersCoreA(t, edge, b)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	phone := func(imsi string) *ua.UA {
+		t.Helper()
+		tr, err := ua.Listen("127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tr.Close)
+		u, err := ua.New(tr, ua.Config{IMSI: imsi, Domain: testDomain, K: testK, OPc: testOPc, PCSCF: netip.MustParseAddrPort("127.0.0.1:25761")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := u.Register(ctx, 600); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	alice, bob := phone("001010000000001"), phone("001010000000002")
+	bob.SetOnInvite(func(*ua.Dialog, *sip.Message) (int, []byte) { return 200, pcmaSDP(40000) })
+	bob.SetRingDelay(20 * time.Second)
+	type end struct {
+		res *sip.Message
+		at  time.Time
+	}
+	ended := make(chan end, 1)
+	go func() {
+		_, res, _ := alice.InviteBody(ctx, "tel:+447700900102", "application/sdp", pcmaSDP(40002))
+		ended <- end{res, time.Now()}
+	}()
+	eventuallyApp(t, "the phone rings", func() bool {
+		return edge.Calls.LiveCount() == 2 && edge.TL.Stats.ClientCreated.Load() > 0 && ringing(edge)
+	})
+	killed := time.Now()
+	if err := a.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-ended:
+		if e.res == nil || e.res.StatusCode < 400 {
+			t.Fatalf("the caller got %s", statusOf(e.res))
+		}
+		if d := e.at.Sub(killed); d > 5*time.Second {
+			t.Errorf("the caller waited %v", d)
+		}
+		t.Logf("the caller was told %d after %v", e.res.StatusCode, e.at.Sub(killed))
+	case <-time.After(15 * time.Second):
+		t.Fatal("the caller still waits for a call that cannot be answered")
+	}
+	// The phone's leg is over when it has answered the CANCEL.
+	eventuallyApp(t, "both legs over at the edge", func() bool { return edge.Calls.LiveCount() == 0 })
+	for _, r := range edge.Calls.Recent(4, "") {
+		if r.State != "failed" || r.Leg == "term" && r.Code != 487 {
+			t.Errorf("the %s leg: %s %d", r.Leg, r.State, r.Code)
+		}
+	}
+}
+
+// ringing reports whether a call leg at a node has got past its setup.
+func ringing(a *App) bool {
+	for _, c := range a.Calls.Live() {
+		if c.State == "early" || c.State == "ringing" {
+			return true
+		}
+	}
+	return false
 }

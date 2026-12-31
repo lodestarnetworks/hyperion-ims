@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +42,7 @@ type fakeCarrier struct {
 	// response is a 180 with no SDP instead.
 	earlyHeaders []sip.Header
 	ringOnly     bool
+	asks         int // how many times a new call is asked for credentials (407) first
 }
 
 func newCarrier(t *testing.T) *fakeCarrier {
@@ -57,7 +59,17 @@ func newCarrier(t *testing.T) *fakeCarrier {
 			c.invites = append(c.invites, m)
 			answer, early, reject, after := c.answer, c.early, c.reject, c.retryAfter
 			earlyHeaders, ringOnly := c.earlyHeaders, c.ringOnly
+			asks, asked := c.asks, 0
 			c.mu.Unlock()
+			if cred, err := sip.ParseAuth(m.Get(sip.HdrProxyAuthorization)); err == nil {
+				asked, _ = strconv.Atoi(cred.Get("nonce"))
+			}
+			if asked < asks && m.ToTag() == "" {
+				resp := sip.NewResponse(m, 407, "Proxy Authentication Required", "carrier")
+				resp.Set(sip.HdrProxyAuthenticate, `Digest realm="carrier.example", nonce="`+strconv.Itoa(asked+1)+`", algorithm=MD5, qop="auth"`)
+				_ = tr.Send(resp, m.Recv.Src)
+				return
+			}
 			if reject != 0 && m.ToTag() == "" {
 				if after == "" {
 					tr.Respond(m, reject, sip.ReasonPhrase(reject), "")

@@ -2,11 +2,13 @@ package proxy
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/failover"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/transport"
 )
@@ -24,9 +26,134 @@ type Dialog struct {
 	// request towards the callee needs.
 	Caller, Callee DialogSide
 
+	// Shared says that requests of the dialog may also pass through other
+	// nodes, so the numbers noted here may lag behind (byeGap).
+	Shared bool
+
 	mu        sync.Mutex
 	callerTag string
 	claimed   atomic.Bool
+}
+
+// byeGap is how far beyond the highest number known the BYE of a shared
+// dialog is numbered: a party answers one that is not above the last request
+// it had with 500 and goes on with the call (RFC 3261 §12.2.2), and takes any
+// that is. Nothing the other party sends comes after a BYE. Any other request
+// of the network's own keeps to the next number, or that party's own next one
+// would look out of date.
+const byeGap = 1000
+
+// DialogState is a dialog as another node can carry it on: what a Dialog
+// holds, without what belongs to one process.
+type DialogState struct {
+	CallerTag string    `json:"caller_tag"`
+	Caller    SideState `json:"caller"`
+	Callee    SideState `json:"callee"`
+}
+
+// SideState is one side of a DialogState, as DialogSide has it. Local is the
+// URI of the listener that requests to this side leave from, with what Entry
+// says if there is one.
+type SideState struct {
+	From   string   `json:"from"`
+	To     string   `json:"to"`
+	Target string   `json:"target"`
+	Routes []string `json:"routes,omitempty"`
+	CSeq   uint32   `json:"cseq,omitempty"`
+	Local  string   `json:"local,omitempty"`
+}
+
+func (s *DialogSide) state() SideState {
+	st := SideState{From: s.From, To: s.To, Target: s.Target, Routes: slices.Clone(s.Routes), CSeq: s.CSeq}
+	if s.Listener != nil {
+		st.Local = s.Listener.URI("", false)
+	}
+	if s.Entry != "" {
+		st.Local = sip.StripAngle(s.Entry)
+	}
+	return st
+}
+
+// State returns the dialog for another node, or nil when only this process
+// can reach one of its sides.
+func (d *Dialog) State() *DialogState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.Caller.Resolve != nil || d.Callee.Resolve != nil {
+		return nil
+	}
+	return d.stateLocked()
+}
+
+// Export is State for a function that decides itself how a side is reached
+// (DialogSide.Resolve), and does so again where the dialog is restored.
+func (d *Dialog) Export() *DialogState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stateLocked()
+}
+
+func (d *Dialog) stateLocked() *DialogState {
+	return &DialogState{CallerTag: d.callerTag, Caller: d.Caller.state(), Callee: d.Callee.state()}
+}
+
+// RestoreDialog makes a dialog of what another node shared of it. A side
+// whose requests left from a listener this node has as well, on an address
+// that has moved here, keeps to it.
+func (n *Node) RestoreDialog(callID string, st *DialogState) *Dialog {
+	side := func(s SideState) DialogSide {
+		out := DialogSide{From: s.From, To: s.To, Target: s.Target, Routes: s.Routes, CSeq: s.CSeq}
+		if u, err := sip.ParseURI(s.Local); err == nil {
+			out.Listener = n.listenerAt(&u)
+			if u.HasParam("lr") {
+				out.Entry = "<" + s.Local + ">"
+			}
+		}
+		return out
+	}
+	return &Dialog{CallID: callID, Shared: true, callerTag: st.CallerTag, Caller: side(st.Caller), Callee: side(st.Callee)}
+}
+
+// Retarget notes a party's new remote target (RFC 3261 §12.2.1.2), and
+// reports whether it is another one.
+func (d *Dialog) Retarget(callee bool, uri string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	side := &d.Caller
+	if callee {
+		side = &d.Callee
+	}
+	if uri == "" || side.Target == uri {
+		return false
+	}
+	side.Target = uri
+	return true
+}
+
+// SkipRoutes takes entries off the start of both sides' route sets while
+// gone says that nobody answers there any more and another entry follows.
+func (d *Dialog) SkipRoutes(gone func(entry string) bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, side := range []*DialogSide{&d.Caller, &d.Callee} {
+		for len(side.Routes) > 1 && gone(side.Routes[0]) {
+			side.Routes = side.Routes[1:]
+		}
+	}
+}
+
+// ThroughHolder has the requests of this node's own to a side go through the node
+// that holds the address they would leave from, if another does (away). The party
+// knows no other address, and that node knows the dialog by this one's entry.
+func (d *Dialog) ThroughHolder(away func(*transport.Listener) bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, side := range []*DialogSide{&d.Caller, &d.Callee} {
+		if side.Entry != "" && (side.Listener == nil || away(side.Listener)) {
+			side.Routes = append([]string{side.Entry}, side.Routes...)
+			side.Listener, side.Entry = nil, ""
+		}
+	}
 }
 
 // Claim marks the dialog as being ended by us; only the first caller gets
@@ -60,6 +187,9 @@ type DialogSide struct {
 	// Listener is the socket requests to this side leave from (nil: chosen
 	// by protocol and address family).
 	Listener *transport.Listener
+	// Entry is this node's own route entry at that listener, when its address is
+	// one that another node can take over (ThroughHolder).
+	Entry string
 	// Resolve, when set, decides the destination instead of Routes and
 	// Target (the P-CSCF sends to a UE's registered address or protected
 	// port). It is called when the request is sent, so it sees the latest
@@ -102,8 +232,25 @@ func (r *Request) CaptureDialog(b *Branch, resp *sip.Message) *Dialog {
 		for i := len(rr) - mine - 1; i >= 0; i-- {
 			d.Callee.Routes = append(d.Callee.Routes, rr[i])
 		}
+		if b.Req != nil {
+			d.Caller.Entry, d.Callee.Entry = entryAtListener(b.Req, d.Caller.Listener), entryAtListener(b.Req, d.Callee.Listener)
+		}
 	}
 	return d
+}
+
+// entryAtListener is the entry with which this node record-routed a request at one
+// of its listeners, if the listener is at a floating address.
+func entryAtListener(sent *sip.Message, l *transport.Listener) string {
+	if l == nil || !failover.IsFloating(l.Cfg.Addr.Addr()) {
+		return ""
+	}
+	for _, v := range sent.Values(sip.HdrRecordRoute) {
+		if a, err := sip.ParseAddr(v); err == nil && sip.EqualHost(a.URI.Host, l.Host()) && a.URI.PortOrDefault() == l.Port() {
+			return v
+		}
+	}
+	return ""
 }
 
 // usable reports whether a socket can reach dst (same transport and
@@ -177,6 +324,9 @@ func (n *Node) RequestTo(ctx context.Context, d *Dialog, toCaller bool, method, 
 func (n *Node) requestTo(ctx context.Context, d *Dialog, s *DialogSide, method, contentType string, body []byte, extra []sip.Header, wait time.Duration) int {
 	d.mu.Lock()
 	s.CSeq++
+	if method == sip.MethodBye && d.Shared && s.CSeq < 1<<31-byeGap { // RFC 3261 §8.1.1.5
+		s.CSeq += byeGap
+	}
 	m := NewRequest(method, s.Target, s.From, s.To, d.CallID, int(s.CSeq))
 	routes, sock, resolve := s.Routes, s.Listener, s.Resolve
 	d.mu.Unlock()
@@ -232,4 +382,12 @@ func (n *Node) requestTo(ctx context.Context, d *Dialog, s *DialogSide, method, 
 		return 0
 	}
 	return resp.StatusCode
+}
+
+// Sequences returns the highest request numbers sent towards the callee
+// and caller, including provisional requests seen before the 2xx.
+func (d *Dialog) Sequences() (toCallee, toCaller uint32) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.Callee.CSeq, d.Caller.CSeq
 }

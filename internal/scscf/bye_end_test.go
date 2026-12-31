@@ -101,19 +101,21 @@ func TestRefusedByeEndsLegs(t *testing.T) {
 			return m, peer
 		}
 	}
-	// ended waits for a leg to end, up to wait, and gives why.
-	ended := func(key, callID string, wait time.Duration) (string, bool) {
+	// ended waits for a leg to end, up to wait, and gives why. Its record is there a
+	// moment after it has gone.
+	ended := func(key, callID string, wait time.Duration) (why string, gone bool) {
 		for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if _, live := s.Calls.Get(key); !live {
-				for _, c := range s.Calls.Recent(16, callID) {
-					if c.Key == key {
-						return c.Reason + " by " + c.EndedBy, true
-					}
+			if _, live := s.Calls.Get(key); live {
+				continue
+			}
+			gone = true
+			for _, c := range s.Calls.Recent(16, callID) {
+				if c.Key == key {
+					return c.Reason + " by " + c.EndedBy, true
 				}
-				return "", true
 			}
 		}
-		return "", false
+		return "", gone
 	}
 
 	for _, tc := range []struct {

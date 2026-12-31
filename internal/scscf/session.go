@@ -2,14 +2,15 @@ package scscf
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"errors"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/calls"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
@@ -72,6 +73,17 @@ func (t *odiTable) sweep(now time.Time) {
 		}
 	}
 	t.mu.Unlock()
+}
+
+// odiURI is the route entry that brings a request back from an application
+// server. Only this core knows the token. In its own pools it comes last when it
+// has just come back, or is about to stop (cluster.Pool), and another core would
+// take the request for a call that comes in.
+func (s *SCSCF) odiURI(tok string) string {
+	if s.OwnURI != "" {
+		return s.OwnURI + ";lr;odi=" + tok
+	}
+	return s.selfURI("", ";odi="+tok)
 }
 
 func (s *SCSCF) odiState(r *proxy.Request) *iscState {
@@ -182,7 +194,7 @@ func (s *SCSCF) toAS(r *proxy.Request, f *ifc.IFC, st iscState, resume func(st *
 	// The server is one the iFC (or tas.name) names, which may run on this
 	// node at a port of its own or on loopback: the egress guard lets this
 	// request go there (proxy.Target.Vetted).
-	_, err = r.Forward(proxy.Target{Routes: []string{"<" + asURI.String() + ">", "<" + s.selfURI("", ";odi="+tok) + ">"},
+	_, err = r.Forward(proxy.Target{Routes: []string{"<" + asURI.String() + ">", "<" + s.odiURI(tok) + ">"},
 		RecordRoute: true, RRParams: ";" + legAS, NoResponse: timeout, Data: hop, Vetted: true})
 	if err != nil {
 		s.M.ISC.With("unreachable").Inc()
@@ -356,7 +368,7 @@ func (s *SCSCF) accountTerminating(r *proxy.Request, st *iscState, number string
 	}
 	leg := s.trackLeg(r, "term", servedOriginating(r.Out), served)
 	r.Out.Del(sip.HdrPServedUser)
-	t := proxy.Target{Routes: []string{"<" + s.AccountURI(number) + ";lr>"}, RecordRoute: true, RRParams: ";term",
+	t := proxy.Target{Routes: []string{"<" + s.AccountURI(number) + ";lr>"}, RecordRoute: true, RRParams: ";term" + legParam(leg, legIDParam),
 		Modify: func(m *sip.Message) { m.Set(core.HdrAccount, s.SignAccount(number, m.CallID())) }}
 	s.forwardTracked(r, t, leg)
 }
@@ -424,7 +436,7 @@ func (s *SCSCF) assertService(m *sip.Message) {
 // trust domain.
 func stripInternal(m *sip.Message) {
 	for _, h := range []string{sip.HdrPServedUser, sip.HdrPAccessNetworkInfo, sip.HdrPVisitedNetworkID, sip.HdrPChargingFunctionAddresses,
-		sip.HdrPChargingVector, sip.HdrPAssertedService, sip.HdrPPreferredService, sip.HdrPEarlyMedia, sip.HdrSecurityVerify, core.HdrAccount} {
+		sip.HdrPChargingVector, sip.HdrPAssertedService, sip.HdrPPreferredService, sip.HdrPEarlyMedia, sip.HdrSecurityVerify, core.HdrAccount, core.HdrExit} {
 		m.Del(h)
 	}
 }
@@ -547,7 +559,7 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 				if dsts, ok := s.enumHop(r, number, res.URI, &eu); ok {
 					if charged(true, calledParty(number)) {
 						stripInternal(r.Out)
-						tg := proxy.Target{URI: res.URI, RecordRoute: true, RRParams: ";orig"}
+						tg := proxy.Target{URI: res.URI, RecordRoute: true, RRParams: ";orig" + legParam(leg, legIDParam)}
 						pin(&tg, dsts, false)
 						s.forwardTracked(r, tg, leg)
 					}
@@ -591,11 +603,11 @@ func (s *SCSCF) routeOriginating(r *proxy.Request, rec *registrar.Record, served
 		// Another SIP domain: route by DNS (RFC 3263), to the addresses
 		// checked.
 		stripInternal(r.Out)
-		tg := proxy.Target{RecordRoute: true, RRParams: ";orig"}
+		tg := proxy.Target{RecordRoute: true, RRParams: ";orig" + legParam(leg, legIDParam)}
 		pin(&tg, dsts, false)
 		s.forwardTracked(r, tg, leg)
 	default:
-		r.Reply(416, "Unsupported URI Scheme", nil)
+		s.refuseLeg(r, leg, 416, "Unsupported URI Scheme")
 	}
 }
 
@@ -612,7 +624,7 @@ func (s *SCSCF) icscfHop() string {
 func (s *SCSCF) toHome(r *proxy.Request, ruri string, leg string, q *routing.Request) {
 	cfg := s.Cfg()
 	// The I-CSCF configured (proxy.Target.Vetted).
-	t := proxy.Target{URI: ruri, NextHop: s.icscfHop(), RecordRoute: true, RRParams: ";orig", Vetted: true}
+	t := proxy.Target{URI: ruri, NextHop: s.icscfHop(), RecordRoute: true, RRParams: ";orig" + legParam(leg, legIDParam), Vetted: true}
 	if !s.forwardTracked(r, t, leg) {
 		return
 	}
@@ -625,6 +637,7 @@ func (s *SCSCF) toHome(r *proxy.Request, ruri string, leg string, q *routing.Req
 			if d.Action == "none" || d.Action == "onnet" {
 				return false
 			}
+			s.goOn(r, leg)
 			s.applyDecision(r, d, q.From, leg)
 			return true
 		}
@@ -670,11 +683,13 @@ func (s *SCSCF) applyDecision(r *proxy.Request, d routing.Decision, served, leg 
 type TrunkLeg = trunkLeg
 
 type trunkLeg struct {
-	Trunk      string
-	OrigFrom   string // From as the caller sent it
-	TrunkFrom  string // From as the trunk saw it
-	CSeqOffset uint32
-	FromTag    string
+	RequireRelay bool `json:",omitempty"`
+	Record       bool `json:",omitempty"` // the routing rule asks for a recording
+	Trunk        string
+	OrigFrom     string // From as the caller sent it
+	TrunkFrom    string // From as the trunk saw it
+	CSeqOffset   uint32
+	FromTag      string
 }
 
 const maxTrunkAuth = 1
@@ -682,38 +697,94 @@ const maxTrunkAuth = 1
 // toTrunks tries the decision's trunks in order (serial failover).
 func (s *SCSCF) toTrunks(r *proxy.Request, d routing.Decision, served, leg string, start int) {
 	cfg := s.Cfg()
-	rt := s.Routing()
+	required := requiresTrunkRelay(cfg, r, d)
+	if required {
+		// Install the cleanup before the first potentially blocking offer.
+		// Even an exhausted last trunk or a cancelled offer has a live leg.
+		s.watchLeg(r, leg)
+	}
+	s.awaitHolder(r, d, required)
+	s.tryTrunks(r, d, served, leg, start, required, cfg)
+}
+
+func (s *SCSCF) tryTrunks(r *proxy.Request, d routing.Decision, served, leg string, start int, required bool, cfg *config.Config) {
 	if start == 0 && len(d.Trunks) > 1 && retryEligible(r, d, leg) {
 		d.Trunks = s.trunks.preferReady(cfg, d.Trunks, r.Out, time.Now())
 	}
 	for i := start; i < len(d.Trunks); i++ {
 		t := cfg.Trunk(d.Trunks[i])
-		if t == nil || !t.Enabled {
-			continue
-		}
-		st := rt.Trunk(t.ID)
-		if st != nil && !d.Emergency && (t.MaxCalls > 0 && st.Active.Load() >= int64(t.MaxCalls) || !st.Healthy.Load()) {
+		if !s.takesCall(r, d, t, required) {
+			if t != nil && t.Enabled && !d.Emergency && s.exitHop(t) == "" && s.unheard(r, t) && !s.between(r, t) {
+				s.Emit("trunk.unheard", "scscf", t.ID, "Trunk "+t.Name+" is to have the media relay, whose address another core holds; trying the next trunk", nil)
+			}
 			continue
 		}
 		next := i + 1
-		if s.toTrunk(r, t, d, served, leg, func() bool {
+		if s.toTrunk(r, t, d, served, leg, required, func() bool {
 			if next >= len(d.Trunks) {
 				return false
 			}
 			s.Emit("trunk.failover", "scscf", t.ID, "Trunk "+t.Name+" failed; trying the next trunk", nil)
-			s.toTrunks(r, d, served, leg, next)
+			s.tryTrunks(r, d, served, leg, next, required, cfg)
 			return true
-		}) {
+		}) || r.Replied() != 0 && !d.Emergency {
 			return
 		}
 	}
 	if r.Replied() == 0 {
-		r.Reply(503, "Service Unavailable (no trunk available)", nil)
+		s.noTrunk(r, d, leg, 503, "Service Unavailable (no trunk available)")
 	}
 }
 
+// takesCall reports whether one of a decision's trunks takes the call, as far as
+// this core knows.
+func (s *SCSCF) takesCall(r *proxy.Request, d routing.Decision, t *config.Trunk, required bool) bool {
+	if t == nil || !t.Enabled || (required && !t.AnchorMedia) {
+		return false
+	}
+	// Of a trunk whose address another core holds, that core knows how it is
+	// (exitCall).
+	return d.Emergency || s.exitHop(t) != "" || s.trunkOpen(t) && !s.unheard(r, t) && !s.between(r, t)
+}
+
+// forwardTrunk is forwardTracked to one of a decision's trunks. When that one
+// cannot be reached at all, and there is another, the caller is not answered: the
+// call goes on to the other. An emergency call is answered as it has always been.
+func (s *SCSCF) forwardTrunk(r *proxy.Request, target proxy.Target, leg string, d routing.Decision, t *config.Trunk, required bool) bool {
+	cfg := s.Cfg()
+	if d.Emergency || !slices.ContainsFunc(d.Trunks[slices.Index(d.Trunks, t.ID)+1:], func(id string) bool { return s.takesCall(r, d, cfg.Trunk(id), required) }) {
+		return s.forwardTracked(r, target, leg)
+	}
+	if _, err := r.Forward(target); err != nil {
+		if !r.MayFork() {
+			// The caller has given up meanwhile. No other phone is to ring.
+			r.Fail(proxy.ErrCancelled)
+			s.endLeg(r, leg, r.Replied(), "", "network")
+			return false
+		}
+		s.Emit("trunk.failover", "scscf", t.ID, "Trunk "+t.Name+" cannot be reached; trying the next trunk", map[string]any{"error": err.Error()})
+		return false
+	}
+	s.watchLeg(r, leg)
+	return true
+}
+
+// noTrunk refuses a request that no trunk takes, or none can, and ends its leg:
+// credit reserved for the call goes back at once. An emergency call's leg is
+// left as it has always been.
+func (s *SCSCF) noTrunk(r *proxy.Request, d routing.Decision, leg string, code int, reason string) {
+	if d.Emergency {
+		r.Reply(code, reason, nil)
+		return
+	}
+	s.refuseLeg(r, leg, code, reason)
+}
+
 // toTrunk sends the request to one trunk; failover runs when it fails.
-func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, served, leg string, failover func() bool) bool {
+func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, served, leg string, required bool, failover func() bool) bool {
+	if hop := s.exitHop(t); hop != "" && !d.Emergency {
+		return s.toExit(r, t, d, served, leg, hop, required, failover)
+	}
 	nums := s.Routing().Nums
 	dial := nums.Format(d.Number, t.DialFormat)
 	addr := strings.TrimPrefix(strings.TrimPrefix(t.Address, "sip:"), "sips:")
@@ -768,17 +839,21 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 	}
 	// Emergency calls always present the caller's number.
 	privacy := sip.Withheld(r.In) && !d.Emergency
-	tl := &trunkLeg{Trunk: t.ID, OrigFrom: r.In.Get(sip.HdrFrom), FromTag: r.In.FromTag()}
+	tl := &trunkLeg{RequireRelay: required, Record: d.Record, Trunk: t.ID, OrigFrom: r.In.Get(sip.HdrFrom), FromTag: r.In.FromTag()}
+	if required && !validRelayBody(r.Out) {
+		s.rejectRelay(r, "offer", sdp.ErrSDP)
+		return true
+	}
 	body := r.Out.SDP()
 	if len(t.Codecs) > 0 && len(body) > 0 && !t.Transcode {
-		filtered, err := filterCodecs(body, t.Codecs)
+		filtered, err := filterCodecs(body, t.Codecs, !d.Emergency)
 		if core.TooLarge(err) {
 			// Every trunk would refuse it the same way.
-			r.Reply(488, core.TooLargeReason, nil)
+			s.noTrunk(r, d, leg, 488, core.TooLargeReason)
 			return true
 		}
 		if err != nil {
-			r.Reply(488, "Not Acceptable Here (no codec allowed on "+t.Name+")", nil)
+			s.noTrunk(r, d, leg, 488, "Not Acceptable Here (no codec allowed on "+t.Name+")")
 			return true
 		}
 		body = filtered
@@ -788,13 +863,24 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 	// keeps the leg's anchoring.
 	var ml *core.MediaLeg
 	lateOffer := len(body) == 0
+	if !t.AnchorMedia && r.In.Method == sip.MethodInvite && !d.Emergency {
+		s.ReleaseMedia(leg) // an earlier trunk's (toExit)
+	}
 	if t.AnchorMedia && r.In.Method == sip.MethodInvite {
 		if ml = s.MediaLegOf(leg); ml == nil {
-			o := core.MediaOptions{CallerIface: "core", CalleeIface: "external", EarlyRingback: t.EarlyRingback, Record: d.Record}
+			o := core.MediaOptions{RequireRelay: required, CallerIface: "core", CalleeIface: "external", EarlyRingback: t.EarlyRingback, Record: d.Record}
 			if t.Transcode {
 				o.Transcode, o.CalleeCodecs = true, t.Codecs
 			}
 			ml = s.AnchorLeg(s.Cfg().SCSCF.Media, leg, r.In.CallID(), r.In.FromTag(), o)
+			s.onPartEnd(r, leg, func(c *calls.Call) {
+				s.ReleaseMedia(leg)
+				s.Calls.Update(leg, func(x *calls.Call) { x.Media = c.Media }) // for the record of a call that fails
+			})
+		}
+		if required && ml == nil {
+			s.rejectRelay(r, "offer", nil)
+			return true
 		}
 		if ml != nil {
 			if !lateOffer {
@@ -802,6 +888,10 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 				ctx, cancel := context.WithTimeout(r.Ctx, 2*time.Second)
 				out, err := ml.Pass(ctx, core.SDPOffer, true, r.In.FromTag(), body)
 				cancel()
+				if required && err != nil {
+					s.rejectRelay(r, "offer", err)
+					return true
+				}
 				if errors.Is(err, media.ErrNoCodec) {
 					s.refuseLeg(r, leg, 488, "Not Acceptable Here (no codec "+t.Name+" accepts, even transcoded)")
 					return true
@@ -868,7 +958,11 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 		}
 	}
 	target := s.trunkCall(t, ruri)
+	target.RRParams += legParam(leg, legIDParam)
 	target.Modify, target.Data = build, tl
+	if legName(leg) == legExit {
+		s.markExit(&target, t)
+	}
 	st := s.Routing().Trunk(t.ID)
 	if ov := s.Node.E.Overload.Load(); ov != nil && ov.Holding(r, target) {
 		// This carrier asked for fewer requests (RFC 7339) and this call
@@ -877,27 +971,41 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 		s.Emit("trunk.overload", "scscf", t.ID, "Trunk "+t.Name+" asked for fewer calls; trying the next trunk", nil)
 		return false
 	}
-	if !s.forwardTracked(r, target, leg) {
-		return false
-	}
 	// A failed branch must give back its call slot as soon as the
 	// request moves on. The successful branch can outlive it by hours.
 	// A concurrent CANCEL or BYE may already have released the leg.
 	var releaseSlot func()
+	if st != nil && r.In.Method == sip.MethodInvite {
+		limit := t.MaxCalls
+		if d.Emergency {
+			limit = 0
+		}
+		if releaseSlot = s.takeSlot(leg, st, limit); releaseSlot == nil {
+			return false // another call has just taken the last one
+		}
+		s.onPartEnd(r, leg, func(*calls.Call) { releaseSlot() })
+	}
+	if !s.forwardTrunk(r, target, leg, d, t, required) {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
+		return false
+	}
 	if st != nil {
 		st.Total.Add(1)
-		if r.In.Method == sip.MethodInvite {
-			st.Active.Add(1)
-			releaseSlot = sync.OnceFunc(func() { st.Active.Add(-1) })
-			if !s.Calls.OnCleanup(leg, func(*calls.Call) { releaseSlot() }) {
-				releaseSlot()
-			}
-		}
 	}
 	s.Calls.Update(leg, func(c *calls.Call) {
 		c.Trunk = t.ID
 		c.Data["trunk"] = tl
 	})
+	// Retain a bounded number of ACKs for distinct answers on a forked
+	// trunk. A cached answer is never negotiated or charged twice.
+	releaseUnusable := func(b *proxy.Branch, resp *sip.Message) {
+		r.ReleaseUnforwarded(b, resp, lateOffer, s.EarlyCalleeSequence(leg), s.Cfg().SCSCF.MaxContacts, func() {
+			s.M.RelayRejected.With("answer", "fork_limit").Inc()
+		})
+	}
+	var earlyRelayTag string
 	heard := false // the carrier has described media to hear before the answer
 	prevReply := r.OnReply
 	r.OnReply = func(b *proxy.Branch, resp *sip.Message) bool {
@@ -909,27 +1017,35 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 		}
 		// Match the actual carrier branch, never the proxy's best failure
 		// (which may have been returned by an earlier trunk).
-		if resp.StatusCode == 503 && !b.Local && retryEligible(r, d, leg) {
-			if delay := trunkRetryAfter(resp); delay > 0 && s.trunks.deferTrunk(t, time.Now().Add(delay)) {
-				s.Emit("trunk.retry_after", "scscf", t.ID, "Trunk "+t.Name+" requested a pause; preferring alternate trunks", map[string]any{"seconds": int(delay / time.Second)})
+		if !b.Local && retryEligible(r, d, leg) {
+			s.noteTrunkPause(t, resp)
+		}
+		// An additional answer may already be queued when the first
+		// one fails, before the late-response handler is installed.
+		if required && resp.StatusCode/100 == 2 && r.Replied() >= 300 {
+			releaseUnusable(b, resp)
+			return false
+		}
+		if required {
+			switch {
+			case resp.StatusCode >= 300:
+				if core.HasSDP(resp) || !validRelayBody(resp) {
+					resp.SetBody("", nil)
+				}
+			case !validRelayBody(resp) || (resp.StatusCode >= 200 && !core.HasSDP(resp) && (earlyRelayTag == "" || earlyRelayTag != resp.ToTag())):
+				if resp.StatusCode < 200 {
+					s.M.RelayRejected.With("provisional", "sdp").Inc()
+				} else {
+					releaseUnusable(b, resp)
+					s.rejectRelay(r, "answer", sdp.ErrSDP)
+				}
+				return false
 			}
 		}
-		if c := resp.StatusCode; c > 100 && c < 200 && r.In.Method == sip.MethodInvite {
-			carrierEarlyMedia(r.In, t, resp, &heard)
-		}
-		if resp.StatusCode/100 == 2 && r.In.Method == sip.MethodInvite {
-			s.KeepDialog(leg, r, b, resp, nil) // the trunk's view, before the caller's is restored
-			if ml != nil {
-				ml.Answered()
-			}
-		}
-		// Restore the caller's own From in responses, undo the auth CSeq
-		// bump, and anchor the answer's media.
-		resp.Set(sip.HdrFrom, tl.OrigFrom)
-		if tl.CSeqOffset > 0 {
-			if num, meth, ok := resp.CSeq(); ok {
-				resp.Set(sip.HdrCSeq, strconv.FormatUint(uint64(num-tl.CSeqOffset), 10)+" "+meth)
-			}
+		if resp.StatusCode/100 == 2 && s.unwanted(r, leg, resp.ToTag()) {
+			releaseUnusable(b, resp)
+			r.Reply(487, "", nil)
+			return false
 		}
 		if ml != nil && core.HasSDP(resp) && resp.StatusCode < 300 {
 			kind := core.SDPAnswer
@@ -938,12 +1054,44 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 			}
 			// From the carrier's side (carrierSignal).
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			b, err := ml.PassFrom(ctx, core.KindOf(kind, resp), false, resp.ToTag(), resp.SDP(), s.SignalOf(resp))
+			err := ml.PassResponse(ctx, core.KindOf(kind, resp), resp, s.SignalOf(resp))
+			cancel()
 			if err != nil {
+				if required {
+					if resp.StatusCode < 200 {
+						s.M.RelayRejected.With("provisional", relayFailure(err)).Inc()
+						return false
+					}
+					// Only the downstream dialog was accepted. Never expose
+					// its original SDP or begin charging an upstream answer.
+					releaseUnusable(b, resp)
+					s.rejectRelay(r, "answer", err)
+					return false
+				}
 				ml.Unanchored(err)
 			}
-			resp.SetSDP(b)
-			cancel()
+			if required && resp.StatusCode < 200 {
+				earlyRelayTag = resp.ToTag()
+			}
+		}
+		if c := resp.StatusCode; c > 100 && c < 200 && r.In.Method == sip.MethodInvite {
+			carrierEarlyMedia(r.In, t, resp, &heard)
+		}
+		if resp.StatusCode/100 == 2 && r.In.Method == sip.MethodInvite {
+			s.keepDialog(leg, r, b, resp) // the trunk's view, before the caller's is restored
+			if !d.Emergency && !b.Local {
+				s.rememberTrunkAck(leg, r.In, b.Req, resp, tl, t)
+			}
+			if ml != nil {
+				ml.Answered()
+			}
+		}
+		// Restore the caller's own From and undo the auth CSeq bump.
+		resp.Set(sip.HdrFrom, tl.OrigFrom)
+		if tl.CSeqOffset > 0 {
+			if num, meth, ok := resp.CSeq(); ok {
+				resp.Set(sip.HdrCSeq, strconv.FormatUint(uint64(num-tl.CSeqOffset), 10)+" "+meth)
+			}
 		}
 		if prevReply != nil {
 			return prevReply(b, resp)
@@ -952,25 +1100,72 @@ func (s *SCSCF) toTrunk(r *proxy.Request, t *config.Trunk, d routing.Decision, s
 	}
 	r.OnFailure = func(best *sip.Message) bool {
 		code := best.StatusCode
+		var unsent error // why the credentials did not go out
 		if (code == 401 || code == 407) && t.Username != "" && authTries < maxTrunkAuth {
 			authTries++
 			lastChallenge = best
-			if _, err := r.Forward(target); err == nil {
+			_, err := r.Forward(target)
+			if !d.Emergency {
+				unsent = err
+				for _, b := range r.Branches() {
+					if b.Data == tl && b.Final != nil {
+						b.Retried = true
+					}
+				}
+			}
+			if err == nil {
 				return true
 			}
 		}
 		if releaseSlot != nil {
 			releaseSlot()
 		}
-		if st != nil && (code == 408 || code >= 500) {
+		if !d.Emergency && unsent == nil && s.missed(r, t) {
+			if legName(leg) == legExit {
+				// The core that has handed the call over finds the next one.
+				s.refuseLeg(r, leg, 503, notHere)
+				return true
+			}
+			return s.placeAgain(r, t, d, served, leg, required, failover)
+		}
+		if st != nil && (code == 408 || code >= 500 || unsent != nil) {
 			st.Failed.Add(1)
 		}
-		if code == 408 || code == 503 || code == 500 || code == 502 || code == 504 || code == 480 {
+		if unsent != nil {
+			// The caller cannot answer the carrier's challenge. This is a trunk
+			// that cannot be reached (forwardTrunk).
+			if !failover() {
+				r.Fail(unsent)
+			}
+			return true
+		}
+		if trunkFailed(code) {
 			return failover()
 		}
 		return false
 	}
 	return true
+}
+
+// takeSlot has a call count against its trunk's limit (0: none) until its leg
+// ends, or until release is called. It returns nil when the trunk is full. The
+// check and the count are one step: calls that come at the same moment cannot
+// all have the last slot.
+func (s *SCSCF) takeSlot(leg string, st *routing.TrunkState, limit int) (release func()) {
+	for {
+		n := st.Active.Load()
+		if limit > 0 && n >= int64(limit) {
+			return nil
+		}
+		if st.Active.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	release = sync.OnceFunc(func() { st.Active.Add(-1) })
+	if !s.Calls.OnCleanup(leg, func(*calls.Call) { release() }) {
+		release()
+	}
+	return release
 }
 
 // carrierEarlyMedia settles, for a provisional response from a carrier,
@@ -1043,12 +1238,14 @@ func (s *SCSCF) trunkHop(t *proxy.Target, tr *config.Trunk) {
 // errNoCodecAllowed: none of an offer's audio codecs is on the trunk's list.
 var errNoCodecAllowed = errors.New("no audio codec the trunk allows")
 
-// filterCodecs keeps only the allowed audio codecs (plus DTMF and CN). A
+// filterCodecs keeps only the allowed audio codecs (plus DTMF and CN). With
+// speech set, an offer of which nothing but those two is left counts as one
+// that has no allowed codec: a carrier could not carry a voice on it. A
 // description beyond the SDP parser's limits is refused (sdp.ErrLimit) rather
 // than sent on unfiltered with codecs the trunk does not allow. One the
 // parser cannot read for another reason still goes on as it was written, as
 // it always has.
-func filterCodecs(body []byte, allowed []string) ([]byte, error) {
+func filterCodecs(body []byte, allowed []string, speech bool) ([]byte, error) {
 	sess, err := sdp.Parse(body)
 	if errors.Is(err, sdp.ErrLimit) {
 		return nil, err
@@ -1061,7 +1258,7 @@ func filterCodecs(body []byte, allowed []string) ([]byte, error) {
 		if m.Type != "audio" || m.Port == 0 {
 			continue
 		}
-		if m.KeepOnly(allowed, true) > 0 {
+		if m.KeepOnly(allowed, true) > 0 && (!speech || slices.ContainsFunc(m.Codecs(), spoken)) {
 			anyAudio = true
 		} else {
 			m.Port = 0
@@ -1072,6 +1269,10 @@ func filterCodecs(body []byte, allowed []string) ([]byte, error) {
 	}
 	return sess.Bytes(), nil
 }
+
+// spoken reports whether a codec carries speech, not only DTMF or comfort
+// noise.
+func spoken(c sdp.Codec) bool { return c.Name != "TELEPHONE-EVENT" && c.Name != "CN" }
 
 // applyHeaders runs add/set/remove operations. In values, {caller} is the
 // caller's number and {number} the dialled one (E.164 without '+'), for
@@ -1182,7 +1383,7 @@ func (s *SCSCF) terminating(r *proxy.Request, st *iscState) {
 	if !ok {
 		// Not registered here: fetch the profile for unregistered services
 		// (SAR UNREGISTERED_USER) so iFCs such as voicemail still apply.
-		rec = s.unregisteredProfile(r, served)
+		rec = s.lookupProfile(r, served, st == nil && r.In.Method == sip.MethodInvite && !r.In.EmergencyRoute && s.Node.E.FromCore(r.In))
 		if rec == nil {
 			if r.In.Method == sip.MethodInvite {
 				s.M.Sessions.With("scscf", "term", "unknown").Inc()
@@ -1192,7 +1393,7 @@ func (s *SCSCF) terminating(r *proxy.Request, st *iscState) {
 					return
 				}
 				// No outgoing branch will install watchLeg for this local 480.
-				s.Calls.End(leg, 480, "Subscriber profile unavailable", "network")
+				s.endLeg(r, leg, 480, "Subscriber profile unavailable", "network")
 			}
 			r.Reply(480, "Temporarily Unavailable", nil)
 			return
@@ -1226,15 +1427,31 @@ func (s *SCSCF) terminating(r *proxy.Request, st *iscState) {
 
 // unregisteredProfile asks the HSS for an unregistered user's profile.
 func (s *SCSCF) unregisteredProfile(r *proxy.Request, impu string) *registrar.Record {
+	return s.lookupProfile(r, impu, false)
+}
+
+func (s *SCSCF) lookupProfile(r *proxy.Request, impu string, terminatingInvite bool) *registrar.Record {
 	ctx, cancel := s.Ctx(r.Ctx)
 	defer cancel()
 	start := time.Now()
-	saa, err := s.Cx.SAR(ctx, "", impu, s.serverName(), 3, false, false) // UNREGISTERED_USER
+	saa, err := s.profileAssignment(ctx, impu, terminatingInvite)
 	if err != nil {
 		s.DiameterDone("Cx", "SAR", start, "error")
+	} else {
+		s.DiameterDone("Cx", "SAR", start, saa.Result.String())
+	}
+	if terminatingInvite && s.Cfg().SCSCF.ServingRestoration {
+		// A fresh local REGISTER may have won while the HSS was answering.
+		if rec, ok := s.Reg.Get(impu); ok && rec.State == "registered" {
+			return rec
+		}
+	}
+	if err != nil {
 		return nil
 	}
-	s.DiameterDone("Cx", "SAR", start, saa.Result.String())
+	if saa.Serving != nil {
+		return s.restoreServing(impu, saa)
+	}
 	if !saa.Result.Success() || len(saa.UserData) == 0 {
 		return nil
 	}
@@ -1252,6 +1469,9 @@ func (s *SCSCF) deliver(r *proxy.Request, served string) {
 		lookup = s.Reg.InviteContacts
 	}
 	contacts, rec, ok := lookup(served)
+	if ok {
+		contacts = s.liveServingContacts(rec, served, contacts)
+	}
 	caller := servedOriginating(r.Out)
 	leg := s.trackLeg(r, "term", caller, served)
 	if !ok || len(contacts) == 0 {
@@ -1263,7 +1483,7 @@ func (s *SCSCF) deliver(r *proxy.Request, served string) {
 			return
 		}
 		r.Reply(480, "Temporarily Unavailable", nil)
-		s.Calls.End(leg, 480, "Not registered", "network")
+		s.endLeg(r, leg, 480, "Not registered", "network")
 		return
 	}
 	// A GRUU addresses one instance of the user's devices (RFC 5627).
@@ -1278,7 +1498,7 @@ func (s *SCSCF) deliver(r *proxy.Request, served string) {
 			}
 			if len(only) == 0 {
 				r.Reply(480, "Temporarily Unavailable (that device is not registered)", nil)
-				s.Calls.End(leg, 480, "GRUU instance not registered", "network")
+				s.endLeg(r, leg, 480, "GRUU instance not registered", "network")
 				return
 			}
 			contacts = only
@@ -1289,7 +1509,7 @@ func (s *SCSCF) deliver(r *proxy.Request, served string) {
 	if only := preferred(r.Out, contacts); len(only) < len(contacts) {
 		if len(only) == 0 {
 			r.Reply(480, "Temporarily Unavailable (no device accepts this request)", nil)
-			s.Calls.End(leg, 480, "No contact matches the caller preferences", "network")
+			s.endLeg(r, leg, 480, "No contact matches the caller preferences", "network")
 			return
 		}
 		contacts = only
@@ -1299,12 +1519,13 @@ func (s *SCSCF) deliver(r *proxy.Request, served string) {
 	plan, valid := planContacts(r.Out, contacts)
 	if !valid {
 		r.Reply(400, "Invalid Max-Breadth", nil)
-		s.Calls.End(leg, 400, "Invalid Max-Breadth", "network")
+		s.endLeg(r, leg, 400, "Invalid Max-Breadth", "network")
 		return
 	}
+	plan.entry = ";term" + legParam(leg, legIDParam)
 	if code := plan.start(r); code != 0 {
 		r.Reply(code, "", nil)
-		s.Calls.End(leg, code, sip.ReasonPhrase(code), "network")
+		s.endLeg(r, leg, code, sip.ReasonPhrase(code), "network")
 		return
 	}
 	s.watchLeg(r, leg)
@@ -1434,6 +1655,14 @@ func (s *SCSCF) toVoicemail(r *proxy.Request, leg string) {
 	var err error
 	switch {
 	case ok:
+		if tr := cfg.Trunk(cfg.Routing.Voicemail.Trunk); tr != nil {
+			// Through a trunk whose address another core holds (exit.go).
+			if hop := s.exitHop(tr); hop != "" {
+				t = s.exitTarget(r, hop, ";vm", exitOrder{Trunk: tr.ID, Voicemail: true})
+				t.CanSend = r.MayFork
+			}
+		}
+		t.RRParams += legParam(leg, legIDParam)
 		_, err = r.Forward(t)
 	case r.Cancelled():
 		err = proxy.ErrCancelled
@@ -1446,11 +1675,11 @@ func (s *SCSCF) toVoicemail(r *proxy.Request, leg string) {
 	if err != nil {
 		if errors.Is(err, proxy.ErrCancelled) {
 			r.Reply(487, "", nil)
-			s.Calls.End(leg, 487, sip.ReasonPhrase(487), "network")
+			s.endLeg(r, leg, 487, sip.ReasonPhrase(487), "network")
 			return
 		}
 		r.Reply(480, "Temporarily Unavailable", nil)
-		s.Calls.End(leg, 480, "Voicemail unreachable", "network")
+		s.endLeg(r, leg, 480, "Voicemail unreachable", "network")
 		return
 	}
 	s.Emit("call.voicemail", "scscf", orig, "Call diverted to voicemail", nil)
@@ -1674,7 +1903,7 @@ func (s *SCSCF) fromTrunk(r *proxy.Request, t *config.Trunk) {
 	s.Emit("call.inbound", "scscf", target, "Call from trunk "+t.Name, map[string]any{"caller": sip.UKNumber(caller), "trunk": t.ID})
 	if t.AnchorMedia && r.In.Method == sip.MethodInvite {
 		leg := s.trackLeg(r, "inbound", caller, target)
-		if !s.startInboundMedia(r, t, leg) {
+		if !s.startInboundMedia(r, t, leg, s.EmergencyCallback(did)) {
 			return
 		}
 		defer s.watchInboundMedia(r, leg)
@@ -1690,22 +1919,37 @@ func (s *SCSCF) fromTrunk(r *proxy.Request, t *config.Trunk) {
 		r.ForwardOrFail(hop)
 		return
 	}
-	hop.RRParams = ";trunk=" + t.ID
-	s.forwardTracked(r, hop, s.trackLeg(r, "inbound", caller, target))
+	leg := s.trackLeg(r, "inbound", caller, target)
+	hop.RRParams = ";trunk=" + t.ID + legParam(leg, legIDParam)
+	s.forwardTracked(r, hop, leg)
 }
 
 // ---------------------------------------------------------------- tracking
 
-// trackLeg starts call tracking for INVITEs and returns the leg key.
+// trackLeg starts call tracking for INVITEs and returns the leg key (legs.go). An
+// emergency call has the first leg of its kind, as it has always had.
 func (s *SCSCF) trackLeg(r *proxy.Request, leg, caller, callee string) string {
 	key := calls.Key("scscf", r.In.CallID(), leg)
 	if r.In.Method != sip.MethodInvite {
 		return key
 	}
-	s.Calls.Start(&calls.Call{Key: key, CallID: r.In.CallID(), Function: "scscf", Leg: leg, Caller: caller, Callee: callee,
-		FromTag: r.In.FromTag(), ICID: icidOf(r.In)})
-	s.watchPeers(r, key)
-	return key
+	uses, _ := r.Data.([]*legUse)
+	for _, u := range uses {
+		if legName(u.key) == leg {
+			return u.key
+		}
+	}
+	call := calls.Call{Key: key, CallID: r.In.CallID(), Function: "scscf", Leg: leg, Caller: caller, Callee: callee,
+		FromTag: r.In.FromTag(), ICID: icidOf(r.In)}
+	var u *legUse
+	if r.Out.EmergencyRoute {
+		u = &legUse{key: key, owner: s.Calls.Start(&call)}
+	} else {
+		u = s.useLeg(r, key, call)
+	}
+	r.Data = append(uses, u)
+	s.watchPeers(r, u.key)
+	return u.key
 }
 
 // asBranch marks the branches of a request sent to an application server
@@ -1750,8 +1994,8 @@ func (s *SCSCF) watchAS(r *proxy.Request, hop *asBranch) {
 				FromTag: r.In.FromTag(), ICID: icidOf(r.In)})
 			s.notePeer(key, peerCaller, true, beyond, contactOf(r.In))
 			s.notePeer(key, peerCallee+tag, true, false, contactOf(resp))
+			s.keepDialog(key, r, b, resp)
 			s.Calls.Answer(key, tag)
-			s.KeepDialog(key, r, b, resp, nil)
 		}
 		return prev == nil || prev(b, resp)
 	}
@@ -1760,9 +2004,7 @@ func (s *SCSCF) watchAS(r *proxy.Request, hop *asBranch) {
 // forwardTracked forwards and wires call tracking into the request.
 func (s *SCSCF) forwardTracked(r *proxy.Request, t proxy.Target, leg string) bool {
 	if !r.ForwardOrFail(t) {
-		if r.In.Method == sip.MethodInvite {
-			s.Calls.End(leg, r.Replied(), "", "network")
-		}
+		s.endLeg(r, leg, r.Replied(), "", "network")
 		return false
 	}
 	s.watchLeg(r, leg)
@@ -1779,9 +2021,8 @@ func (s *SCSCF) watchLeg(r *proxy.Request, leg string) {
 		case resp.StatusCode >= 180 && resp.StatusCode < 200:
 			s.Calls.Early(leg)
 		case resp.StatusCode/100 == 2:
-			s.Calls.Answer(leg, resp.ToTag())
-			s.KeepDialog(leg, r, b, resp, nil)
-			s.chargeAnswered(leg)
+			s.keepDialog(leg, r, b, resp)
+			s.answerLeg(r, leg, resp)
 		}
 		if prev != nil {
 			return prev(b, resp)
@@ -1794,12 +2035,13 @@ func (s *SCSCF) watchLeg(r *proxy.Request, leg string) {
 			code = final.StatusCode
 		}
 		s.M.SetupTime.Observe(time.Since(r.Start), "scscf")
+		defer s.setUp(r)
 		if code/100 != 2 {
 			reason := ""
 			if final != nil {
 				reason = final.Reason
 			}
-			s.Calls.End(leg, code, reason, "network")
+			s.endLeg(r, leg, code, reason, "network")
 			s.M.Sessions.With("scscf", legName(leg), strconv.Itoa(code)).Inc()
 			return
 		}
@@ -1807,12 +2049,8 @@ func (s *SCSCF) watchLeg(r *proxy.Request, leg string) {
 	}
 }
 
-func legName(key string) string {
-	if i := strings.LastIndexByte(key, '|'); i >= 0 {
-		return key[i+1:]
-	}
-	return key
-}
+// legName is the kind of leg that a key is of.
+func legName(key string) string { return legKind(key[strings.LastIndexByte(key, '|')+1:]) }
 
 func splitHost(hp string) (string, int, error) {
 	u, err := sip.ParseURI("sip:" + hp)

@@ -31,8 +31,32 @@ func syncDirectory(dir string) error {
 	return d.Sync()
 }
 
+// An open intent identifies one authorisation whose outcome or final
+// duration may be unknown. It cannot be sent to a completion worker.
+func (q *ratingQueue) openMarker(id string) string {
+	key := "v1." + id + ".grant"
+	sum := sha256.Sum256([]byte(key + "\x00" + strings.Join(q.command, "\x00")))
+	return fmt.Sprintf("%s.%x.open", key, sum)
+}
+
 func (q *ratingQueue) publish(j *settlement) error {
-	f, err := os.OpenFile(filepath.Join(q.dir, j.marker()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if q.state.TrackGrants {
+		// One writer owns the private spool. Rename within this directory
+		// so a crash leaves the old intent or the known final duration.
+		from, to := filepath.Join(q.dir, q.openMarker(j.id)), filepath.Join(q.dir, j.marker())
+		if _, err := os.Lstat(to); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("completion target already present or inaccessible")
+		}
+		if err := os.Rename(from, to); err != nil {
+			return err
+		}
+		return syncDirectory(q.dir)
+	}
+	return q.writeMarker(j.marker())
+}
+
+func (q *ratingQueue) writeMarker(name string) error {
+	f, err := os.OpenFile(filepath.Join(q.dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -47,7 +71,11 @@ func (q *ratingQueue) publish(j *settlement) error {
 }
 
 func (q *ratingQueue) acknowledge(j *settlement) error {
-	if err := os.Remove(filepath.Join(q.dir, j.marker())); err != nil {
+	return q.removeMarker(j.marker())
+}
+
+func (q *ratingQueue) removeMarker(name string) error {
+	if err := os.Remove(filepath.Join(q.dir, name)); err != nil {
 		return err
 	}
 	return syncDirectory(q.dir)
@@ -81,7 +109,9 @@ func (q *ratingQueue) recover() error {
 	defer d.Close()
 	// Validate the complete set before attempting any deliveries, including
 	// detection of conflicting durations for one reservation.
+	// nil is a retained intent. Count it against the same bounded budget.
 	jobs := map[string]*settlement{}
+	unresolved := 0
 	for {
 		entries, err := d.ReadDir(256)
 		if errors.Is(err, io.EOF) {
@@ -101,24 +131,38 @@ func (q *ratingQueue) recover() error {
 			if len(f) != 5 || !completionID.MatchString(f[1]) {
 				return errors.New("invalid completion marker")
 			}
-			sec, e := strconv.Atoi(f[2])
-			j := &settlement{id: f[1], seconds: sec, command: q.command}
-			if e != nil || sec < 0 || j.marker() != entry.Name() || jobs[j.id] != nil {
-				return errors.New("invalid or duplicate completion, or rating helper changed")
+			if _, seen := jobs[f[1]]; seen {
+				return errors.New("conflicting reservation records")
 			}
 			info, e := entry.Info()
 			if e != nil || !info.Mode().IsRegular() || info.Size() != 0 || info.Mode().Perm()&0077 != 0 {
 				return errors.New("unsafe completion marker")
+			}
+			if f[2] == "grant" {
+				if !q.state.TrackGrants || entry.Name() != q.openMarker(f[1]) {
+					return errors.New("open grants require tracking with the original rating helper")
+				}
+				unresolved++
+				jobs[f[1]] = nil
+				continue
+			}
+			sec, e := strconv.Atoi(f[2])
+			j := &settlement{id: f[1], seconds: sec, command: q.command}
+			if e != nil || sec < 0 || j.marker() != entry.Name() {
+				return errors.New("invalid completion or changed rating helper")
 			}
 			jobs[j.id] = j
 		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.state.Pending = len(jobs)
-	q.state.Recovered = uint64(len(jobs))
+	q.state.Unresolved = unresolved
+	q.state.Pending = len(jobs) - unresolved
+	q.state.Recovered = uint64(q.state.Pending)
 	for _, j := range jobs {
-		q.jobs <- j
+		if j != nil {
+			q.jobs <- j
+		}
 	}
 	return nil
 }

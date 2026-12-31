@@ -110,6 +110,7 @@ func writeRating(w io.Writer, r tas.RatingStatus) {
 		label string
 		v     int
 	}{
+		{"track_grants", pressureFlag(r.TrackGrants)}, {"unresolved", r.Unresolved},
 		{"enabled", pressureFlag(r.Enabled)}, {"durable", pressureFlag(r.Durable)}, {"blocked", pressureFlag(r.Blocked)}, {"degraded", pressureFlag(r.Degraded)},
 		{"authorizing", r.Authorizing}, {"active", r.Active}, {"pending", r.Pending}, {"retrying", r.Retrying}, {"completing", r.Completing},
 		{"authorization_capacity", r.MaxAuthorizing}, {"completion_workers", r.CompletionWorkers}, {"outstanding_capacity", r.MaxOutstanding},
@@ -133,10 +134,11 @@ func writeRelayTraffic(w io.Writer, pools []media.PoolTraffic) {
 		name, help string
 		value      func(media.PoolTraffic) uint64
 	}{
+		{"rtp_local_packets", "RTP packets delivered directly between two local anchors.", func(p media.PoolTraffic) uint64 { return p.LocalPackets }},
 		{"rtp_packets_received", "Accepted RTP packets received in userspace.", func(p media.PoolTraffic) uint64 { return p.RTPPacketsIn }},
 		{"rtp_bytes_received", "Accepted RTP UDP payload bytes, including SRTP.", func(p media.PoolTraffic) uint64 { return p.RTPBytesIn }},
-		{"rtp_packets_sent", "Successful userspace RTP writes, including generated audio.", func(p media.PoolTraffic) uint64 { return p.RTPPacketsOut }},
-		{"rtp_bytes_sent", "RTP UDP payload bytes written in userspace.", func(p media.PoolTraffic) uint64 { return p.RTPBytesOut }},
+		{"rtp_packets_sent", "Userspace RTP deliveries, including generated audio and local hops.", func(p media.PoolTraffic) uint64 { return p.RTPPacketsOut }},
+		{"rtp_bytes_sent", "Userspace RTP bytes delivered, including local hops.", func(p media.PoolTraffic) uint64 { return p.RTPBytesOut }},
 		{"source_drops", "Datagrams from elsewhere than the party the stream learnt or expects.", func(p media.PoolTraffic) uint64 { return p.SourceDrops }},
 		{"non_media_drops", "Datagrams from a party that are not media for their stream, neither relayed nor learnt from.", func(p media.PoolTraffic) uint64 { return p.NonMediaDrops }},
 		{"destination_refused", "Media addresses in SDP the relay does not send to (this node's other services, signalling ports, denied networks).", func(p media.PoolTraffic) uint64 { return p.DestinationRefused }},

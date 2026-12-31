@@ -132,6 +132,7 @@ func (s *SCSCF) register(r *proxy.Request) {
 	if alg := cred.Get("algorithm"); hasCred && alg != "" {
 		scheme = aka.SchemeForAlgorithm(alg)
 	}
+	verifiedScheme := ""
 	authenticated := false
 	if hasCred && cred.Get("nonce") != "" {
 		pa := s.auth.get(cred.Get("nonce"))
@@ -170,6 +171,7 @@ func (s *SCSCF) register(r *proxy.Request) {
 			}
 			authenticated = true
 			s.M.Auth.With("success").Inc()
+			verifiedScheme = pa.scheme
 		case pa == nil:
 			// Unknown or used nonce: fresh challenge with stale=true.
 			s.challenge(r, impi, impu, scheme, nil, viaPCSCF, true)
@@ -198,7 +200,7 @@ func (s *SCSCF) register(r *proxy.Request) {
 		s.challenge(r, impi, impu, scheme, nil, viaPCSCF, false)
 		return
 	}
-	s.completeRegistration(r, impi, impu, binds, removeAll, existing)
+	s.completeRegistration(r, impi, impu, binds, removeAll, existing, verifiedScheme)
 }
 
 var errTooBrief = errors.New("interval too brief")
@@ -401,7 +403,7 @@ func cxReason(res cx.Result) string {
 }
 
 // completeRegistration runs SAR, stores the bindings and answers 200 OK.
-func (s *SCSCF) completeRegistration(r *proxy.Request, impi, impu string, binds []*registrar.Contact, removeAll, existing bool) {
+func (s *SCSCF) completeRegistration(r *proxy.Request, impi, impu string, binds []*registrar.Contact, removeAll, existing bool, verifiedScheme string) {
 	cfg := s.Cfg()
 	m := r.In
 	// The private identity that authenticated, before the HSS names its own.
@@ -422,7 +424,7 @@ func (s *SCSCF) completeRegistration(r *proxy.Request, impi, impu string, binds 
 	if sat != 0 {
 		ctx, cancel := s.Ctx(r.Ctx)
 		start := time.Now()
-		saa, err := s.Cx.SAR(ctx, impi, impu, s.serverName(), sat, existing, false)
+		saa, err := s.registrationAssignment(ctx, m, impi, impu, sat, existing, binds, verifiedScheme)
 		cancel()
 		if err != nil {
 			s.DiameterDone("Cx", "SAR", start, "error")

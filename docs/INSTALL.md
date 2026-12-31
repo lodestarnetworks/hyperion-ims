@@ -67,7 +67,7 @@ For an all-in-one node, choose `all`. Use these prompts as a checklist.
 | Core address | For one node, `127.0.0.1` keeps I-CSCF and S-CSCF local. |
 | HSS address and realm | Use the actual Diameter host and port, e.g. `127.0.0.8:3868` and `localdomain` for a local HSS using those settings. |
 | HSS is also PCRF | Choose no for initial registration. Enable Rx when the PCRF, Gx and subscriber rules are ready. |
-| IPsec | Use the device's required access security. The software-only lab uses unprotected SIP on an isolated network. |
+| IPsec | Use the device's required access security. What a phone with IPsec asks or answers counts only over its own security association. A hang-up counts from anywhere. `pcscf.unprotected: allow` turns this off. By default the phones are offered integrity protection without encryption first, so that others on the way can read the signalling. To have it encrypted, set `pcscf.ipsec.encryption: [aes-cbc, des-ede3-cbc, "null"]` and try it with your phones. The software-only lab uses unprotected SIP on an isolated network. |
 | Public address and media | Leave the public address empty when the relay is directly reachable. The default relay range is UDP 30000–39999. |
 | Console | Keep `127.0.0.1:19080` for local administration. |
 | Services | Start with no for a basic routing check. Enable the telephony application server for features such as voicemail. |

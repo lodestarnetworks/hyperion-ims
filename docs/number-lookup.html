@@ -1,0 +1,1282 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; object-src 'none'; script-src 'sha256-H2NDdIt1XolfXAvq7ETzSGxM7Bnwmp9RbNAiKyK3hHs='; style-src 'sha256-bD0mLPMsSMNeGPblfMtgTe+h6zGF4yHDD6xj9aNw3qU='">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hyperion IMS | Offline number lookup</title>
+<style>/* Hyperion HSS console: Lodestar "Ribbon Horizon" aero language with CNF accents. */
+:root {
+  color-scheme: light;
+  --ink: #163f4c;
+  --ink-strong: #144857;
+  --ink-cnf: #16292d;
+  --cream: #f3fcfd;
+  --cnf-cream: #f6f5f0;
+  --paper: #ffffff;
+  --azure: #087eaa;
+  --link: #08789d;
+  --muted: #527580;
+  --line: #c5e1e6;
+  --hairline: #d2e6e9;
+  --rule: #9bbec9;
+  --soft: #d0e7e9;
+  --lime: #c8e987;
+  --gold: #d5a84c;
+  --teal: #12665a;
+  --deep: #07546e;
+  --danger: #b4233a;
+  --danger-bg: #fde8eb;
+  --warn: #8a5a00;
+  --warn-bg: #fff3d6;
+  --ok: #365a25;
+  --ok-bg: #e1f4bc;
+  --info: #195f74;
+  --info-bg: #ddf3f8;
+  --glass: linear-gradient(130deg, #fff, #e9f8fb);
+  --sky: linear-gradient(120deg, #a7edf1, #40c1d7 68%, #08a0c4);
+  --font: "Segoe UI", Tahoma, Arial, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+  --shadow: inset 0 1px #fff9, 0 6px 16px #286f8510;
+}
+* { box-sizing: border-box; }
+html { background: var(--cream); }
+body { margin: 0; background: var(--cream); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+a { color: var(--link); text-underline-offset: 4px; }
+:focus-visible { outline: 3px solid #1680a7; outline-offset: 3px; }
+h1, h2, h3 { font-family: var(--font); font-weight: 400; letter-spacing: -.035em; line-height: 1.12; margin: 0; color: var(--ink-strong); }
+h1 { font-size: clamp(32px, 4.2vw, 52px); }
+h2 { font-size: clamp(24px, 2.4vw, 32px); }
+h3 { font-size: 20px; letter-spacing: -.02em; }
+code, .mono { font-family: var(--mono); font-size: .92em; }
+.shell { width: min(1320px, calc(100% - 64px)); margin: 0 auto; }
+.hidden { display: none !important; }
+.skip-link { position: absolute; left: -999px; top: 8px; background: #fff; padding: 8px 12px; z-index: 99; }
+.skip-link:focus { left: 8px; }
+
+/* Header: matches .site-header on lodestarnetworks.co.uk */
+.site-header { background: linear-gradient(#127a93, #086079 53%, #07556f); color: #fff; border-bottom: 1px solid #b5e4ed; box-shadow: inset 0 1px #ffffff4a, 0 4px 14px #0a6e8912; position: relative; z-index: 20; }
+.header-row { min-height: 76px; display: flex; align-items: center; gap: 26px; padding: 8px 0; }
+.brand { display: flex; align-items: center; gap: 14px; color: #fff; text-decoration: none; flex: none; }
+.brand img { width: 168px; height: auto; display: block; }
+.brand-product { border-left: 1px solid #ffffff55; padding-left: 14px; line-height: 1.15; }
+.brand-product strong { display: block; font-weight: 500; font-size: 16px; letter-spacing: .01em; }
+.brand-product span { font-size: 12px; color: #c1e4e8; }
+.primary-nav { display: flex; flex-wrap: wrap; gap: 4px 14px; flex: 1; justify-content: flex-end; font-size: 13px; }
+.primary-nav a { color: #effdff; text-decoration: none; min-height: 30px; display: inline-flex; align-items: center; white-space: nowrap; }
+.primary-nav a:hover, .primary-nav a[aria-current=page] { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 6px; color: #e7ffc6; }
+.nav-account { display: flex; align-items: center; gap: 10px; border: 1px solid #ffffff65; background: linear-gradient(#ffffff2e, #ffffff0f); border-radius: 5px; padding: 5px 6px 5px 11px; box-shadow: inset 0 1px #ffffff42; font-size: 12.5px; color: #effdff; flex: none; }
+.nav-account b { font-weight: 500; }
+.nav-account button { all: unset; cursor: pointer; padding: 3px 9px; border-radius: 4px; background: #ffffff22; }
+.nav-account button:hover { background: #ffffff38; }
+.menu-toggle { display: none; }
+
+.contact-bar { background: linear-gradient(#fff, #edf9fb); border-bottom: 1px solid #cae6ec; font-size: 12px; color: #377388; }
+.contact-row { display: flex; justify-content: flex-end; gap: 18px; padding: 6px 0; flex-wrap: wrap; }
+.contact-row span { display: inline-flex; align-items: center; gap: 6px; }
+.contact-row .pill { font-size: 12px; }
+.icon { flex: none; display: block; }
+.eyebrow span + span { margin-left: 12px; padding-left: 12px; border-left: 1px solid #c9a55a; }
+.nav-account .who-member { margin-left: 8px; opacity: .8; }
+
+/* Page head: aero sky with glass shine, gold CNF eyebrow */
+.phead { background: var(--sky); color: #124758; border-bottom: 1px solid #a8d9e1; position: relative; isolation: isolate; overflow: hidden; }
+.phead::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(155deg, #ffffff20 0 42%, transparent 42.2%), radial-gradient(ellipse at 85% 5%, #ffffff45, transparent 55%); }
+.phead .ribbon { position: absolute; z-index: -1; pointer-events: none; width: 1500px; height: 455px; left: calc(50% - 760px); top: 150px; border-radius: 50%; border-top: 30px solid #e4ffff; transform: rotate(-9deg); box-shadow: 0 -5px 0 #fff9, 0 -10px 0 #c1eb77, 0 6px 9px #056b8980; opacity: .75; }
+.phead-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 28px; align-items: end; padding: 34px 0 30px; }
+.eyebrow { color: #a87a1f; font-size: 15px; font-weight: 500; margin: 0 0 8px; }
+.phead .eyebrow { color: #8f6416; }
+.phead h1 { color: #124758; }
+.lead { font-size: 17px; max-width: 760px; margin: 12px 0 0; color: #134a5b; }
+.announce { border-left: 5px solid var(--gold); padding: 4px 0 4px 16px; margin-top: 16px; color: #124758; max-width: 760px; }
+.phead-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.kicker { color: var(--teal); text-transform: uppercase; font-weight: 800; letter-spacing: .6px; font-size: 13px; margin: 0 0 6px; }
+
+/* Local section nav: CNF style tabs */
+.local-nav { background: #fbfdfd; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.local-nav .shell { display: flex; gap: 0; overflow-x: auto; }
+.local-nav a { padding: 12px 18px; font-size: 13.5px; font-weight: 600; color: var(--ink-cnf); text-decoration: none; border-right: 1px solid #16292d1f; white-space: nowrap; }
+.local-nav a:first-child { border-left: 1px solid #16292d1f; }
+.local-nav a[aria-current=true] { background: #fff; box-shadow: inset 0 -3px var(--teal); }
+
+main { padding: 28px 0 56px; min-height: 60vh; }
+.section { margin-bottom: 26px; }
+.section-head { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 12px; flex-wrap: wrap; }
+.grid { display: grid; gap: 18px; }
+.grid.kpis { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.grid.three { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+
+/* Glass cards: matches .services-card / .bb-plan */
+.card { background: var(--glass); color: #1b4b5b; border: 1px solid #b6d6e0; border-radius: 10px; box-shadow: var(--shadow); padding: 20px; min-width: 0; }
+.card.flat { background: #fff; }
+.card.lime { background: linear-gradient(135deg, #efffdd, #d9efb5); color: #315a31; border-color: #bcd99a; }
+.card h3 { margin-bottom: 10px; color: #1b5468; }
+.card-label { font-size: 12.5px; color: #597d89; }
+.kpi-value { font-size: 38px; letter-spacing: -.04em; line-height: 1.1; color: #14586c; font-weight: 300; }
+.kpi-sub { font-size: 12.5px; color: var(--muted); }
+.card .spark { display: block; width: 100%; height: 44px; margin-top: 8px; }
+
+/* Buttons: glossy aero */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border-radius: 6px; min-height: 40px; padding: 9px 18px; border: 1px solid #78adbd; font: 500 14.5px/1.3 var(--font); cursor: pointer; text-decoration: none; box-shadow: inset 0 1px #fff8, 0 3px 7px #205d7317; transition: filter .15s, box-shadow .15s; white-space: nowrap; }
+.btn:hover { filter: brightness(1.035); box-shadow: inset 0 1px #fff, 0 4px 10px #205d7326; }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+.btn-blue { background: linear-gradient(#3bb4d4, #168eb3 48%, #08779e 50%, #1185ab); color: #fff; border-color: #247f9c; }
+.btn-lime { background: linear-gradient(#f0ffd0, #d1ec94 47%, #b0d66d 50%, #c5e78a); color: #355a16; border-color: #9fc56a; }
+.btn-ghost { background: linear-gradient(#ffffffd9, #e5f7f9ed); color: #195f74; border-color: #92c8d3; }
+.btn-danger { background: linear-gradient(#fff6f7, #fbe1e5); color: #9c1f33; border-color: #e3a7b1; }
+.btn-sm { min-height: 32px; padding: 5px 12px; font-size: 13px; }
+.btn-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+/* Pills */
+.pill { display: inline-flex; align-items: center; gap: 6px; border-radius: 4px; padding: 1px 8px; font-size: 12.5px; font-weight: 500; white-space: nowrap; background: #e8f2f4; color: #365e6a; }
+.pill.ok { background: var(--ok-bg); color: var(--ok); }
+.pill.warn { background: var(--warn-bg); color: var(--warn); }
+.pill.bad { background: var(--danger-bg); color: var(--danger); }
+.pill.info { background: var(--info-bg); color: var(--info); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { white-space: nowrap; font-size: 12px; border: 1px solid #bfdce4; border-radius: 999px; padding: 0 9px; background: #fff; color: #2c6579; }
+.chip.on { background: #e1f4bc; border-color: #bcd99a; color: #365a25; }
+
+/* Tables */
+.table-wrap { overflow-x: auto; border: 1px solid #bddae3; border-radius: 10px; background: #fff; box-shadow: 0 5px 16px #286f8510; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { font-weight: 500; text-align: left; color: #1b5468; background: linear-gradient(#faffff, #e7f7f9); border-bottom: 1px solid #bddae3; padding: 10px 12px; white-space: nowrap; }
+td { padding: 9px 12px; border-bottom: 1px solid #e3f0f3; vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+tbody tr:hover td { background: #f4fbfc; }
+tr.clickable { cursor: pointer; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.empty { padding: 28px; text-align: center; color: var(--muted); }
+
+/* Forms */
+.form { display: grid; gap: 14px; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 18px; }
+.field { display: grid; gap: 5px; min-width: 0; }
+.field > span { font-size: 13px; font-weight: 500; color: #23566a; }
+.field small { color: var(--muted); font-size: 12px; }
+input[type=text], input[type=password], input[type=number], input[type=search], select, textarea { width: 100%; font: 14.5px var(--font); color: var(--ink); background: #fff; border: 1px solid #9fc8d3; border-radius: 6px; padding: 8px 10px; min-height: 40px; box-shadow: inset 0 1px 2px #1a5b6e12; }
+textarea { min-height: 90px; font-family: var(--mono); font-size: 13px; }
+input:focus, select:focus, textarea:focus { border-color: #1680a7; outline: 2px solid #1680a733; }
+.check { display: inline-flex; gap: 8px; align-items: center; font-size: 14px; }
+.check input { width: 17px; height: 17px; accent-color: #168eb3; }
+fieldset { border: 1px solid #c9e2e8; border-radius: 10px; padding: 14px 16px 16px; margin: 0; background: #ffffffa8; }
+legend { padding: 0 6px; font-weight: 600; color: var(--teal); font-size: 12.5px; text-transform: uppercase; letter-spacing: .6px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
+.toolbar input[type=search] { max-width: 380px; }
+.toolbar select { width: auto; min-width: 160px; }
+
+/* Definition lists */
+dl.kv { display: grid; grid-template-columns: minmax(130px, max-content) 1fr; gap: 6px 18px; margin: 0; font-size: 14px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+
+/* Roaming matrix */
+.matrix td, .matrix th { text-align: center; }
+.matrix th.row { text-align: left; }
+.cell { display: inline-block; min-width: 86px; border-radius: 5px; padding: 3px 6px; font-size: 12.5px; cursor: pointer; border: 1px dashed #b7d3da; color: #7a98a2; background: #fff; }
+.cell.active { background: var(--ok-bg); color: var(--ok); border: 1px solid #bcd99a; }
+.cell.testing { background: var(--warn-bg); color: var(--warn); border: 1px solid #ecd197; }
+.cell.proposed { background: var(--info-bg); color: var(--info); border: 1px solid #a8d6e2; }
+.cell.suspended { background: var(--danger-bg); color: var(--danger); border: 1px solid #e8b5bd; }
+.cell.self { cursor: default; border: 0; background: repeating-linear-gradient(135deg, #eef6f8 0 6px, #f8fcfd 6px 12px); color: #9bb5bd; }
+
+/* Utilisation bars */
+.bar { height: 10px; border-radius: 6px; background: #e3f1f4; overflow: hidden; border: 1px solid #cfe4ea; }
+.bar > i { display: block; height: 100%; background: linear-gradient(90deg, #40c1d7, #08a0c4); }
+.bar.high > i { background: linear-gradient(90deg, #e0a32f, #d07a1a); }
+
+/* Trace */
+.trace-row td { font-size: 13px; }
+.avp-tree { font-family: var(--mono); font-size: 12.5px; background: #f7fcfd; border: 1px solid #d5e9ee; border-radius: 8px; padding: 10px 12px; margin: 6px 0; overflow-x: auto; }
+.avp-tree ul { list-style: none; margin: 0; padding-left: 18px; border-left: 1px dotted #b9d6dd; }
+.avp-tree > ul { padding-left: 0; border: 0; }
+.avp-tree .n { color: #0f5d75; }
+.avp-tree .v { color: #2f4f57; overflow-wrap: anywhere; }
+.dir-in { color: #0f7a4b; font-weight: 600; }
+.dir-out { color: #8c5a00; font-weight: 600; }
+
+/* Modal and toast */
+.modal-backdrop { position: fixed; inset: 0; background: #0b3f4f66; backdrop-filter: blur(2px); display: grid; place-items: center; z-index: 50; padding: 16px; }
+.modal { width: min(880px, 100%); max-height: calc(100dvh - 32px); overflow: auto; background: linear-gradient(130deg, #fff, #f1fbfc); border: 1px solid #a9d3df; border-radius: 12px; box-shadow: 0 18px 48px #06485c4d; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid #d3e9ee; background: linear-gradient(#faffff, #eaf8fa); position: sticky; top: 0; z-index: 1; }
+.modal-body { padding: 20px; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px; border-top: 1px solid #d3e9ee; background: #f7fcfd; position: sticky; bottom: 0; }
+.x { all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; color: #2c6579; padding: 6px; border-radius: 4px; }
+.x:hover { background: #e3f3f6; }
+.toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 10px; z-index: 60; }
+.toast { background: #fff; border: 1px solid #a9d3df; border-left: 5px solid #168eb3; border-radius: 8px; padding: 10px 14px; box-shadow: 0 10px 26px #06485c2e; max-width: 420px; font-size: 14px; }
+.toast.err { border-left-color: var(--danger); }
+.toast.ok { border-left-color: #6aab3a; }
+.problems { margin: 8px 0 0; padding-left: 18px; color: var(--danger); font-size: 13.5px; }
+.secret-box { font-family: var(--mono); background: #fffbe8; border: 1px solid #ecd197; border-radius: 8px; padding: 12px; overflow-wrap: anywhere; }
+
+/* Login */
+.login { min-height: 100dvh; display: grid; place-items: center; background: var(--sky); position: relative; overflow: hidden; isolation: isolate; padding: 16px; }
+.login::before { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(155deg, #ffffff20 0 42%, transparent 42.2%), radial-gradient(ellipse at 85% 5%, #ffffff45, transparent 55%); }
+.login .ribbon { position: absolute; z-index: -1; width: 1600px; height: 460px; left: calc(50% - 820px); top: 55%; border-radius: 50%; border-top: 34px solid #e4ffff; transform: rotate(-14deg); box-shadow: 0 -5px 0 #fff9, 0 -10px 0 #c1eb77, 0 6px 9px #056b8980; }
+.login-card { width: min(440px, 100%); background: linear-gradient(130deg, #ffffffee, #e9f8fbee); border: 1px solid #b6d6e0; border-radius: 12px; box-shadow: 0 20px 50px #06485c40, inset 0 1px #fff; overflow: hidden; }
+.login-brand { background: linear-gradient(#127a93, #086079 53%, #07556f); padding: 22px 26px; color: #fff; }
+.login-brand img { width: 190px; display: block; }
+.login-brand p { margin: 10px 0 0; color: #c1e4e8; font-size: 13.5px; }
+.login-body { padding: 24px 26px 26px; }
+
+/* Footer: matches .site-footer */
+.site-footer { background: linear-gradient(#095a70, #06485f); color: #d9f2f5; border-top: 1px solid #80becb; font-size: 13.5px; }
+.footer-grid { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 30px; padding: 32px 0; }
+.footer-grid img { width: 170px; }
+.footer-grid strong { color: #fff; font-weight: 500; display: block; margin-bottom: 8px; }
+.footer-grid a { color: #d3edf1; display: block; margin: 3px 0; }
+.footer-meta { border-top: 1px solid #448599; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 14px 0 20px; font-size: 12px; color: #bddde4; }
+.cnf-panel { width: 300px; background: linear-gradient(135deg, #075770, #0c768d); border-radius: 10px; border: 1px solid #acd8e1; padding: 20px 22px; box-shadow: 0 10px 26px #06485c33; }
+.cnf-panel img { display: block; width: 100%; height: auto; }
+
+.muted { color: var(--muted); }
+.right { text-align: right; }
+.nowrap { white-space: nowrap; }
+.spacer { flex: 1; }
+.mt { margin-top: 16px; }
+
+@media (max-width: 1500px) { .brand-product span { display: none; } }
+@media (max-width: 1240px) {
+  .primary-nav { display: none; position: absolute; top: 100%; right: 16px; left: 16px; flex-direction: column; background: #f6fdff; border: 1px solid #a9d3df; border-radius: 9px; padding: 8px; box-shadow: 0 12px 30px #06485c3b; }
+  .primary-nav.open { display: flex; }
+  .primary-nav a { color: #194e60; padding: 8px 12px; }
+  .menu-toggle { display: inline-flex; white-space: nowrap; margin-left: auto; align-items: center; gap: 8px; color: #fff; background: linear-gradient(#ffffff2a, #ffffff0c); border: 1px solid #b4dfe9; border-radius: 5px; padding: 8px 14px; cursor: pointer; font: 14px var(--font); }
+  .header-row { position: relative; }
+}
+@media (max-width: 720px) {
+  .shell { width: calc(100% - 32px); }
+  .brand img { width: 128px; }
+  .brand-product { display: none; }
+  .nav-account span.who { display: none; }
+  .phead-grid { grid-template-columns: 1fr; }
+  .phead-actions { justify-content: flex-start; }
+  .cnf-panel { width: min(300px, 100%); }
+  .footer-grid { grid-template-columns: 1fr; }
+  dl.kv { grid-template-columns: 1fr; }
+  .kpi-value { font-size: 30px; }
+}
+.meter { height: 8px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 14px; }
+.meter > span { display: block; height: 100%; border-radius: 999px; background: var(--teal); }
+
+/* Hyperion IMS additions to the shared Lodestar console styles. */
+.fn-card { display: grid; gap: 10px; }
+.fn-card .fn-head { display: flex; align-items: center; gap: 10px; }
+.fn-card .fn-head h3 { margin: 0; }
+.fn-badge { width: 42px; height: 42px; border-radius: 10px; display: grid; place-items: center; font-weight: 700; color: #fff; letter-spacing: .02em;
+  background: linear-gradient(#3bb4d4, #08779e); box-shadow: inset 0 1px #fff6; flex: none; }
+.fn-badge.off { background: linear-gradient(#c9d9de, #9fb6bd); }
+.fn-stats { display: flex; gap: 18px; flex-wrap: wrap; }
+.fn-stats div { min-width: 90px; }
+.fn-stats b { display: block; font-size: 24px; font-weight: 300; color: #14586c; letter-spacing: -.03em; }
+.fn-stats span { font-size: 12px; color: var(--muted); }
+.mono-list { font-family: var(--mono); font-size: 12.5px; color: #2c5d6b; }
+.mono-list div { overflow-wrap: anywhere; }
+
+pre.code, .code { font-family: var(--mono); font-size: 12.5px; background: #f7fcfd; border: 1px solid #d5e9ee; border-radius: 8px; padding: 10px 12px; margin: 0;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow: auto; color: #1d3f48; }
+.diff .add { color: #2f6b1b; background: #eaf7d6; display: block; }
+.diff .del { color: #9c1f33; background: #fde8eb; display: block; }
+.diff .ctx { color: #6b8a93; display: block; }
+textarea.yaml { min-height: 60vh; font-size: 12.5px; line-height: 1.45; tab-size: 2; }
+
+/* Ladder diagram for SIP traces */
+.ladder { overflow-x: auto; border: 1px solid #bddae3; border-radius: 10px; background: #fff; box-shadow: 0 5px 16px #286f8510; }
+.ladder svg { display: block; }
+.ladder text { font-family: var(--font); font-size: 12px; fill: #1b4b5b; }
+.ladder .node-label { font-weight: 600; font-size: 12.5px; }
+.ladder .lifeline { stroke: #b8d4dc; stroke-dasharray: 4 4; }
+.ladder .arrow { stroke: #168eb3; stroke-width: 1.6; fill: none; }
+.ladder .arrow.resp { stroke: #6aab3a; }
+.ladder .arrow.err { stroke: #b4233a; }
+.ladder .msg { cursor: pointer; }
+.ladder .msg:hover text { fill: #08789d; text-decoration: underline; }
+.ladder .time { fill: #7a98a2; font-size: 11px; }
+
+.trace-list td { font-size: 13px; }
+.trace-list .summary { font-family: var(--mono); font-size: 12.5px; }
+.dir-pill { display: inline-block; min-width: 34px; text-align: center; border-radius: 4px; font-size: 11.5px; font-weight: 600; padding: 1px 6px; }
+.dir-pill.in { background: #e1f4bc; color: #365a25; }
+.dir-pill.out { background: #ddf3f8; color: #195f74; }
+
+.rule-row { display: grid; grid-template-columns: 54px 1fr auto; gap: 14px; align-items: center; padding: 12px 14px; border-bottom: 1px solid #e3f0f3; }
+.rule-row:last-child { border-bottom: 0; }
+.rule-prio { font-size: 22px; font-weight: 300; color: #14586c; text-align: center; }
+.rule-desc { font-size: 13.5px; color: #2b5865; }
+.rule-desc b { color: #1b5468; font-weight: 600; }
+.rules { border: 1px solid #bddae3; border-radius: 10px; background: #fff; box-shadow: 0 5px 16px #286f8510; }
+.rules .empty { padding: 28px; }
+
+.toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; }
+.toggle input { appearance: none; width: 38px; height: 22px; border-radius: 999px; background: #c9dfe5; position: relative; transition: background .15s; border: 1px solid #a9c9d2; margin: 0; cursor: pointer; }
+.toggle input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0003; transition: left .15s; }
+.toggle input:checked { background: linear-gradient(#3bb4d4, #168eb3); border-color: #247f9c; }
+.toggle input:checked::after { left: 18px; }
+
+.explain { font-size: 13px; color: var(--muted); margin: 2px 0 0; }
+.callout { border-left: 4px solid var(--gold); background: #fffbea; padding: 10px 14px; border-radius: 6px; font-size: 13.5px; color: #5d4614; }
+.callout.info { border-left-color: #168eb3; background: #eef9fc; color: #195f74; }
+.callout.ok { border-left-color: #6aab3a; background: #f1fae4; color: #365a25; }
+.sticky-save { position: sticky; bottom: 0; z-index: 5; background: linear-gradient(#f3fcfdcc, #f3fcfd); padding: 12px 0; border-top: 1px solid var(--line); margin-top: 18px; }
+.sticky-save .shell { display: flex; gap: 10px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.dirty-note { color: var(--warn); font-size: 13.5px; margin-right: auto; }
+.list-editor { display: grid; gap: 8px; }
+.list-editor .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.kv-grid .card { padding: 14px 16px; }
+.tester-out { margin-top: 12px; }
+.small { font-size: 12.5px; }
+.nowrap-cell { white-space: nowrap; }
+@media (max-width: 720px) { .rule-row { grid-template-columns: 40px 1fr; } .rule-row .btn-row { grid-column: 1 / -1; } }
+
+/* Getting started checklist on the overview */
+.getting-started h3 { margin: 0 0 4px; }
+.checklist { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 10px; }
+.checklist li { display: grid; grid-template-columns: 64px 1fr; gap: 12px; align-items: start; padding: 10px 0; border-top: 1px solid var(--line); }
+.checklist li:first-child { border-top: 0; }
+.checklist li .pill { justify-self: start; }
+.checklist li.check-ok { opacity: .72; }
+
+/* Number lookup. Keep the current registration and historical evidence distinct. */
+.ops { display: grid; gap: 20px; }
+.ops-query { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: end; gap: 10px; }
+.ops-query input { width: 100%; min-width: 0; min-height: 40px; padding: 8px 12px; font: 16px var(--mono);
+  color: var(--ink); border: 1px solid #87b6c4; border-radius: 6px; box-shadow: inset 0 1px 2px #1a5b6e12; }
+.ops-query input[aria-invalid=true] { border-color: var(--danger); }
+.ops .ops-search { background: var(--paper); padding: 16px 20px; }
+.ops-search p { margin: 6px 0 0; font-size: 13px; }
+.ops-search [role=alert] { color: var(--danger); font-weight: 500; }
+.ops-result { display: grid; gap: 18px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.ops-result h2 { font-size: clamp(21px, 2vw, 27px); }
+.ops-result p { margin: 0; }
+.ops-result .ops-context { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; }
+.ops-result .ops-columns { display: grid; grid-template-columns: minmax(0,1.5fr) minmax(0,1fr); gap: 18px; align-items: start; }
+.ops-result .ops-side { display: grid; gap: 16px; }
+.ops-result .ops-block { display: grid; gap: 10px; }
+.ops-result .ops-block h3 { margin: 0; }
+.ops-result .ops-block .pill { justify-self: start; }
+.ops-result .ops-diagnosis { border-left: 5px solid var(--azure); }
+.ops-result .ops-diagnosis.bad { border-left-color: var(--danger); }
+.ops-result .ops-next { background: #ecf8fa; border-radius: 6px; padding: 10px 14px; }
+.ops-result .ops-next b { color: var(--deep); display: block; }
+.ops-result .ops-steps { list-style: none; padding: 0; margin: 0; }
+.ops-result .ops-steps li { position: relative; padding: 0 0 19px 26px; }
+.ops-result .ops-steps li:last-child { padding-bottom: 0; }
+.ops-result .ops-steps li::before { content: ""; position: absolute; left: 6px; top: 12px; bottom: -12px; border-left: 2px solid var(--line); }
+.ops-result .ops-steps li:last-child::before { display: none; }
+.ops-result .ops-steps li::after { content: ""; position: absolute; left: 0; top: 5px; width: 10px; height: 10px; background: #fff; border: 2px solid var(--rule); border-radius: 50%; }
+.ops-result .ops-steps li.ok::after { background: #d6ef9f; border-color: #5d8a35; }
+.ops-result .ops-steps li.bad::after { background: var(--danger-bg); border-color: var(--danger); }
+.ops-result .ops-steps li.warn::after { background: var(--warn-bg); border-color: var(--gold); }
+.ops-result .ops-steps .muted { font-size: 13px; }
+@media (max-width: 900px) {
+  .ops-result .ops-columns { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 600px) {
+  .ops-query { grid-template-columns: 1fr auto; }
+  .ops-query .field { grid-column: 1 / -1; }
+  .ops .card { padding: 15px; }
+  .ops-result .ops-context { gap: 5px 12px; }
+}
+.ops-result .ops-path { border-top: 1px solid var(--line); padding-top: 14px; display: grid; gap: 10px; }
+.ops-result .ops-path h4 { margin: 0; font-size: 15px; }
+.ops-counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 9px 0; }
+.ops-counts div { background: #edf7f9; padding: 8px 12px; border-radius: 6px; font-size: 13px; }
+.ops-counts span { display: block; color: var(--muted); }
+.ops-counts strong { font-size: 19px; color: var(--deep); font-weight: 500; }
+.ops-result .ops-continuity, .ops-result .ops-services { grid-template-columns: minmax(0, 1fr); }
+.ops-services td div + div { margin-top: 6px; }
+.ops-services .ops-checks p:only-child { grid-column: 1 / -1; }
+.ops-compare { table-layout: fixed; font-size: 13px; line-height: 1.45; }
+.ops-compare th, .ops-compare td { white-space: normal; padding: 8px; vertical-align: top; }
+.ops-compare tbody th { background: transparent; border-color: #e3f0f3; }
+.ops-compare tbody tr:last-child th { border: 0; }
+.ops-compare th + th, .ops-compare td { border-left: 1px solid #e3f0f3; }
+.ops-compare span, .ops-checks b { display: block; }
+.ops-compare b, .ops-checks b { color: var(--deep); font-weight: 600; }
+.ops-compare .ops-attention { color: var(--warn); font-weight: 600; }
+.ops-checks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.ops-checks p { background: #edf7f9; padding: 8px 12px; border-radius: 6px; font-size: 13px; }
+@media (max-width: 600px) {
+  .ops-compare th, .ops-compare td { padding: 7px 4px; }
+  .ops-checks { grid-template-columns: minmax(0,1fr); gap: 6px; }
+}
+.ops-result .ops-context .kicker { margin: 0; }
+.ops-result .callout ul { margin: 5px 0 0; padding-left: 20px; }
+
+/* Allow a cluster node selector to wrap below the logo on small screens. */
+@media (max-width: 820px) {
+  .header-row { flex-wrap: wrap; gap: 8px 14px; }
+  .nav-account { margin-left: auto; max-width: 100%; }
+  .nav-account button { white-space: nowrap; }
+  #nodepick { min-width: 0; }
+  #nodepick select { max-width: 100% !important; margin-right: 0 !important; }
+}
+.ops-header .phead-grid { padding: 24px 0 20px; }
+.ops-header .eyebrow { color: var(--deep); }
+@media (max-width: 900px) {
+  .ops-result .ops-side { display: contents; }
+  .ops-result .ops-diagnosis { order: -2; }
+  .ops-result .ops-registration { order: -1; }
+}
+@media (max-width: 720px) {
+  .ops-header .phead-grid { gap: 16px; padding: 20px 0 18px; }
+  .ops-header .lead { font-size: 16px; }
+  .ops-result dl.kv { grid-template-columns: minmax(80px,105px) minmax(0,1fr); }
+}
+
+/* Maintenance always describes the node selected above the page. */
+.maintenance { display: grid; gap: 12px; margin-bottom: 22px; overflow-wrap: anywhere; }
+.maintenance h2 { font-size: clamp(22px, 2.4vw, 28px); }
+.maintenance p { margin: 0; }
+.maintenance-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.maintenance-counts { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); margin: 0; overflow: hidden;
+  gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; }
+.maintenance-counts div { background: #f3fafb; padding: 10px 14px; display: grid; align-content: space-between; }
+.maintenance-counts dt { font-size: 13px; color: var(--muted); }
+.maintenance-counts dd { margin: 0; font-size: 22px; font-weight: 500; color: var(--deep); font-variant-numeric: tabular-nums; }
+.maintenance-advice, .maintenance-services { display: grid; gap: 8px; }
+.maintenance-services { grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); font-variant-numeric: tabular-nums; }
+.maintenance-confirm { display: grid; gap: 8px; }
+.maintenance-confirm strong { font-size: 17px; }
+@media (max-width: 1100px) {
+  .maintenance-counts { grid-template-columns: repeat(4, minmax(0,1fr)); }
+  .maintenance-counts div:last-child { grid-column: span 2; }
+}
+@media (max-width: 700px) {
+  .maintenance { padding: 14px; }
+  .maintenance-counts { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .maintenance-counts div { padding: 8px 10px; }
+  .maintenance ~ .grid.two { grid-template-columns: minmax(0,1fr); }
+  .maintenance + .card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+
+
+#lab {background:#0b5068;color:#fff}
+#lab .shell {display:flex; align-items:center; gap:10px 24px; padding:14px 0; flex-wrap:wrap}
+.lab-id {display:flex;gap:8px;align-items:center}
+.lab-id svg {width:145px;display:block}
+.lab-id span {font-weight:600;letter-spacing:.09em;border-left:1px solid #a1c9d6;padding-left:10px}
+.lab-badge {border:1px solid #d5f0a6;border-radius:5px;font-size:13px;padding:2px 9px;color:#e3ffb0;font-weight:700}
+#lab label {margin-left:auto;display:flex;gap:10px;align-items:center;font-size:14px;font-weight:600}
+#case {padding:7px 12px;font:inherit;color:#114351;background:#fff;border:1px solid #7aadb8;border-radius:6px;min-width:0;flex:1}
+#case:focus-visible {outline:3px solid #d5f2ad}
+.lab-caption {background:white;color:#326073;font-size:14px;padding:10px 0}
+.lab-caption p {margin:0}
+#lab-note {color:#154756;font-weight:600;margin-top:3px}
+#lab label {min-width:0}
+#case {max-width:100%}
+@media(max-width:720px){#lab label {margin-left:0;width:100%}#lab .shell{justify-content:space-between;column-gap:6px}.lab-id svg{width:115px}.lab-caption{font-size:13px}}
+@media(max-width:480px){#lab label{display:grid;gap:4px;grid-template-columns:minmax(0,1fr)}#case{width:100%}}
+</style>
+</head>
+<body>
+<header id="lab">
+<div class="shell">
+<div class="lab-id"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 120" role="img" aria-label="Hyperion">
+  <ellipse cx="60" cy="60" rx="57" ry="19" transform="rotate(-22 60 60)" fill="none" stroke="#c8e987" stroke-width="5"/>
+  <path fill="#fff" d="M60 4 L64.59 48.91 L86.87 33.13 L71.09 55.41 L116 60 L71.09 64.59 L86.87 86.87 L64.59 71.09 L60 116 L55.41 71.09 L33.13 86.87 L48.91 64.59 L4 60 L48.91 55.41 L33.13 33.13 L55.41 48.91 Z"/>
+  <circle cx="60" cy="60" r="6.5" fill="#0b6a85"/>
+  <text x="138" y="81" fill="#fff" font-family="'Segoe UI', Tahoma, Arial, sans-serif" font-size="58" font-weight="700" letter-spacing="4">HYPERION</text>
+</svg>
+<span>IMS</span></div>
+<div class="lab-badge">Offline preview</div>
+<label for="case">Example <select id="case"></select></label>
+</div></header>
+<div class="lab-caption"><div class="shell">
+<p>Choose an example to load its fictional number. These records stay on this device. No request reaches the network.</p>
+<p id="lab-note" aria-live="polite"></p>
+</div></div>
+<noscript>This example requires local JavaScript.</noscript>
+<div id="page"></div>
+<script>(() => {
+'use strict';
+const SVGNS = 'http://www.w3.org/2000/svg';
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (k === 'value') el.value = v;
+    else if (k === 'checked') el.checked = !!v;
+    else if (v === true) el.setAttribute(k, '');
+    else el.setAttribute(k, v);
+  }
+  for (const k of kids.flat(Infinity)) {
+    if (k == null || k === false) continue;
+    el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+  return el;
+}
+function s(tag, attrs, ...kids) {
+  const el = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v != null) el.setAttribute(k, v);
+  for (const k of kids.flat(Infinity)) if (k != null) el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return el;
+}
+const ICONS = { menu: 'M4 7h16M4 12h16M4 17h16', close: 'M6 6l12 12M18 6 6 18', up: 'M12 19V5M5 12l7-7 7 7', down: 'M12 5v14M5 12l7 7 7-7' };
+function icon(name, size = 18) {
+  const svg = s('svg', { viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', class: 'icon', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round' });
+  svg.append(s('path', { d: ICONS[name] }));
+  return svg;
+}
+const none = () => h('span', { class: 'muted' }, 'None');
+const $ = (q, r = document) => r.querySelector(q);
+const $$ = (q, r = document) => [...r.querySelectorAll(q)];
+const fmt = {
+  n: (v) => (v ?? 0).toLocaleString('en-GB'),
+  time: (t) => t && !String(t).startsWith('0001') ? new Date(t).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'medium' }) : 'Never',
+  clock: (t) => t ? new Date(t).toLocaleTimeString('en-GB', { hour12: false }) + '.' + String(new Date(t).getMilliseconds()).padStart(3, '0') : '',
+  ago: (t) => {
+    if (!t || String(t).startsWith('0001')) return 'never';
+    const sec = (Date.now() - new Date(t).getTime()) / 1000;
+    if (sec < 60) return `${Math.max(0, Math.round(sec))}s ago`;
+    if (sec < 3600) return `${Math.round(sec / 60)} min ago`;
+    if (sec < 86400) return `${Math.round(sec / 3600)} h ago`;
+    return `${Math.round(sec / 86400)} d ago`;
+  },
+  dur: (sec) => { sec = Math.max(0, Math.round(sec)); const d = Math.floor(sec / 86400), hh = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60), ss = sec % 60;
+    return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m ${ss}s` : `${ss}s`; },
+  until: (t) => { if (!t) return ''; const sec = (new Date(t).getTime() - Date.now()) / 1000; return sec > 0 ? 'in ' + fmt.dur(sec) : 'expired'; },
+};
+const pill = (text, kind) => h('span', { class: 'pill ' + (kind || '') }, text);
+const statePill = (st) => pill(st || 'unknown', { open: 'ok', registered: 'ok', answered: 'ok', active: 'ok', up: 'ok', healthy: 'ok', ended: 'info',
+  early: 'info', setup: 'info', suspect: 'warn', 'wait-cea': 'warn', 'wait-cer': 'warn', unregistered: 'warn', closed: 'bad', failed: 'bad', terminated: 'bad', down: 'bad',
+  alive: 'ok', dead: 'bad', left: 'warn', joining: 'info' }[st] || '');
+// A node this one has lost may be there all the same: others still hear it.
+const memberState = (m) => {
+  const state = statePill(m.self ? 'alive' : m.state);
+  if (m.self || m.state !== 'dead' || !m.heard_by?.length) return state;
+  return h('div', null, state, h('div', { class: 'muted small' }, `still heard by ${m.heard_by.join(', ')}. Check the path from here to ${m.name}`));
+};
+
+const state = { me: null, system: null, cfg: null, timers: [], streams: [], cluster: null, node: '' };
+
+const maintenancePath = '/api/v1/maintenance';
+const api = {
+  async req(method, path, body, contentType) {
+    const opt = { method, credentials: 'same-origin', headers: { 'X-Hyperion-CSRF': '1' } };
+    if (path === maintenancePath) {
+      opt.cache = 'no-store';
+      opt.signal = globalThis.AbortSignal?.timeout?.(15000);
+    }
+    // Requests go to the node chosen in the header (the cluster's own view excepted).
+    if (state.node && !/^\/api\/v1\/(auth|cluster)/.test(path)) opt.headers['X-Hyperion-Node'] = state.node;
+    if (body !== undefined) {
+      opt.headers['Content-Type'] = contentType || 'application/json';
+      opt.body = contentType ? body : JSON.stringify(body);
+    }
+    const r = await fetch(path, opt);
+    const text = await r.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (r.status === 401 && !path.endsWith('/auth/login')) { state.me = null; renderLogin(); throw new Error('Your session has ended. Please sign in again.'); }
+    if (!r.ok) { const e = new Error(data?.error || r.statusText); e.problems = data?.problems; e.status = r.status; throw e; }
+    return data;
+  },
+  get: (p) => api.req('GET', p), post: (p, b) => api.req('POST', p, b ?? {}), put: (p, b) => api.req('PUT', p, b), del: (p) => api.req('DELETE', p),
+};
+
+
+function phead({ eyebrow, title, lead, actions, announce, ribbon }) {
+  return h('section', { class: 'phead' }, ribbon && h('div', { class: 'ribbon' }),
+    h('div', { class: 'shell phead-grid' },
+      h('div', null, eyebrow && h('p', { class: 'eyebrow' }, [eyebrow].flat().filter(Boolean).map((e) => h('span', null, e))), h('h1', null, title),
+        lead && h('p', { class: 'lead' }, lead), announce && h('div', { class: 'announce' }, announce)),
+      actions && h('div', { class: 'phead-actions' }, actions)));
+}
+function localNav(items, current, onPick) {
+  return h('nav', { class: 'local-nav', 'aria-label': 'Section' }, h('div', { class: 'shell' },
+    items.map(([id, label]) => h('a', { href: '#', 'aria-current': id === current ? 'true' : null, onclick: (e) => { e.preventDefault(); onPick(id); } }, label))));
+}
+function btn(label, cls, onclick, attrs) { return h('button', { type: 'button', class: 'btn ' + (cls || 'btn-ghost'), onclick, ...attrs }, label); }
+function card(title, ...body) { return h('div', { class: 'card' }, title && h('h3', null, title), ...body); }
+function kv(pairs) { return h('dl', { class: 'kv' }, pairs.filter(Boolean).map(([k, v]) => [h('dt', null, k), h('dd', null, v ?? none())])); }
+
+function field(label, input, hint) { return h('label', { class: 'field' }, h('span', null, label), input, hint && h('small', null, hint)); }
+
+const PAGES = {};
+
+// ---------------------------------------------------------------- number lookup
+function operationsAdmin() {
+  const me = state.me;
+  return me?.role === 'admin' || (me?.role === 'key' && Array.isArray(me.scopes) && me.scopes.includes('admin'));
+}
+function operationsRead() {
+  return operationsAdmin() || (state.me?.role === 'key' && Array.isArray(state.me.scopes) && state.me.scopes.includes('read'));
+}
+
+function lookupNumber(raw) {
+  // Mirror the endpoint's UK trunk prefix and reject partial identities.
+  const text = raw.replaceAll(' ', '').replace(/^(\+44|0044|44)\(0\)/, '$1');
+  if (raw.length > 48 || !/^\+?(?:\d|\(\d+\))+(?:-(?:\d|\(\d+\))+)*$/.test(text)) return null;
+  const value = text.replace(/[()-]/g, '');
+  const full = value.startsWith('00') ? '+' + value.slice(2) : value.startsWith('0') ? '+44' + value.slice(1) :
+    value.startsWith('+') ? value : '+' + value;
+  if (!/^\+[1-9]\d{7,14}$/.test(full) || (full.startsWith('+44') && !/^\+44[1-9]\d{8,9}$/.test(full))) return null;
+  return full;
+}
+
+function opsTime(at) {
+  if (typeof at !== 'string' || at.startsWith('0001') || !Number.isFinite(Date.parse(at))) return 'Time unavailable';
+  const text = new Date(at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' });
+  return h('time', { datetime: at }, text + ' UTC');
+}
+
+// Only the latest call comes with a path. Use the server's explicit match,
+// never a nearby registration, timestamp or the order of the legs, as proof
+// that the records describe the same attempt. A response can travel back
+// through several servers, so a matching leg is a place to check.
+function opsFailureGuide(fault, call) {
+  const code = fault.code;
+  if (fault.latest !== true || call?.state !== 'failed' || !Number.isInteger(code) || code !== call.code) return;
+  if (fault.step === 'charging') {
+    if (call.charging === 'refused' && (code === 402 || code === 403)) {
+      return ['The charging service declined the credit request.', 'Check the recorded reason for refusal before retrying.'];
+    }
+    if (call.charging === 'unavailable' && code === 503) {
+      return ['The charging service was unavailable at setup.', 'Check the charging service connection and any unanswered credit requests.'];
+    }
+  }
+  if (fault.step === 'media negotiation' && [415, 488, 606].includes(code) && call.policy === 'rejected') {
+    return ['The voice reservation was also refused.', 'Check the policy decision and compare the requested audio settings with those allowed for this line.'];
+  }
+  if (fault.step !== 'signalling') return;
+  const seen = (fn, leg) => Array.isArray(call.path) && call.path.some(p =>
+    p?.function === fn && p.leg === leg && p.state === 'failed' && p.code === code);
+  if ([408, 502, 503, 504].includes(code) && seen('scscf', 'exit')) {
+    return ['The outgoing carrier leg recorded the same response.', 'Check the outbound route and compare the local send and reply times with the carrier records.'];
+  }
+  if (code === 408 && seen('pcscf', 'term')) {
+    return ['The access edge serving the called phone recorded a timeout.', 'Check whether the phone was reachable at the time and whether the edge received a reply.'];
+  }
+  switch (code) {
+    case 401:
+    case 407:
+      return ['Authentication was requested.', 'Look for an authenticated retry and its result before treating this as a login failure.'];
+    case 482:
+    case 483:
+      return [code === 482 ? 'A routing loop was reported.' : 'The response reports too many hops.',
+        'Check the route and forwarding rules for a repeated destination.'];
+    case 484:
+      return ['The response reports an incomplete destination address.', 'Check the country code and prefix changes on the selected route.'];
+    case 513:
+      return ['The request was reported as too large.', 'Check the message size and transport used on the next hop.'];
+    case 580:
+      return ['A required condition for connecting the call was not met.', 'Compare the media requirements at both ends and check the voice reservation at setup.'];
+  }
+}
+
+function opsFault(fault, main, call) {
+  const stage = typeof fault.step === 'string' ? fault.step.replaceAll('_', ' ') : '';
+  const title = main ? 'Last failed call' : stage || 'Observation';
+  const summary = typeof fault.summary === 'string' && fault.summary;
+  const guide = main && opsFailureGuide(fault, call);
+  const action = guide ? guide[1] : typeof fault.action === 'string' && fault.action;
+  return h(main ? 'section' : 'li', { class: main ? 'card flat ops-block ops-diagnosis bad' : 'warn' },
+    h('div', { class: 'ops-context' }, h('span', { class: 'kicker' }, title),
+      main && stage && pill(stage, 'warn'),
+      Number.isInteger(fault.code) && fault.code > 0 && pill('SIP ' + fault.code, main ? 'bad' : 'warn'),
+      h('span', { class: 'muted small' }, opsTime(fault.at))),
+    h(main ? 'h2' : 'b', null, summary || 'No cause recorded'),
+    guide && h('p', null, guide[0]),
+    main && fault.latest === false && h('p', { class: 'muted small' }, 'This failure belongs to an earlier call.'),
+    action && h('p', { class: main ? 'ops-next' : 'muted' }, main && h('b', null, 'Next check'), action));
+}
+
+function opsRegistration(reg) {
+  const source = { local: 'Local records', replica: 'Replicated records', mixed: 'Local and replicated records' };
+  const known = ['registered', 'not_registered'].includes(reg.state);
+  const label = reg.state === 'registered' ? pill('Registered', 'ok') :
+    reg.state === 'not_registered' ? pill('No current registration', 'warn') : pill('Registration unknown');
+  return h('section', { class: 'card flat ops-block ops-registration' }, h('h3', null, 'Current registration'), label,
+    kv([['Serving node', reg.node || 'Unknown'], ['Serving site', reg.site || 'Unknown'],
+      ['Contacts', known && Number.isInteger(reg.contacts) && reg.contacts >= 0 ? fmt.n(reg.contacts) : 'Unknown'],
+      ['Source', Object.hasOwn(source, reg.source) ? source[reg.source] : 'Unknown']]),
+    reg.state !== 'registered' && h('p', { class: 'explain' }, known ?
+      'Check the last registration and contact expiry on the serving node.' :
+      'Check the registrar and replication status before retrying.'));
+}
+
+function opsLegLabel(p) {
+  const place = { pcscf: 'Access edge', scscf: 'Core', tas: 'Services', accounts: 'SIP accounts' };
+  const side = { orig: 'caller', term: 'phone called', exit: 'on the way to the carrier', inbound: 'from the carrier', vm: 'to voicemail', as: 'to a service' };
+  const name = (labels, key, other) => typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : other;
+  return name(place, p.function, 'Server') + ', ' + name(side, p.leg, 'other part');
+}
+
+function opsNodeName(name) {
+  return typeof name === 'string' && name.length <= 96 && !/[\r\n\0]/.test(name) && name.trim() ? name : 'Server unknown';
+}
+
+function opsLegHeading(part, leg) {
+  return h('th', { scope: 'row' }, h('b', null, 'Leg ' + leg), h('span', null, opsNodeName(part.node)),
+    h('span', { class: 'muted' }, opsLegLabel(part)), part.taken_over === true && h('span', null, 'Taken over'));
+}
+
+// Keep the path numbering even when only some legs report media.
+function opsPath(parts) {
+  if (!parts.length) return null;
+  const audio = { two_way: ['Packets both ways', 'ok'], one_way: ['Packets one way', 'warn'], no_packets: ['No packets', 'warn'] };
+  return h('div', { class: 'ops-path' }, h('h4', null, 'Path through the servers'),
+    parts.length === 24 && h('p', { class: 'small muted' }, 'This view shows at most 24 call legs.'),
+    h('ul', { class: 'ops-steps' }, parts.map(({ part: p, leg, readings }) => {
+      const stateOnly = p.media && p.media.from_caller === undefined && p.media.from_callee === undefined;
+      const heard = (readings || stateOnly) && typeof p.media.state === 'string' && Object.hasOwn(audio, p.media.state) && audio[p.media.state];
+      const details = opsMediaDetails(readings);
+      return h('li', { class: p.state === 'failed' ? 'bad' : p.state === 'answered' || p.state === 'ended' ? 'ok' : '' },
+        h('div', { class: 'ops-context' }, h('span', { class: 'small muted' }, 'Leg ' + leg), h('b', null, opsLegLabel(p)),
+          statePill(p.state), Number.isInteger(p.code) && p.code > 0 && pill('SIP ' + p.code),
+          p.taken_over === true && pill('Taken over', 'info'), heard && pill(heard[0], heard[1])),
+        h('p', { class: 'muted' }, opsNodeName(p.node), p.site ? ', ' + p.site : ''),
+        details && h('details', null, h('summary', null, 'Relay measurements'), details));
+    })));
+}
+
+const packetCount = (n) => Number.isSafeInteger(n) && n >= 0;
+
+// A gap needs two arrivals. Accept the same nanosecond to duration range
+// as the relay and never round a small positive interval down to zero.
+function rtpGap(packets, ms) {
+  if (!packetCount(packets) || packets < 2 || !Number.isFinite(ms) || ms < 0.000001 || ms > 9223372036854.775) return null;
+  return ms < 0.001 ? '<0.001 ms' : fmt.n(ms) + ' ms';
+}
+
+function rtpGapNote() {
+  return h('p', { class: 'muted small' },
+    'The relay measures intervals between incoming audio packets, including normal spacing. Silence suppression can lengthen gaps. ' +
+    'Negotiated hold, kernel forwarding, source changes or failover can interrupt measurement. A gap alone cannot tell you what either party heard.');
+}
+
+function opsMediaReadings(media) {
+  if (!media) return null;
+  const counts = [media.from_caller, media.from_callee];
+  const measured = counts.every(packetCount);
+  const expected = !measured ? null : counts.every((n) => n > 0) ? 'two_way' : counts.some((n) => n > 0) ? 'one_way' : 'no_packets';
+  if (!measured || media.state !== expected) return null;
+  const gaps = [media.max_gap_from_caller_ms, media.max_gap_from_callee_ms];
+  const lost = [media.lost_from_caller, media.lost_from_callee];
+  return counts.map((packets, i) => {
+    const gap = rtpGap(packets, gaps[i]);
+    const loss = packets > 0 && packetCount(lost[i]) && (lost[i] > 0 || gap) ? lost[i] : null;
+    return { packets, gap, ms: gap ? gaps[i] : null, loss };
+  });
+}
+
+const opsSenders = ['From caller', 'From callee'];
+
+function opsMediaDetails(readings) {
+  if (!readings) return null;
+  return h('div', null,
+    h('div', { class: 'ops-counts' }, readings.map(({ packets, gap, loss }, i) =>
+      h('div', null, h('span', null, opsSenders[i]), h('strong', null, fmt.n(packets)), packets === 1 ? ' packet' : ' packets',
+        gap && h('span', null, 'Max RTP gap ' + gap),
+        loss !== null && h('span', null, 'Estimated missing packets ' + fmt.n(loss))))),
+    readings.some((r) => r.gap) && rtpGapNote());
+}
+
+// These are independent snapshots. Compare each sender with itself, never
+// add apparent losses or assume that two relays sampled the same interval.
+function opsDirectionCheck(rows, i) {
+  const values = rows.map(({ leg, readings }) => ({ leg, ...readings[i] }));
+  const empty = values.filter((v) => v.packets === 0);
+  if (empty.length) {
+    if (empty.length === values.length) return 'No packets seen. Check the sender, negotiated ports and media route.';
+    const where = empty.length === 1 ? 'leg ' + empty[0].leg : empty.length + ' legs';
+    return 'No packets on ' + where + '. Match the observation times and check the media route.';
+  }
+  // Only single out a leg if at least two values were recorded and a
+  // unique maximum exists. A lone sample or a tie cannot rank the legs.
+  const peak = (key) => {
+    const known = values.filter((v) => v[key] !== null).sort((a, b) => b[key] - a[key]);
+    if (known.length < 2 || known[0][key] === known[1][key]) return null;
+    if (key === 'ms' && known[0].gap === known[1].gap) return null;
+    return known[0].leg;
+  };
+  const loss = peak('loss'), gap = peak('ms');
+  if (values.some((v) => v.loss > 0)) {
+    return (loss ? 'Highest loss estimate on leg ' + loss + '.' : 'Estimated packet loss.') +
+      (gap && gap !== loss ? ' Longest gap on leg ' + gap + '.' : '') +
+      ' Check the RTP sequence and late arrivals.';
+  }
+  if (values.some((v) => v.gap)) {
+    return (gap ? 'Longest gap on leg ' + gap + '. ' : '') + 'Check packet spacing, pauses and relay scheduling.';
+  }
+  return 'Packet counts only. Check whether the relays sampled audio timing.';
+}
+
+function opsContinuity(parts, selected, incomplete) {
+  // The selected summary repeats a path leg. Older reports can contain
+  // that summary alone, with no reliable way to assign it to a node.
+  const relays = parts.filter(({ part }) => part.media != null);
+  const measured = relays.filter((row) => row.readings);
+  if (!measured.length && !selected) return null;
+  const rows = measured.length ? measured : [{ readings: selected }];
+  const cell = (r) => {
+    if (!r) return h('td', { class: 'muted' }, 'Unknown');
+    if (!r.packets) return h('td', { class: 'ops-attention' }, '0 packets');
+    return h('td', null,
+      h('b', null, r.gap ? r.gap + ' gap' : 'Gap unknown'),
+      h('span', { class: r.loss > 0 ? 'ops-attention' : '' }, r.loss === null ? 'Loss unknown' : fmt.n(r.loss) + ' missing'),
+      h('span', { class: 'muted' }, fmt.n(r.packets) + (r.packets === 1 ? ' packet' : ' packets')));
+  };
+  const compare = relays.length > 1 && measured.length > 0;
+  const checks = opsSenders.map((_, i) => opsDirectionCheck(rows, i));
+  return h('section', { class: 'ops-path ops-continuity', 'aria-label': 'Audio continuity' },
+    h('h4', null, 'Audio continuity'),
+    incomplete && h('p', { class: 'small' }, 'Some servers did not answer. Only the available records are shown.'),
+    parts.some(({ part }) => part.taken_over === true) &&
+      h('p', { class: 'small' }, 'A takeover can reset sampling. Check both owners for a break during the switch.'),
+    compare && h('table', { class: 'ops-compare', 'aria-label': 'Incoming packets by relay and sender' },
+      h('thead', null, h('tr', null, ['Relay leg', ...opsSenders].map((label) => h('th', { scope: 'col' }, label)))),
+      h('tbody', null, relays.map(({ part, leg, readings }) => h('tr', null,
+        opsLegHeading(part, leg),
+        cell(readings?.[0]), cell(readings?.[1]))))),
+    compare ? h('p', { class: 'muted small' }, 'Gaps are maximum intervals. Missing packets are estimates. Match streams and time windows before comparing legs. Never add the losses.') :
+      h('p', { class: 'muted small' }, measured.length ? 'Only leg ' + measured[0].leg + ' supplied usable counts.' : 'Only the selected relay has usable counts.'),
+    checks[0] === checks[1] ? h('p', { class: 'ops-next' }, h('b', null, 'Both directions'), checks[0]) :
+      h('div', { class: 'ops-checks' }, opsSenders.map((sender, i) =>
+        h('p', null, h('b', null, sender), checks[i]))));
+}
+
+// Keep decisions on the path leg that supplied them. A summary for the
+// whole call cannot fill in missing stages or confirm another leg's usage.
+function opsServiceEvidence(parts, incomplete) {
+  const policy = { authorised: 'Authorised', rejected: 'Rejected', error: 'Error', released: 'Release recorded',
+    pending: 'Pending when recorded', unknown: 'Unknown' };
+  const usage = { acknowledged: 'Acknowledged', rejected: 'Rejected', unanswered: 'Unanswered', unknown: 'Unknown' };
+  const known = (labels, value) => typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : null;
+  const entry = (name, result, attention) => h('div', null, h('b', null, name),
+    h('span', { class: attention ? 'ops-attention' : '' }, result));
+  const cell = (items) => items.length ? h('td', null, items) : h('td', { class: 'muted' }, 'No record');
+  const rows = [];
+  let edge = false, core = false, grant = false, acknowledged = false, outstanding = false;
+  for (const { part: p, leg } of parts) {
+    const closed = p.state === 'ended' || p.state === 'failed';
+    const setup = [], later = [];
+    if (p.function === 'pcscf' && (p.leg === 'orig' || p.leg === 'term')) {
+      const initial = known(policy, p.policy_initial), update = known(policy, p.policy_update);
+      if (!initial && !update) continue;
+      edge = true;
+      const decision = (title, value, result, superseded) => {
+        if (value === 'pending' && closed) result = 'Pending at close';
+        if (value === 'pending' && superseded) result = 'Pending at setup';
+        return entry(title, result, ['pending', 'error', 'rejected'].includes(value));
+      };
+      if (initial) setup.push(decision('Policy', p.policy_initial, initial, update));
+      if (update) later.push(decision('Policy update', p.policy_update, update));
+    } else if (p.function === 'scscf' && p.leg === 'orig') {
+      const granted = p.credit_initial === 'granted';
+      const refusal = known({ refused: 'Refused', unavailable: 'Unavailable' }, p.credit_end);
+      if (granted && refusal) continue;
+      if (closed && refusal) setup.push(entry('Credit', refusal, true));
+      if (granted) setup.push(entry('Credit', 'Granted'));
+      if (closed && p.credit_end === 'cut_off') later.push(entry('Credit', 'Cut off', true));
+      if (granted && closed) {
+        const final = known(usage, p.usage_final);
+        if (final) later.push(entry('Final usage', final, ['rejected', 'unanswered'].includes(p.usage_final)));
+        if (p.usage_final === 'acknowledged') acknowledged = true;
+        if (final && p.usage_outstanding === true) {
+          outstanding = true;
+          later.push(entry('Earlier usage', 'Unconfirmed at close', true));
+        }
+      }
+      if (!setup.length && !later.length) continue;
+      grant ||= granted;
+      core = true;
+    } else continue;
+    rows.push(h('tr', null, opsLegHeading(p, leg), cell(setup), cell(later)));
+  }
+  if (!rows.length) return null;
+  return h('section', { class: 'ops-path ops-services', 'aria-label': 'Policy and charging by leg' },
+    h('h4', null, 'Policy and charging by leg'),
+    incomplete && h('p', { class: 'small' }, 'Some servers did not answer. Only the available records are shown.'),
+    h('table', { class: 'ops-compare', 'aria-label': 'Service evidence by call leg' },
+      h('thead', null, h('tr', null, ['Call leg', 'At setup', 'Later records'].map(label => h('th', { scope: 'col' }, label)))),
+      h('tbody', null, rows)),
+    h('div', { class: 'ops-checks' },
+      edge && h('p', null, h('b', null, 'Policy check'),
+        'Verify radio bearer activation and bandwidth separately with the access network.'),
+      core && h('p', null, h('b', null, 'Charging check'),
+        acknowledged && 'An acknowledgement covers the final report only. ',
+        outstanding ? 'Reconcile earlier usage and the billed amount with the provider.' :
+          grant ? 'Verify the final usage response and billed amount with the provider.' :
+            'Review the credit request and reply with the charging service.')));
+}
+
+function opsCall(call, incomplete) {
+  const parts = Array.isArray(call.path) ? call.path.slice(0, 24).map((part, i) =>
+    part && typeof part === 'object' && !Array.isArray(part) ?
+      { part, leg: i + 1, readings: opsMediaReadings(part.media) } : null).filter(Boolean) : [];
+  const services = opsServiceEvidence(parts, incomplete);
+  const closed = call.state === 'ended' || call.state === 'failed';
+  const policy = {
+    authorised: ['Authorised', 'ok', 'Policy control granted the request. Check the access network for bearer activation.'],
+    rejected: ['Rejected', 'bad', 'Review the policy response and subscriber entitlement.'],
+    pending: closed ? ['Pending at close', 'warn', 'Check the policy exchange for this attempt.'] :
+      ['Pending', 'warn', 'Check for a delayed response from policy control.'],
+    error: ['Error', 'bad', 'Check connectivity to policy control and recent timeouts.'],
+    released: ['Release recorded', 'info', 'Check the policy decision at setup.'],
+  };
+  const charging = {
+    initial_grant: ['Initial grant', 'info', 'Confirm final settlement against the provider receipt.'],
+    refused: ['Refused', 'bad', 'Check the charging response before retrying.'],
+    unavailable: ['Unavailable', 'bad', 'Check the charging service and outstanding requests.'],
+    cut_off: ['Cut off', 'warn', 'Review the last grant and any failed renewal.'],
+  };
+  const step = (title, [label, tone, note], extra) => h('li', { class: tone },
+    h('div', { class: 'ops-context' }, h('b', null, title), pill(label, tone)), extra, h('p', { class: 'muted' }, note));
+  const evidence = (labels, value, fallback) => typeof value === 'string' && Object.hasOwn(labels, value) ?
+    labels[value] : ['Unknown', '', fallback];
+  const media = call.media || {};
+  const selected = opsMediaReadings(media);
+  const observed = opsMediaDetails(selected);
+  const audio = {
+    two_way: ['Packets both ways', 'ok', 'The relay saw traffic from both parties. Speech quality is unverified.'],
+    one_way: ['One direction only', 'warn', 'Check the missing sender, negotiated address and return path.'],
+    no_packets: ['No packets', 'warn', 'Check the negotiated ports, relay allocation and firewall.'],
+  };
+  return h('section', { class: 'card flat ops-block' },
+    h('div', { class: 'ops-context' }, h('h3', null, 'Latest call'), statePill(call.state),
+      Number.isInteger(call.code) && call.code > 0 && pill('SIP ' + call.code)),
+    h('p', { class: 'muted small' }, 'Started ', opsTime(call.at)),
+    h('ul', { class: 'ops-steps' },
+      step('Voice reservation', evidence(policy, call.policy, 'No policy result available for this call.')),
+      step('Audio at the relay', evidence(audio, observed ? media.state : '', 'No reliable packet counts available.'), observed),
+      step('Charging', evidence(charging, call.charging, 'No charging outcome available.'))),
+    services,
+    opsContinuity(parts, selected, incomplete),
+    opsPath(parts));
+}
+
+function opsChange(r) {
+  const change = r.change || {};
+  const failed = change.state === 'near_failure';
+  const reference = failed ? r.last_failure : r.last_call;
+  const seconds = (Date.parse(reference?.at) - Date.parse(change.at)) / 1000;
+  const near = (failed || change.state === 'near_call') && Number.isSafeInteger(change.id) &&
+    change.id > 0 && seconds >= 0 && seconds <= 15 * 60;
+  // Display a comparison only for a verified adjacent pair on the selected
+  // member. Older servers send the save time alone. Never print unknown keys.
+  const labels = new Map([
+    ['accounts', 'SIP accounts'], ['admission', 'Admission'], ['cluster', 'Cluster'], ['diameter', 'Diameter'],
+    ['hosts', 'Host names'], ['icscf', 'I-CSCF'], ['ims', 'IMS'], ['listeners', 'Listeners'], ['media', 'Media'],
+    ['overload', 'Overload'], ['pcscf', 'P-CSCF'], ['performance', 'Performance'], ['routing', 'Routing'],
+    ['scscf', 'S-CSCF'], ['sip_guard', 'SIP guard'], ['sms', 'SMS'], ['tas', 'Subscriber services'],
+    ['timers', 'Timers'], ['turn', 'TURN'],
+  ]);
+  const sections = change.sections;
+  const compared = near && change.id > 1 && change.previous_id === change.id - 1 &&
+    Array.isArray(sections) && sections.length <= labels.size && sections.every((key) => labels.has(key)) &&
+    new Set(sections).size === sections.length;
+  return h('section', { class: 'card flat ops-block' }, h('h3', null, 'Configuration history'),
+    near && h('div', { class: 'ops-context' },
+      pill('Version ' + change.id, 'info'), h('span', { class: 'small' }, opsTime(change.at))),
+    h('p', null, near ? 'A version was saved on ' + (r.node || 'the selected server') + ' ' +
+      (seconds < 1 ? 'within a second of ' : fmt.dur(seconds) + ' before ') + (failed ? 'the failure.' : 'call setup.') :
+      change.state === 'none' ? 'No new version found in the preceding 15 minutes.' : 'No configuration evidence available.'),
+    near && failed && change.during_attempt === true &&
+      h('p', { class: 'warn' }, 'This attempt had already started when the version was saved.'),
+    compared && h('div', null, h('b', null, 'Changes from version ' + change.previous_id + ' to ' + change.id),
+      sections.length ? h('div', { class: 'ops-context' }, sections.map((key) => pill(labels.get(key), 'info'))) :
+        h('p', null, 'No visible differences in the call settings compared.')),
+    near && !compared && h('p', null, 'A comparison with the previous version is unavailable.'),
+    near && h('p', { class: 'muted small' }, 'Check the affected call path and timing before attributing a cause.'),
+    h('div', null, h('a', { href: '#/config/history' }, 'Review versions')));
+}
+
+function operationsResult(r) {
+  if (!r?.registration || !Array.isArray(r.faults) || !Array.isArray(r.limits)) throw new Error('Incomplete lookup');
+  const failure = r.last_failure;
+  const related = r.faults.filter((f) => f && f.step !== 'configuration' && (!failure ||
+    ['at', 'step', 'summary', 'action', 'code'].some((key) => f[key] !== failure[key])));
+  const limits = r.limits.filter((line) => typeof line === 'string' && line);
+  // A cluster's servers are all asked for their part of the calls.
+  const asked = Number.isInteger(r.servers?.asked) && Number.isInteger(r.servers?.answered) ? r.servers : null;
+  return h('div', { class: 'ops-result' },
+    h('div', { class: 'ops-context' }, h('h2', null, asked ? 'Evidence from ' + fmt.n(asked.answered) + ' of ' + fmt.n(asked.asked) + ' servers' : 'Evidence on this node'),
+      asked && asked.answered < asked.asked && pill('Incomplete', 'warn'),
+      pill(r.node || 'Node unknown', 'info'), h('span', null, r.site || 'Site unknown'),
+      h('span', { class: 'muted small' }, opsTime(r.at))),
+    h('div', { class: 'ops-columns' },
+      h('div', { class: 'ops-side' },
+        failure ? opsFault(failure, true, r.last_call) : h('section', { class: 'card flat ops-block ops-diagnosis' },
+          h('h3', null, 'Last failed call'), h('p', null, 'No matching failure in the records available here.')),
+        r.last_call ? opsCall(r.last_call, asked && asked.answered < asked.asked) : h('section', { class: 'card flat ops-block' },
+          h('h3', null, 'Latest call'), h('p', null, asked ? 'No matching call in the records of the servers that answered. Check the retention window.' :
+            'No matching call available on this node. Check the serving node and retention window.')),
+        related.length > 0 && h('section', { class: 'card flat ops-block' }, h('h3', null, 'Related observations'),
+          h('ul', { class: 'ops-steps' }, related.map((f) => opsFault(f, false))))),
+      h('div', { class: 'ops-side' }, opsRegistration(r.registration),
+        operationsAdmin() && r.change?.state !== 'restricted' && opsChange(r),
+        limits.length > 0 && h('aside', { class: 'callout info' }, h('b', null, 'Evidence limits'),
+          h('ul', null, limits.map((line) => h('li', null, line)))))));
+}
+
+PAGES.operations = (page) => {
+  const heading = phead({ eyebrow: 'Operations', title: 'Number lookup',
+    lead: 'Check registration, the latest call and the last failure, as every server recorded them.',
+    actions: operationsAdmin() && h('a', { class: 'btn btn-ghost', href: '#/routing/test' }, 'Simulate a route') });
+  heading.className += ' ops-header';
+  if (!operationsRead()) {
+    page.replaceChildren(heading, h('main', null, h('div', { class: 'shell', role: 'alert' }, 'This account cannot look up numbers.')));
+    return;
+  }
+  const me = state.me, node = state.node;
+  const input = h('input', { type: 'tel', maxlength: 48, required: true, autocomplete: 'off', spellcheck: 'false',
+    placeholder: '+44 7700 900123', 'aria-describedby': 'ops-help' });
+  const submit = h('button', { type: 'submit', class: 'btn btn-blue' }, 'Look up number');
+  const hint = 'Enter a UK or international number. This check sends no calls or messages.';
+  const status = h('p', { id: 'ops-help', class: 'muted', role: 'status', 'aria-live': 'polite' }, hint);
+  const out = h('section', { class: 'ops-result', 'aria-label': 'Number lookup results' });
+  let serial = 0;
+  const current = () => me === state.me && state.node === node && operationsRead() && input.isConnected;
+  const reset = () => {
+    serial++;
+    submit.disabled = false;
+    input.removeAttribute('aria-invalid');
+    out.replaceChildren();
+    out.setAttribute('aria-busy', 'false');
+    status.textContent = hint;
+    status.setAttribute('role', 'status');
+  };
+  const error = (text) => {
+    status.setAttribute('role', 'alert');
+    status.textContent = text;
+  };
+  // No URL parameter, storage, clipboard or background polling for this number.
+  // A changed input, node, page or session also invalidates a pending result.
+  const lookup = async (e) => {
+    e.preventDefault();
+    if (!current() || submit.disabled) return;
+    reset();
+    const token = serial, number = lookupNumber(input.value);
+    if (!number) {
+      error('Enter a UK number or a full international number with its country code.');
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
+    submit.disabled = true;
+    out.setAttribute('aria-busy', 'true');
+    status.textContent = 'Checking the records…';
+    try {
+      const result = await api.post('/api/v1/operations/lookup', { number });
+      if (token !== serial || !current()) return;
+      out.replaceChildren(operationsResult(result));
+      status.textContent = 'Lookup complete. Results are a snapshot.';
+    } catch (err) {
+      if (token !== serial || !current()) return;
+      // A proxy error can reflect request data. Keep it out of the page.
+      error(({ 400: 'Check the number and country code.', 403: 'This account cannot look up numbers.',
+        429: 'Too many requests. Wait before trying again.' })[err.status] ||
+        'Lookup unavailable. Check the selected node and try again.');
+    } finally {
+      if (token === serial) {
+        submit.disabled = false;
+        out.setAttribute('aria-busy', 'false');
+      }
+    }
+  };
+  input.addEventListener('input', reset);
+  const form = h('form', { class: 'ops-query', autocomplete: 'off', onsubmit: lookup },
+    field('Telephone number', input), submit,
+    btn('Clear', 'btn-ghost', () => { input.value = ''; reset(); input.focus(); }));
+  page.replaceChildren(heading, h('main', null, h('div', { class: 'shell ops' },
+    h('div', { class: 'card ops-search' }, form, status), out)));
+};
+
+
+// Fixture-only wrapper. The copied number lookup is unchanged. The picker
+// supplies a read-only example number. No call to a native fetch is possible.
+const services = [
+  ['usage', 'Earlier usage unconfirmed', 'On leg 2, the final report was acknowledged. An earlier report still needed confirmation when the call closed.'],
+  ['policy', 'Policy refused at setup', 'The access edge recorded both a policy refusal and a media negotiation failure. Check the decision and the requested audio settings.'],
+  ['grant', 'Initial credit granted', 'This call is active. The initial grant tells us nothing about the final amount.'],
+  ['cutoff', 'Credit cut off', 'The call connected. Compare the initial credit grant with the later cutoff and the report of usage.'],
+  ['unanswered', 'No final usage reply', 'The final usage report had no recorded reply. The policy update was still pending when the call closed.'],
+  ['rejected', 'Final usage rejected', 'Check the provider response on leg 2. Leg 1 records a policy release with no setup decision.'],
+  ['refused', 'Initial credit refused', 'Leg 2 shows a refused request before the call connected.'],
+  ['unavailable', 'Charging unavailable', 'The charging service was unavailable at setup. Check the service connection and unanswered requests.'],
+];
+const older = [
+  ['gaps', 'Compare relay gaps', 'Earlier records have no service history by leg. Compare the longest gap for each sender across relays.'],
+  ['one', 'One-way audio', 'Compare the counts from the callee. Two relays recorded no packets in that direction.'],
+  ['partial', 'Incomplete handover records', 'One server did not answer. A takeover can leave gaps in the available measurements.'],
+  ['counts', 'Older packet counters', 'The relays recorded packet counts. The gap and loss estimates are missing.'],
+  ['empty', 'No media measurements', 'The available records provide no reliable packet counts.'],
+  ['quiet', 'Zero packets recorded', 'Each reporting relay measured zero packets from both parties.'],
+  ['carrier', 'Carrier route failure', 'The outgoing leg also recorded SIP 503. Check local and carrier records before assigning a cause.'],
+];
+const examples = [...services, ...older];
+const menu = document.getElementById('case');
+for (const [title, choices] of [['Policy and charging',services], ['Earlier records',older]]) {
+  const group = document.createElement('optgroup');
+  group.label = title;
+  for (const [id, name] of choices) group.append(new Option(name, id));
+  menu.append(group);
+}
+const sampleNumber = () => '+44 7700 900' + (menu.selectedIndex < services.length ?
+  130 + menu.selectedIndex : 123 + menu.selectedIndex - services.length);
+
+function sample(id) {
+  const through = (caller, callee, gapOut, gapBack, missingOut, missingBack) => ({
+    state: 'two_way', from_caller: caller, from_callee: callee,
+    max_gap_from_caller_ms: gapOut, max_gap_from_callee_ms: gapBack,
+    lost_from_caller: missingOut, lost_from_callee: missingBack
+  });
+  const left = through(2850, 2843, 25.875, 146.25, 0, 7);
+  const right = through(2839, 2850, 241.125, 24.625, 11, 0);
+  const leg = (node, site, role, side, media) =>
+    ({node, site, function: role, leg: side, state: 'ended', media});
+  const path = [
+    leg('edge-west', 'West', 'pcscf', 'orig', left),
+    leg('core-west', 'West', 'scscf', 'orig', through(2850, 2843)),
+    leg('core-east', 'East', 'scscf', 'term'),
+    leg('edge-east', 'East', 'pcscf', 'term', right),
+  ];
+  const call = {at:'2026-12-31T11:57:30Z', state:'ended', policy:'authorised', charging:'initial_grant', path};
+  const r = {
+    at: '2026-12-31T12:00:00Z', site:'West', node:'edge-west',
+    servers:{asked:4, answered:4},
+    registration:{node:'core-west', site:'West', state:'registered', contacts:1, source:'replica'},
+    last_call:call, change:{state:'restricted'}, faults:[],
+    limits:[
+      'Registration records describe unexpired bindings. They do not prove that a phone is reachable.',
+      'Call history covers the latest 5,000 completed legs of each server asked.',
+      'Media policy answers do not confirm radio bandwidth. Packet counts, estimated sequence loss and gaps between arrivals describe one relay leg. They cannot establish what a phone played. An initial credit grant does not confirm final billing.'
+    ]
+  };
+  if (services.some(([name])=>id===name)) {
+    const [edge, core] = path;
+    edge.policy_initial = 'authorised';
+    edge.policy_update = 'released';
+    call.policy = 'released';
+    core.credit_initial = 'granted';
+    core.usage_final = 'acknowledged';
+    for (const p of path) if (p.media) p.media = through(2850,2850,23.25,24.375,0,0);
+    if (['policy','refused','unavailable'].includes(id)) {
+      const decision = id === 'policy';
+      const code = decision ? 488 : id === 'refused' ? 402 : 503;
+      path.splice(decision ? 1 : 2);
+      for (const p of path) { delete p.media; p.state='failed'; p.code=code; }
+      delete core.credit_initial;
+      delete core.usage_final;
+      delete edge.policy_update;
+      if (decision) edge.policy_initial = 'rejected';
+      else core.credit_end = id;
+      Object.assign(call,{state:'failed', code, policy:edge.policy_initial, charging:decision?'unknown':id});
+      r.last_failure = {at:'2026-12-31T11:57:34Z', step:decision?'media negotiation':'charging', code, latest:true,
+        summary:decision?'The offered session was not accepted.':'Online charging prevented the call.',
+        action:decision?'Compare codecs and media security requirements at both ends.':'Review the initial credit request and charging service availability.'};
+      if (decision) r.faults.push({at:r.last_failure.at, step:'policy',
+        summary:'The latest call recorded a policy refusal or error.',
+        action:'Check policy connectivity and the subscriber’s media entitlement.'});
+    } else if (id === 'usage') {
+      core.usage_outstanding = true;
+      core.taken_over = true;
+      r.servers = {asked:5, answered:4, missing:['core-old']};
+      r.limits.push('No answer from core-old. Records held only there are missing.');
+    } else if (id === 'grant') {
+      call.state = 'answered';
+      for (const p of path) p.state = 'answered';
+      call.policy = edge.policy_initial;
+      delete edge.policy_update;
+      delete core.usage_final;
+    } else if (id === 'cutoff') {
+      call.charging = core.credit_end = 'cut_off';
+      r.faults.push({at:'2026-12-31T11:58:27Z', step:'charging',
+        summary:'Charging control ended an answered call.',action:'Check the last grant and renewal result.'});
+    } else if (id === 'unanswered') {
+      call.policy = edge.policy_update = 'pending';
+      core.usage_final = 'unanswered';
+    } else if (id === 'rejected') {
+      delete edge.policy_initial;
+      core.usage_final = 'rejected';
+    }
+  } else switch (id) {
+    case 'gaps':
+      break;
+    case 'one':
+      path[0].media = {state:'one_way', from_caller:2850, from_callee:0, max_gap_from_caller_ms:23.25, lost_from_caller:0};
+      path[1].media = {state:'one_way', from_caller:2850, from_callee:0};
+      path[3].media = through(2850, 2850, 22.25, 25.125, 0, 0);
+      r.faults.push({at:'2026-12-31T11:58:27Z', step:'media',
+        summary:'The selected relay leg saw packets in one direction only.',
+        action:'Check both senders, negotiated ports and the return route.'});
+      break;
+    case 'partial':
+      r.servers = {asked:5, answered:4, missing:['edge-old']};
+      r.limits.push('The call path may be incomplete. The previous edge did not respond.');
+      path[3].taken_over = true;
+      path[3].media = {state:'unknown'};
+      r.faults.push({at:'2026-12-31T11:58:03Z', step:'cluster',
+        summary:'This server lost contact with edge-old around this call.',
+        action:'Check that server and the path to it. Another server took a part of the call over.'});
+      break;
+    case 'counts':
+      path[0].media = through(2850, 2843);
+      path[3].media = through(2839, 2850);
+      break;
+    case 'empty':
+      for (const p of path) delete p.media;
+      call.policy = call.charging = 'unknown';
+      break;
+    case 'quiet':
+      for (const p of path) if (p.media) p.media = {state:'no_packets', from_caller:0, from_callee:0};
+      break;
+    case 'carrier':
+      path.splice(1, 3, leg('core-west', 'West', 'scscf', 'exit'));
+      for (const p of path) { delete p.media; p.state='failed'; p.code=503; }
+      Object.assign(call,{state:'failed', code:503, policy:'unknown', charging:'unknown'});
+      r.last_failure = {at:'2026-12-31T11:57:34Z',step:'signalling',code:503,latest:true,
+        summary:'A server could not complete the request.',action:'Check service health, capacity and upstream availability.'};
+      break;
+    default: throw Error('Unknown sample');
+  }
+  call.media = path[0].media || {state:'unknown'};
+  return r;
+}
+
+let lookups = 0;
+const fetch = async (path, options) => {
+  if (path !== '/api/v1/operations/lookup' || options.method !== 'POST' ||
+      options.headers['X-Hyperion-Node'] !== 'edge-west' || options.headers['X-Hyperion-CSRF'] !== '1' ||
+      options.body !== JSON.stringify({number:sampleNumber().replaceAll(' ','')})) {
+    throw Error('Offline example unavailable');
+  }
+  lookups++;
+  const text = JSON.stringify(sample(menu.value));
+  return {ok:true, status:200, text:async () => text};
+};
+Object.defineProperty(window, 'fetch', {value:fetch, writable:false, configurable:false});
+state.node = 'edge-west';
+state.me = {role:'key', scopes:['read']};
+const page = document.getElementById('page');
+PAGES.operations(page);
+const form = page.querySelector('.ops-query');
+const telephone = form.querySelector('input');
+telephone.readOnly = true;
+telephone.setAttribute('aria-description','Read-only example number. Choose a different sample above to change it.');
+function fill() {
+  telephone.value = sampleNumber();
+  telephone.dispatchEvent(new Event('input'));
+}
+function choose() {
+  document.getElementById('lab-note').textContent = examples[menu.selectedIndex][2];
+  fill();
+  form.requestSubmit();
+}
+form.addEventListener('submit', e => {
+  e.preventDefault();
+  if (telephone.value !== sampleNumber()) fill();
+}, true);
+menu.addEventListener('change', choose);
+choose();
+
+})();</script>
+</body>
+</html>

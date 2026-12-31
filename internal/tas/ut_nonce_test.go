@@ -2,6 +2,7 @@ package tas
 
 import (
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -83,4 +84,30 @@ func TestUtServerBounds(t *testing.T) {
 	if srv.ReadHeaderTimeout == 0 || srv.ReadTimeout == 0 || srv.WriteTimeout == 0 || srv.IdleTimeout == 0 || srv.MaxHeaderBytes == 0 {
 		t.Fatalf("Ut server without bounds: %+v", srv)
 	}
+}
+
+// A handset may start bootstrapping as soon as Start returns. Use an
+// ephemeral port so this checks the listener of this instance only.
+func TestUtReadyAtStart(t *testing.T) {
+	c := config.Default()
+	c.ApplyDefaults()
+	c.Data.Dir = t.TempDir()
+	c.TAS.Ut.Listen = "127.0.0.1:0"
+	c.TAS.BuiltinVoice = new(bool)
+	s, err := New(core.NewEnv(c, slog.New(slog.DiscardHandler), nil, events.NewBus(16), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if s.utSrv == nil || s.utSrv.Addr == c.TAS.Ut.Listen {
+		t.Fatal("Ut did not report a bound listener at startup")
+	}
+	conn, err := net.DialTimeout("tcp", s.utSrv.Addr, time.Second)
+	if err != nil {
+		t.Fatalf("Ut not listening at startup: %v", err)
+	}
+	conn.Close()
 }

@@ -60,9 +60,10 @@ func readMessage(br *bufio.Reader) (string, error) {
 }
 
 // ueServer is a phone's TLS server. Its first connection reads the
-// requests sent on it and hands them over; with drop set, it is closed
-// after the first one. Later connections are accepted and stalled: the
-// ClientHello is never answered.
+// requests sent on it and hands them over; with drop set, the first one is
+// answered with a 100 and the connection closed (without the 100 the
+// request would go out again on another one, connlost_test.go). Later
+// connections are accepted and stalled: the ClientHello is never answered.
 func ueServer(t *testing.T, drop bool) (netip.AddrPort, <-chan string, *atomic.Int32) {
 	t.Helper()
 	conf := serverTLS(t)
@@ -91,16 +92,33 @@ func ueServer(t *testing.T, drop bool) (netip.AddrPort, <-chan string, *atomic.I
 					if err != nil {
 						return
 					}
-					got <- m
 					if drop {
+						if req, err := sip.Parse([]byte(m)); err == nil {
+							_, _ = tc.Write(sip.NewResponse(req, 100, "", "").Bytes())
+						}
 						tc.Close()
+						got <- m
 						return
 					}
+					got <- m
 				}
 			}()
 		}
 	}()
 	return ln.Addr().(*net.TCPAddr).AddrPort(), got, &conns
+}
+
+// trying waits for the 100 of a phone that then drops its connection.
+func trying(t *testing.T, seen <-chan string) {
+	t.Helper()
+	select {
+	case s := <-seen:
+		if !strings.Contains(s, "100") {
+			t.Fatalf("got %q, want the phone's 100", s)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no 100 from the phone")
+	}
 }
 
 func invite(via, branch, callID string) *sip.Message {
@@ -140,7 +158,11 @@ func TestResponseMustMatchTheRequest(t *testing.T) {
 	branch := sip.NewBranch()
 	via := "SIP/2.0/TLS " + l.LocalAddr().String()
 	if _, err := tl.Send(invite(via, branch, "x1"), branch, l, transport.Target{Proto: "TLS", Addr: ue}, txn.ClientEvents{
-		Response: func(_ *txn.ClientTx, r *sip.Message) { finals <- r.StatusCode },
+		Response: func(_ *txn.ClientTx, r *sip.Message) {
+			if r.StatusCode != 100 { // the phone's (trying)
+				finals <- r.StatusCode
+			}
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +171,7 @@ func TestResponseMustMatchTheRequest(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("INVITE not delivered")
 	}
+	trying(t, seen)
 	time.Sleep(200 * time.Millisecond) // the phone has dropped the flow
 	// cli shares the phone's address; other does not.
 	cli, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
@@ -239,16 +262,9 @@ func TestDatagramAnswerFromTheDestination(t *testing.T) {
 		seen <- m.Summary()
 		tl.Receive(nopHandler{}, m)
 	}
-	udp, err := tm.Listen(transport.ListenerConfig{Name: "p", Proto: "UDP", Addr: netip.MustParseAddrPort("127.0.0.1:0"), Workers: 1}, h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The node's TCP listener on the same address and port, and another
-	// UDP port of the node.
-	tcp, err := tm.Listen(transport.ListenerConfig{Name: "p-tcp", Proto: "TCP", Addr: udp.LocalAddr()}, h)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The node's TCP listener on the address and port of its UDP one, and
+	// another UDP port of the node.
+	udp, tcp := listenBoth(t, tm, false, h)
 	elsewhere, err := tm.Listen(transport.ListenerConfig{Name: "q", Proto: "UDP", Addr: netip.MustParseAddrPort("127.0.0.1:0"), Workers: 1}, h)
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +359,11 @@ func TestDatagramAnswerDoesNotHoldTheReader(t *testing.T) {
 	branch := sip.NewBranch()
 	via := "SIP/2.0/TLS " + l.LocalAddr().String()
 	if _, err := tl.Send(invite(via, branch, "x8"), branch, l, transport.Target{Proto: "TLS", Addr: ue}, txn.ClientEvents{
-		Response: func(_ *txn.ClientTx, r *sip.Message) { finals <- r.StatusCode },
+		Response: func(_ *txn.ClientTx, r *sip.Message) {
+			if r.StatusCode != 100 { // the phone's (trying)
+				finals <- r.StatusCode
+			}
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -352,6 +372,7 @@ func TestDatagramAnswerDoesNotHoldTheReader(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("INVITE not delivered")
 	}
+	trying(t, seen)
 	time.Sleep(200 * time.Millisecond) // the phone has dropped the flow
 	cli, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
 	if err != nil {

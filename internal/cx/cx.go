@@ -82,7 +82,15 @@ func (c *Client) request(cmd uint32) *d.Message {
 var ErrNoHSS = errors.New("cx: HSS unreachable")
 
 func (c *Client) send(ctx context.Context, m *d.Message) (*d.Message, error) {
-	ans, err := c.Node.Send(ctx, m)
+	return c.sendTo(ctx, m, false)
+}
+
+func (c *Client) sendTo(ctx context.Context, m *d.Message, direct bool) (*d.Message, error) {
+	send := c.Node.Send
+	if direct {
+		send = c.Node.SendDirect
+	}
+	ans, err := send(ctx, m)
 	if err != nil {
 		if errors.Is(err, d.ErrNoRoute) {
 			return nil, ErrNoHSS
@@ -208,6 +216,7 @@ func (c *Client) MAR(ctx context.Context, impi, impu, serverName, scheme string,
 
 // SAA is the Server-Assignment answer.
 type SAA struct {
+	Serving            *ServingBinding
 	OriginHost         string
 	PCSCFRestoration   bool
 	Result             Result
@@ -224,6 +233,10 @@ type SAA struct {
 // SAR tells the HSS about a registration state change and fetches the
 // user profile.
 func (c *Client) SAR(ctx context.Context, impi, impu, serverName string, sat uint32, dataAvailable bool, pcscfRestoration bool) (*SAA, error) {
+	return c.assignment(ctx, impi, impu, serverName, sat, dataAvailable, pcscfRestoration, false, nil)
+}
+
+func (c *Client) assignment(ctx context.Context, impi, impu, serverName string, sat uint32, dataAvailable, pcscfRestoration, serving bool, backup *ServingBinding) (*SAA, error) {
 	if pcscfRestoration && sat != SATUnregisteredUser && sat != SATAdministrativeDereg {
 		return nil, errors.New("cx: invalid Server-Assignment-Type for P-CSCF restoration")
 	}
@@ -236,6 +249,12 @@ func (c *Client) SAR(ctx context.Context, impi, impu, serverName string, sat uin
 		}
 	}
 	m := c.request(d.CmdServerAssignment)
+	if serving {
+		m.Add(servingFeature())
+		if backup != nil {
+			m.Add(backup.group())
+		}
+	}
 	// TS 29.229 clauses 6.3.63 and 7.2: discover Cx support without
 	// requiring the feature, and require it on a request that uses it.
 	if sat == SATNoAssignment || pcscfRestoration {
@@ -259,12 +278,15 @@ func (c *Client) SAR(ctx context.Context, impi, impu, serverName string, sat uin
 	if pcscfRestoration {
 		m.Add(d.SARFlags.U32(1))
 	}
-	ans, err := c.send(ctx, m)
+	ans, err := c.sendTo(ctx, m, serving)
 	if err != nil {
 		return nil, err
 	}
 	out := &SAA{Result: resultOf(ans), IMPI: ans.Str(d.UserName), UserData: ans.Find(d.CxUserData).Bytes(),
 		WildcardedIdentity: ans.Str(d.WildcardedPSI), OriginHost: ans.OriginHostValue()}
+	if serving && sat == SATUnregisteredUser {
+		out.Serving = c.restoredBinding(ans)
+	}
 	if wire != impi && out.Result.Success() {
 		if err := verifyEcho(ans, wire, ""); err != nil {
 			return nil, err

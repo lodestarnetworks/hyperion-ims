@@ -9,8 +9,9 @@ type PoolTraffic struct {
 	Pool string
 
 	// User-space RTP: accepted on the RTP socket, and successfully written
-	// (including injected audio). Bytes are UDP payload bytes on the wire.
+	// (including injected audio and local hops). Bytes count RTP payloads including headers.
 	RTPPacketsIn, RTPBytesIn, RTPPacketsOut, RTPBytesOut uint64
+	LocalPackets                                         uint64 // subset delivered directly to another anchoring
 
 	// User-space datagrams including RTCP. SourceDrops covers datagrams
 	// from elsewhere than the party. NoPeer covers an unknown or refused
@@ -44,7 +45,7 @@ type trafficShard struct {
 	sourceDrops, srtpDrops, noPeerDrops, writeErrors, readErrors atomic.Uint64
 	sequenceGaps, lossCorrections, jitterMicros, jitterSamples   atomic.Uint64
 	kernelPackets, kernelBytes                                   atomic.Uint64
-	nonMediaDrops, destinationRefused                            atomic.Uint64
+	nonMediaDrops, destinationRefused, localPackets              atomic.Uint64
 	_                                                            [64]byte
 }
 
@@ -59,6 +60,7 @@ func (r *Relay) Traffic() []PoolTraffic {
 		p.Pool = pool.label
 		for j := range pool.traffic {
 			s := &pool.traffic[j]
+			p.LocalPackets += s.localPackets.Load()
 			p.RTPPacketsIn += s.packetsIn.Load()
 			p.RTPBytesIn += s.bytesIn.Load()
 			p.RTPPacketsOut += s.packetsOut.Load()

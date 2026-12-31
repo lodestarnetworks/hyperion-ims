@@ -35,23 +35,24 @@ type dialog struct {
 	answer  []byte // the SDP answer to a call we made
 	term    bool   // a call we make to a subscriber as the network (no ;orig)
 
-	mu       sync.Mutex
-	order    sync.Mutex // orderedRequest: a CSeq and the state its body reports
-	cseq     uint32
-	lastAck  atomic.Uint32 // highest CSeq acknowledged
-	seGen    int           // session timer generation (sessiontimer.go)
-	counted  atomic.Bool   // among the sessions (sessionStats)
-	acked    chan struct{}
-	ackOnce  sync.Once
-	ended    chan struct{}
-	endOnce  sync.Once
-	endedBy  string
-	onEnd    []func(by string)
-	onSub    func(r *proxy.Request) // in-dialog SUBSCRIBE (refresh)
-	ussi     *ussdSession
-	reinvite func(r *proxy.Request) bool
-	onMedia  func()             // after the media changed by a re-INVITE or UPDATE
-	early    *earlyAnnouncement // provisional dialog, never answered
+	mu             sync.Mutex
+	order          sync.Mutex // orderedRequest: a CSeq and the state its body reports
+	cseq           uint32
+	lastAck        atomic.Uint32 // highest CSeq acknowledged
+	seGen          int           // session timer generation (sessiontimer.go)
+	shutdownHangup atomic.Bool   // this dialog has its own hang-up scheduled at shutdown
+	counted        atomic.Bool   // among the sessions (sessionStats)
+	acked          chan struct{}
+	ackOnce        sync.Once
+	ended          chan struct{}
+	endOnce        sync.Once
+	endedBy        string
+	onEnd          []func(by string)
+	onSub          func(r *proxy.Request) // in-dialog SUBSCRIBE (refresh)
+	ussi           *ussdSession
+	reinvite       func(r *proxy.Request) bool
+	onMedia        func()             // after the media changed by a re-INVITE or UPDATE
+	early          *earlyAnnouncement // provisional dialog, never answered
 	// vetted: the dialog is one a legacy source began (legacySource),
 	// whose address the configuration gives, so the TAS's requests may go
 	// to it on loopback or at a port of this node's own address.
@@ -163,8 +164,11 @@ func (d *dialog) finish(by string) (first bool) {
 		d.mu.Lock()
 		d.endedBy = by
 		hooks := d.onEnd
-		d.mu.Unlock()
+		d.onEnd = nil
+		// A transfer registering its hook after this snapshot must see
+		// done() immediately, even if this goroutine pauses here.
 		close(d.ended)
+		d.mu.Unlock()
 		d.t.dialogs.Delete(d.id)
 		if d.counted.Load() {
 			d.t.sessions.ended(time.Now())
@@ -210,7 +214,9 @@ func (t *TAS) placedOver(callID, local, remote string) {
 
 func (d *dialog) whenEnded(f func(by string)) {
 	d.mu.Lock()
-	d.onEnd = append(d.onEnd, f)
+	if !d.done() {
+		d.onEnd = append(d.onEnd, f)
+	}
 	d.mu.Unlock()
 }
 

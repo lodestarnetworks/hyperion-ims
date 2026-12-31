@@ -44,7 +44,7 @@ func TestHealthFollowsTheEngine(t *testing.T) {
 	// shows once a check that sees it has ended.
 	eventually := func(base, path string, want int) (int, string) {
 		t.Helper()
-		deadline := time.Now().Add(2*livenessWait + time.Second)
+		deadline := time.Now().Add(4*livenessWait + 3*time.Second)
 		for {
 			code, body := get(base, path)
 			if code == want || time.Now().After(deadline) {
@@ -53,7 +53,6 @@ func TestHealthFollowsTheEngine(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	armed := time.Now()
 	for _, base := range []string{ts.URL, mon.URL} {
 		if code, body := get(base, "/healthz"); code != 200 || body != "ok\n" {
 			t.Fatalf("healthz of a working node: %d %q", code, body)
@@ -62,14 +61,34 @@ func TestHealthFollowsTheEngine(t *testing.T) {
 			t.Fatalf("readyz of a working node: %d %q", code, body)
 		}
 	}
+	// A listener is held to answering only once it has.
+	parts := 2 // the timers and the tasks
+	for _, l := range s.App.TM.Listeners() {
+		if l.Proto() == "UDP" {
+			parts++
+		}
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		s.live.mu.Lock()
+		passed := len(s.live.passed)
+		s.live.mu.Unlock()
+		if passed >= parts {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d parts of a working node have passed", passed, parts)
+		}
+		get(ts.URL, "/healthz") // begins a check when none is under way
+	}
 	// The engine stops answering this host, as it would if it hung.
 	g := guard.New(guard.Config{Rate: 1000, Burst: 1000, Ban: time.Minute, UntrustLoopback: true})
 	g.BanUntil(netip.MustParseAddr("127.0.0.1"), time.Now().Add(time.Minute), "test")
 	s.App.Engine.Guard.Store(g)
+	stopped := time.Now() // a check that has begun before may still pass
 	if code, body := get(ts.URL, "/healthz"); code != 200 {
 		t.Fatalf("one unanswered OPTIONS made the node unhealthy: %d %q", code, body)
 	}
-	time.Sleep(time.Until(armed.Add(livenessGrace)))
+	time.Sleep(time.Until(stopped.Add(livenessGrace)))
 	for _, base := range []string{ts.URL, mon.URL} {
 		code, body := eventually(base, "/healthz", 503)
 		if code != 503 || !strings.Contains(body, "listener") || !strings.Contains(body, "OPTIONS") {

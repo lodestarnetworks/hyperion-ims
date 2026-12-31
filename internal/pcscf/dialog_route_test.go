@@ -2,10 +2,13 @@ package pcscf
 
 import (
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"lodestarnetworks.co.uk/hyperion-ims/internal/config"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/core"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/proxy"
 	"lodestarnetworks.co.uk/hyperion-ims/internal/sip"
@@ -15,7 +18,7 @@ import (
 // side) and 10.0.0.1:5060 (handset side).
 func routeTestPCSCF(t *testing.T) *PCSCF {
 	t.Helper()
-	p := &PCSCF{Env: &core.Env{Log: slog.Default()}, ues: newTable()}
+	p := &PCSCF{Env: core.NewEnv(config.Default(), slog.Default(), nil, nil, nil), ues: newTable()}
 	e := &proxy.Engine{Log: slog.Default()}
 	p.Node = e.NewNode(p, proxy.NodeConfig{Aliases: []string{"p.test:5060", "10.0.0.1:5060"}})
 	return p
@@ -169,5 +172,100 @@ func TestRouteKeyKept(t *testing.T) {
 	popped, m := dialogRequest(t, second, "call-1", "sip:caller@10.0.0.7", []string{"<" + entry + ">", "<sip:s.test:6060;lr;term>"})
 	if _, code := second.handsetRoute(popped, m); code != 0 {
 		t.Fatalf("a dialog signed before the restart refused: %d", code)
+	}
+}
+
+// TestSharedRouteKey: the edges of a cluster sign with one key, so that the one
+// that takes the address over knows a handset's dialogs. Those begun before go
+// on at the edge that signed them, and at the others once they have its key. An
+// earlier version, or the option turned off again, knows the dialogs since.
+func TestSharedRouteKey(t *testing.T) {
+	recorded := []string{"<sip:s.test:6060;lr;orig>", "<sip:10.0.0.7:5060;lr;ue;orig>"}
+	routes := func(p *PCSCF) []string {
+		return append([]string{"<" + p.signedEntry("sip:10.0.0.1:5060;lr;ue;term", "call-1", recorded, "") + ">", "<sip:p.test:5060;lr;term>"}, recorded...)
+	}
+	knows := func(p *PCSCF, routes []string) bool {
+		popped, m := dialogRequest(t, p, "call-1", "sip:caller@10.0.0.7:5070", routes)
+		_, code := p.handsetRoute(popped, m)
+		return code == 0
+	}
+	shared := [32]byte{7: 7}
+	edge := func(dir string, with *[32]byte) (*PCSCF, bool) {
+		p := routeTestPCSCF(t)
+		if with != nil {
+			return p, p.shareRouteKey(filepath.Join(dir, routeKeyFile), *with)
+		}
+		return p, p.loadRouteKey(filepath.Join(dir, routeKeyFile))
+	}
+	dirA, dirB := t.TempDir(), t.TempDir()
+	a, _ := edge(dirA, nil)
+	edge(dirB, nil)
+	before := routes(a)
+	a, first := edge(dirA, &shared)
+	b, _ := edge(dirB, &shared)
+	since := routes(a)
+	if first || !knows(a, before) || !knows(a, since) || !knows(b, since) || !knows(a, routes(b)) {
+		t.Errorf("the first start %v; begun before: %v, since: %v, at the other edge: %v", first, knows(a, before), knows(a, since), knows(b, since))
+	}
+	if knows(b, before) {
+		t.Error("the other edge knows a key it has not been given")
+	}
+	k, until, ok := a.EarlierRouteKey()
+	if b.AcceptRouteKey("edge-a", k, until); !ok || !knows(b, before) {
+		t.Errorf("begun before, at the other edge with the key (%v): refused", ok)
+	}
+	a, _ = edge(dirA, &shared)
+	if !knows(a, before) || !knows(a, since) {
+		t.Error("refused after a restart")
+	}
+	if off, first := edge(dirA, nil); first || !knows(off, before) || !knows(off, since) {
+		t.Error("refused with the option turned off again")
+	}
+	// Nothing that was signed with the earlier key can be up any more: it counts for
+	// nothing then, whoever has it.
+	b.AcceptRouteKey("edge-a", k, time.Now().Add(-time.Second))
+	kept := filepath.Join(dirA, earlierKeyFile)
+	for _, tc := range []struct {
+		over  bool
+		since time.Duration
+	}{{false, time.Until(a.RouteKeyEnd(time.Now())) - time.Hour}, {true, time.Until(a.RouteKeyEnd(time.Now())) + time.Hour}} {
+		at := time.Now().Add(-tc.since)
+		if err := os.Chtimes(kept, at, at); err != nil {
+			t.Fatal(err)
+		}
+		for name, with := range map[string]*[32]byte{"on": &shared, "off": nil} {
+			p, _ := edge(dirA, with)
+			_, until, ok := p.EarlierRouteKey()
+			if knows(p, before) == tc.over || ok == tc.over || !knows(p, since) || until.Sub(p.RouteKeyEnd(at)).Abs() > time.Second {
+				t.Errorf("with a key that has signed nothing for %v, the option %s: it counts: %v, others get it: %v, until %v", tc.since, name, knows(p, before), ok, until)
+			}
+		}
+	}
+	if knows(b, before) {
+		t.Error("another edge goes by a key that is over")
+	}
+	earlier := routeTestPCSCF(t) // it reads the one file
+	if kept, err := readRouteKey(filepath.Join(dirA, routeKeyFile)); err != nil || *kept != shared {
+		t.Fatalf("%x %v", kept, err)
+	}
+	earlier.routeKey.Store(&shared)
+	if !knows(earlier, since) || knows(earlier, before) {
+		t.Error("an earlier version does not know the dialogs signed since, or knows more")
+	}
+	fresh := t.TempDir()
+	if _, first := edge(fresh, &shared); !first {
+		t.Error("a first start with route signing is not taken for one")
+	}
+	if p, first := edge(fresh, &shared); first || len(p.earlier.keys) != 0 {
+		t.Error("the second start is taken for the first, or the shared key for an earlier one")
+	}
+	if err := os.WriteFile(filepath.Join(fresh, routeKeyFile), []byte("no key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, first := edge(fresh, &shared); first || !knows(p, since) {
+		t.Error("with a damaged file the shared key is not used, or it is taken for a first start")
+	}
+	if kept, err := readRouteKey(filepath.Join(fresh, routeKeyFile)); err != nil || *kept != shared {
+		t.Errorf("the damaged file holds %x now (%v)", kept, err)
 	}
 }

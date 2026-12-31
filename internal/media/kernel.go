@@ -33,8 +33,27 @@ type kernelPath struct {
 
 var (
 	kernelMu  sync.Mutex
-	kernelCur atomic.Pointer[kernelPath]
+	kernelCur kernelAttachment
+	routeTo   = routeIndex // tests replace it
 )
+
+// Publish the first attachment only after disabling the userspace-only
+// shortcut. Once a stream could have rules or partners, even a nil path
+// must run normal synchronisation to retire stale state after a detach.
+// Ordinary packet forwarding still needs only the existing pointer load.
+type kernelAttachment struct {
+	path atomic.Pointer[kernelPath]
+	ever atomic.Bool
+}
+
+func (a *kernelAttachment) Load() *kernelPath { return a.path.Load() }
+
+func (a *kernelAttachment) Store(kp *kernelPath) {
+	if kp != nil {
+		a.ever.Store(true)
+	}
+	a.path.Store(kp)
+}
 
 // SetKernel attaches in-kernel forwarding to the named interfaces
 // (Ethernet, tun devices, IP tunnels; none: off). Streams move to the new attachment as they
@@ -111,10 +130,19 @@ type legRef struct {
 	side, sock int
 }
 
+// Check actual socket addresses, including wildcard advertisements,
+// aliases and borrowed ports. Publish the exception before the entry.
+func (r *Relay) indexLeg(ap netip.AddrPort, ref legRef) {
+	if ap.Addr() != r.defaultBind {
+		r.otherBind.Store(true)
+	}
+	r.legs.Store(ap, ref)
+}
+
 func (r *Relay) indexLegs(st *stream) {
 	for side := 0; side < 2; side++ {
 		for sock := 0; sock < 2; sock++ {
-			r.legs.Store(localAddr(st.leg(side, sock), st.iface(side)), legRef{st, side, sock})
+			r.indexLeg(localAddr(st.leg(side, sock), st.iface(side)), legRef{st, side, sock})
 		}
 	}
 }
@@ -129,6 +157,12 @@ func (r *Relay) unindexLegs(st *stream) {
 
 func (r *Relay) legAt(ap netip.AddrPort) (legRef, bool) {
 	if r == nil {
+		return legRef{}, false
+	}
+	// A single-address relay cannot have either outside endpoint as
+	// another anchoring. Always consult the live index for a possible
+	// hit. Do not cache positive entries across port reuse.
+	if ap.Addr() != r.defaultBind && r.defaultBind.IsValid() && !r.otherBind.Load() {
 		return legRef{}, false
 	}
 	v, ok := r.legs.Load(ap)
@@ -154,9 +188,9 @@ func (st *stream) statsFrom(side int) *rtpStats {
 
 // passive reports whether the relay only passes the stream's packets on.
 // A fax stream's UDPTL is checked for its framing, which the kernel does
-// not do: it stays here.
+// not do: it stays here. One that has ended passes nothing on.
 func (st *stream) passive() bool {
-	if st.udptl.Load() {
+	if st.udptl.Load() || st.over.Load() {
 		return false
 	}
 	for i := 0; i < 2; i++ {
@@ -265,8 +299,8 @@ func (st *stream) kernelRules(kp *kernelPath) ([]kentry, []*stream) {
 				ok = false
 				break
 			}
-			in, ein := routeIndex(peer.Addr())
-			outIdx, eout := routeIndex(exitPeer.Addr())
+			in, ein := routeTo(peer.Addr())
+			outIdx, eout := routeTo(exitPeer.Addr())
 			if ein != nil || eout != nil || kp.ifaces[in] == "" || kp.ifaces[outIdx] == "" {
 				ok = false
 				break
@@ -293,12 +327,21 @@ func (st *stream) kernelRules(kp *kernelPath) ([]kentry, []*stream) {
 // kernelSync hands the stream to the kernel, or takes it back, as its
 // state now allows, and has the other anchorings of the call it goes
 // through (or went through) look again.
-func (st *stream) kernelSync() { st.kernelSyncAt(true) }
+func (st *stream) kernelSync() {
+	// A false load precedes the first possible path publication. There
+	// are no old rules to harvest, nor any adjacent rules to recompute.
+	if kernelCur.ever.Load() {
+		st.kernelSyncAt(true)
+	}
+}
 
 func (st *stream) kernelSyncAt(propagate bool) {
 	kp := kernelCur.Load()
 	want, partners := st.kernelRules(kp)
 	st.kmu.Lock()
+	if st.over.Load() {
+		want, partners = nil, nil // it has ended meanwhile
+	}
 	cur := st.kern
 	same := cur.on == kp && len(cur.entries) == len(want)
 	for i := 0; same && i < len(want); i++ {
@@ -363,10 +406,14 @@ func uniqueStreams(list []*stream, not *stream) []*stream {
 	return out
 }
 
-// kernelClear takes the stream back (it is ending); the other anchorings
-// it went through look again.
+// kernelClear takes the stream back for good (it is ending); the other
+// anchorings it went through look again. What ends after it, such as a
+// translation or an announcement, has the stream's rules looked at once more,
+// and so may a packet that was on its way. They must not come back then:
+// nobody would remove them, and the parties would go on hearing each other.
 func (st *stream) kernelClear() {
 	st.kmu.Lock()
+	st.over.Store(true)
 	st.kernelHarvestLocked()
 	if st.kern.on != nil && st.kern.on == kernelCur.Load() {
 		for _, e := range st.kern.entries {

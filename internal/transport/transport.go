@@ -16,6 +16,8 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +39,9 @@ import (
 var (
 	ErrNoListener = errors.New("transport: no listener for destination")
 	ErrClosed     = errors.New("transport: closed")
+	// ErrUnwanted is returned by SendOn for a message that was no longer
+	// wanted once there was a connection to send it on.
+	ErrUnwanted = errors.New("transport: message no longer wanted")
 	// ErrNoConn is returned by Post when no stream connection to the
 	// destination is open: Post never opens one.
 	ErrNoConn = errors.New("transport: no open connection to destination")
@@ -68,6 +73,9 @@ type ListenerConfig struct {
 	// ReplyToSource identifies negotiated UDP flows whose replies must use
 	// the observed peer port even when the Via advertises a different one.
 	ReplyToSource func(local, peer netip.AddrPort) bool
+	// Answers, when set, reports whether a response can be the answer to a
+	// request that went from here to peer, by the way that it has come.
+	Answers func(peer netip.AddrPort, resp *sip.Message) bool
 }
 
 // Listener is an open socket group.
@@ -130,6 +138,9 @@ type Target struct {
 	Conn      *Conn // stream connection to reuse, optional
 	ExactConn bool  // send only on Conn (a registered phone flow), even when its address is reused
 	Loopback  bool  // the peer is a co-located function (delivery is reliable)
+	// Here says that the address means this process's own function even while
+	// another node holds it (SetAway): the function still has the call.
+	Here bool
 	// ServerName is the host name Addr was resolved from, if any: the
 	// name a TLS server's certificate is checked against (SetTLSClient).
 	ServerName string
@@ -150,13 +161,15 @@ type Stats struct {
 
 // Manager owns every listener and stream connection.
 type Manager struct {
-	log       *slog.Logger
-	mu        sync.RWMutex
-	listeners []*Listener
-	local     map[localKey]*Listener
-	localRO   atomic.Pointer[map[localKey]*Listener] // read without locking
-	conns     sync.Map                               // streamKey -> *Conn (outbound + inbound)
-	Stats     Stats
+	mobilePair [2]netip.Addr // immutable after startup, see GuardMobilePair
+	log        *slog.Logger
+	mu         sync.RWMutex
+	listeners  []*Listener
+	local      map[localKey]*Listener
+	localRO    atomic.Pointer[map[localKey]*Listener] // read without locking
+	away       atomic.Pointer[[]netip.Addr]           // SetAway
+	conns      sync.Map                               // streamKey -> *Conn (outbound + inbound)
+	Stats      Stats
 
 	trace   atomic.Pointer[TraceFunc]
 	ctx     context.Context
@@ -239,12 +252,74 @@ func (m *Manager) Listeners() []*Listener {
 	return append([]*Listener(nil), m.listeners...)
 }
 
-// IsLocal reports whether addr/proto is one of our listeners.
+// IsLocal returns the listener of this process at an address, if there is
+// one and the address is here (SetAway).
 func (m *Manager) IsLocal(proto string, addr netip.AddrPort) *Listener {
+	if m.isAway(addr.Addr()) {
+		return nil
+	}
+	return m.listenerAt(proto, addr)
+}
+
+// AwayListener returns the listener of this process at an address that another
+// node holds now, if there is one.
+func (m *Manager) AwayListener(proto string, addr netip.AddrPort) *Listener {
+	if !m.isAway(addr.Addr()) {
+		return nil
+	}
+	return m.listenerAt(proto, addr)
+}
+
+// IsAway reports whether another node holds an address now (SetAway).
+func (m *Manager) IsAway(ip netip.Addr) bool { return m.isAway(ip) }
+
+func (m *Manager) isAway(ip netip.Addr) bool {
+	away := m.away.Load()
+	return away != nil && slices.Contains(*away, ip.Unmap())
+}
+
+func (m *Manager) listenerAt(proto string, addr netip.AddrPort) *Listener {
 	if p := m.localRO.Load(); p != nil {
 		return (*p)[localKey{proto, addr}]
 	}
 	return nil
+}
+
+// function returns the co-located function's listener that a target names, or
+// nil when the message goes over the network.
+func (m *Manager) function(t Target) *Listener {
+	if t.ExactConn || t.Conn != nil || !t.Here && m.isAway(t.Addr.Addr()) {
+		return nil
+	}
+	if l := m.listenerAt(t.Proto, t.Addr); l != nil && l.Handler != nil {
+		return l
+	}
+	return nil
+}
+
+// SetAway names the addresses that this process listens on but another node
+// holds now: floating addresses it stands by for (package failover). What it
+// sends there goes over the network to that node, not to its own functions,
+// which know nothing of the calls and phones of the address.
+func (m *Manager) SetAway(addrs []netip.Addr) {
+	away := slices.Clone(addrs)
+	m.away.Store(&away)
+}
+
+// GuardMobilePair binds incoming network traffic to the same ownership
+// decision as local routing. Set before opening any listener. An address
+// can already be on the interface while the second one is being acquired.
+func (m *Manager) GuardMobilePair(v4, v6 netip.Addr) {
+	m.mobilePair = [2]netip.Addr{v4.Unmap(), v6.Unmap()}
+}
+
+func (m *Manager) mobileAway(ip netip.Addr) bool {
+	pair := m.mobilePair
+	if !pair[0].IsValid() || ip.Unmap() != pair[0] && ip.Unmap() != pair[1] {
+		return false
+	}
+	away := m.away.Load()
+	return away != nil && (slices.Contains(*away, pair[0]) || slices.Contains(*away, pair[1]))
 }
 
 // publishLocal snapshots the local address map (caller holds mu).
@@ -425,6 +500,18 @@ func (r v6reader) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 
 const batchSize = 32
 
+// Reserve the descriptors up front, but start each reader with just one
+// full-size datagram. Each full read doubles the next batch up to 32.
+// Keep those buffers for later bursts without resizing any live slot.
+func growUDPBatch(msgs []ipv4.Message) []ipv4.Message {
+	old := len(msgs)
+	msgs = msgs[:min(cap(msgs), max(1, 2*old))]
+	for i := old; i < len(msgs); i++ {
+		msgs[i].Buffers = [][]byte{make([]byte, 1<<16)}
+	}
+	return msgs
+}
+
 func (m *Manager) readUDP(l *Listener, c *net.UDPConn) {
 	defer m.wg.Done()
 	local := l.Cfg.Addr
@@ -434,10 +521,12 @@ func (m *Manager) readUDP(l *Listener, c *net.UDPConn) {
 	} else {
 		br = v6reader{ipv6.NewPacketConn(c)}
 	}
-	msgs := make([]ipv4.Message, batchSize)
-	for i := range msgs {
-		msgs[i].Buffers = [][]byte{make([]byte, 65536)}
-	}
+	m.readDatagrams(l, c, br)
+}
+
+func (m *Manager) readDatagrams(l *Listener, c *net.UDPConn, br batchReader) {
+	local := l.Cfg.Addr
+	msgs := growUDPBatch(make([]ipv4.Message, 0, batchSize))
 	for {
 		n, err := br.ReadBatch(msgs, 0)
 		if err != nil {
@@ -457,6 +546,9 @@ func (m *Manager) readUDP(l *Listener, c *net.UDPConn) {
 			src := ua.AddrPort()
 			m.deliverDatagram(l, local, netip.AddrPortFrom(src.Addr().Unmap(), src.Port()), msg.Buffers[0][:msg.N], c)
 		}
+		if n == len(msgs) && n < batchSize {
+			msgs = growUDPBatch(msgs)
+		}
 	}
 }
 
@@ -473,7 +565,7 @@ func (m *Manager) deliverDatagram(l *Listener, local, src netip.AddrPort, data [
 	// A panic while parsing or handling one datagram ends that datagram
 	// only: the reader serves every peer of the listener.
 	defer safe.Recover(m.log, "sip udp message")
-	if isKeepalive(data) {
+	if m.mobileAway(local.Addr()) || isKeepalive(data) {
 		return
 	}
 	if data[0] < 'A' { // STUN (RFC 5389) and other binary traffic
@@ -501,8 +593,7 @@ func (m *Manager) deliverDatagram(l *Listener, local, src netip.AddrPort, data [
 
 // IsLoopback reports whether a target is a function in this process.
 func (m *Manager) IsLoopback(t Target) bool {
-	l := m.IsLocal(t.Proto, t.Addr)
-	return !t.ExactConn && t.Conn == nil && l != nil && l.Handler != nil
+	return m.function(t) != nil
 }
 
 // Send serialises and sends a message from listener l. It reports whether
@@ -519,7 +610,7 @@ func (m *Manager) Send(l *Listener, msg *sip.Message, t Target) (bool, error) {
 	// connection (a response to a request that came over one) belongs on
 	// that connection, even when the address it would be re-sent to after
 	// the connection closes names a listener of this process.
-	if dst := m.IsLocal(t.Proto, t.Addr); !t.ExactConn && t.Conn == nil && dst != nil && dst.Handler != nil {
+	if dst := m.function(t); dst != nil {
 		m.Stats.Loopback.Add(1)
 		m.Stats.TxMessages.Add(1)
 		c := msg.Clone()
@@ -528,6 +619,12 @@ func (m *Manager) Send(l *Listener, msg *sip.Message, t Target) (bool, error) {
 			data := c.Bytes()
 			m.traceIt(true, t.Proto, l.Cfg.Addr, t.Addr, data)
 			m.traceIt(false, t.Proto, dst.Cfg.Addr, l.Cfg.Addr, data)
+		}
+		if c.Method == sip.MethodAck {
+			// It is only noted here, before anything can come that is sent
+			// after it, and dealt with elsewhere (txn.Layer.Receive).
+			safe.Run(m.log, "sip ACK in process", func() { dst.Handler(c) })
+			return true, nil
 		}
 		gopool.Default.Go(func() { dst.Handler(c) })
 		return true, nil
@@ -551,12 +648,22 @@ func putBuf(b *[]byte) {
 
 // SendBytes sends a serialised message.
 func (m *Manager) SendBytes(l *Listener, b []byte, t Target) error {
+	_, err := m.SendOn(l, b, t, nil)
+	return err
+}
+
+// SendOn is SendBytes that also returns the stream connection the message
+// went on, nil for a datagram. A stream takes a message that its peer never
+// reads: Conn.OnClose tells when the connection has gone. Opening a
+// connection can take seconds: wanted, if set, is asked once there is one,
+// before anything is written.
+func (m *Manager) SendOn(l *Listener, b []byte, t Target, wanted func() bool) (*Conn, error) {
 	m.Stats.TxMessages.Add(1)
 	m.Stats.TxBytes.Add(uint64(len(b)))
 	switch t.Proto {
 	case "UDP":
 		if len(l.udp) == 0 {
-			return ErrNoListener
+			return nil, ErrNoListener
 		}
 		c := l.udp[int(l.rr.Add(1))%len(l.udp)]
 		dst := t.Addr
@@ -566,38 +673,51 @@ func (m *Manager) SendBytes(l *Listener, b []byte, t Target) error {
 		m.traceIt(true, "UDP", l.Cfg.Addr, t.Addr, b)
 		if _, err := c.WriteToUDPAddrPort(b, dst); err != nil {
 			m.Stats.SendErrors.Add(1)
-			return err
+			return nil, err
 		}
-		return nil
+		return nil, nil
 	case "TCP", "TLS", "WS", "WSS", "SCTP":
 		conn := t.Conn
 		if t.ExactConn && (conn == nil || conn.Closed()) {
 			m.Stats.SendErrors.Add(1)
-			return ErrClosed
+			return nil, ErrClosed
 		}
 		if !t.ExactConn && (conn == nil || conn.closed.Load()) {
 			conn = m.connFor(l, t)
 		}
-		if conn == nil {
-			if t.Proto == "WS" || t.Proto == "WSS" {
-				m.Stats.SendErrors.Add(1)
-				return fmt.Errorf("transport: no websocket connection to %s", t.Addr)
+		if conn != nil {
+			m.traceIt(true, t.Proto, conn.local, conn.remote, b)
+			err := conn.write(b)
+			if err == nil {
+				return conn, nil
 			}
-			var err error
-			conn, err = m.dialShared(l, t)
-			if err != nil {
+			if t.ExactConn || errors.Is(err, os.ErrDeadlineExceeded) {
 				m.Stats.SendErrors.Add(1)
-				return err
+				return nil, err
 			}
+			// The peer had closed the connection while it was not in use,
+			// which shows only now. The message goes on a new one.
+		}
+		if t.Proto == "WS" || t.Proto == "WSS" {
+			m.Stats.SendErrors.Add(1)
+			return nil, fmt.Errorf("transport: no websocket connection to %s", t.Addr)
+		}
+		conn, err := m.dialShared(l, t)
+		if err != nil {
+			m.Stats.SendErrors.Add(1)
+			return nil, err
+		}
+		if wanted != nil && !wanted() {
+			return nil, ErrUnwanted
 		}
 		m.traceIt(true, t.Proto, conn.local, conn.remote, b)
 		if err := conn.write(b); err != nil {
 			m.Stats.SendErrors.Add(1)
-			return err
+			return nil, err
 		}
-		return nil
+		return conn, nil
 	}
-	return fmt.Errorf("transport: unsupported protocol %q", t.Proto)
+	return nil, fmt.Errorf("transport: unsupported protocol %q", t.Proto)
 }
 
 // Post sends a serialised message without making the caller wait on the
